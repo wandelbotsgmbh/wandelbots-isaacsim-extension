@@ -7,7 +7,7 @@ from __future__ import annotations
 import omni.kit.test
 from pxr import Sdf, Usd, UsdGeom
 
-from wandelbots.omni.core.collision.collision_export_service import (
+from wandelbots.omni.core.collision import (
     UnsupportedLinkAttachmentError,
     is_stage_authored_equipment,
     raise_for_unreachable_link_attachments,

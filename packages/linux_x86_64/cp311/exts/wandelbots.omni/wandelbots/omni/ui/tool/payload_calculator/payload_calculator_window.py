@@ -30,11 +30,17 @@ class PayloadCalculatorWindow(TabbedToolWindow):
 
     @property
     def export_form(self) -> PayloadExportForm:
-        return self.forms[EXPORT_TAB]
+        form = self.forms[EXPORT_TAB]
+        if not isinstance(form, PayloadExportForm):
+            raise TypeError(f"Tab {EXPORT_TAB} holds {type(form).__name__}")
+        return form
 
     @property
     def load_form(self) -> PayloadLoadForm:
-        return self.forms[LOAD_TAB]
+        form = self.forms[LOAD_TAB]
+        if not isinstance(form, PayloadLoadForm):
+            raise TypeError(f"Tab {LOAD_TAB} holds {type(form).__name__}")
+        return form
 
     @staticmethod
     def _build_load_page() -> PayloadLoadForm:

@@ -1,4 +1,5 @@
 import weakref
+from collections.abc import Callable
 
 import carb
 import omni.timeline
@@ -7,11 +8,13 @@ from isaacsim.core.prims import SingleArticulation
 from pxr import Sdf, Tf, Usd, UsdPhysics
 
 
-def _on_stage_objects_changed(cache: "ArticulationCache"):
+def _on_stage_objects_changed(
+    cache: "ArticulationCache",
+) -> Callable[[Usd.Notice.ObjectsChanged, Usd.Stage], None]:
     """Notice callback holding *cache* weakly, resolved once per notice."""
     weak_cache = weakref.ref(cache)
 
-    def _callback(notice, sender):
+    def _callback(notice: Usd.Notice.ObjectsChanged, sender: Usd.Stage) -> None:
         instance = weak_cache()
         if instance is not None:
             instance._on_objects_changed(notice)
@@ -26,7 +29,7 @@ def _paths_overlap(resynced: Sdf.Path, cached: Sdf.Path) -> bool:
     find_physx_articulation_path descends into children, so an edit anywhere
     on that line changes the answer.
     """
-    return resynced.HasPrefix(cached) or cached.HasPrefix(resynced)
+    return bool(resynced.HasPrefix(cached) or cached.HasPrefix(resynced))
 
 
 # Relationship an asset authors on a motion group prim to name the articulation
@@ -58,7 +61,8 @@ def _authored_articulation_root(prim: Usd.Prim) -> str | None:
             f"there is no prim there. Falling back to the joint traversal."
         )
         return None
-    return targets[0].pathString
+    authored_root_path: str = targets[0].pathString
+    return authored_root_path
 
 
 def get_root_articulation_path(prim: Usd.Prim) -> str:
@@ -69,15 +73,18 @@ def get_root_articulation_path(prim: Usd.Prim) -> str:
     current_prim = prim
     visited_prims = set()
 
-    while current_prim is not None:
+    # Every exit from the walk is a return, and the only prim it ever steps to
+    # is a valid parent, so there is no falling out of the loop.
+    while True:
         prim_path = current_prim.GetPath()
+        current_path: str = prim_path.pathString
 
         if prim_path in visited_prims:
             carb.log_warn(
                 f"Circular reference detected in motion group chain at {prim_path}. "
                 f"Returning current prim as root."
             )
-            return current_prim.GetPath().pathString
+            return current_path
         visited_prims.add(prim_path)
 
         root_joint_prim = current_prim.GetChild("root_joint")
@@ -86,30 +93,28 @@ def get_root_articulation_path(prim: Usd.Prim) -> str:
                 f"No valid root_joint found for prim {current_prim.GetPath()}. "
                 f"Returning current prim as root."
             )
-            return current_prim.GetPath().pathString
+            return current_path
 
         joint = UsdPhysics.Joint(root_joint_prim)
 
         body0_rel = joint.GetBody0Rel()
         if not body0_rel:
-            return current_prim.GetPath().pathString
+            return current_path
 
         body0_targets = body0_rel.GetTargets()
         if not body0_targets:
-            return current_prim.GetPath().pathString
+            return current_path
 
         body0_prim = current_prim.GetStage().GetPrimAtPath(body0_targets[0])
         if not body0_prim.IsValid():
-            return current_prim.GetPath().pathString
+            return current_path
 
         parent_prim = body0_prim.GetParent()
         if not parent_prim or not UsdPhysics.ArticulationRootAPI(parent_prim):
-            return current_prim.GetPath().pathString
+            return current_path
 
         # Continue traversal with parent
         current_prim = parent_prim
-
-    return current_prim.GetPath().pathString
 
 
 def find_physx_articulation_path(prim: Usd.Prim) -> str:
@@ -124,21 +129,23 @@ def find_physx_articulation_path(prim: Usd.Prim) -> str:
     returns its path.  If the prim itself already has ``RigidBodyAPI`` the
     path is returned unchanged.
     """
+    prim_path: str = prim.GetPath().pathString
     if UsdPhysics.RigidBodyAPI(prim):
-        return prim.GetPath().pathString
+        return prim_path
 
     queue = list(prim.GetChildren())
     while queue:
         child = queue.pop(0)
         if UsdPhysics.RigidBodyAPI(child):
-            return child.GetPath().pathString
+            child_path: str = child.GetPath().pathString
+            return child_path
         queue.extend(child.GetChildren())
 
     carb.log_warn(
         f"No RigidBodyAPI descendant found under {prim.GetPath()}. "
         f"Using prim path directly."
     )
-    return prim.GetPath().pathString
+    return prim_path
 
 
 class ArticulationCacheHandle:
@@ -218,7 +225,7 @@ class ArticulationCache:
         self._stage_listener_callback = None
         self._tracked_stage_id = None
 
-    def _on_objects_changed(self, notice) -> None:
+    def _on_objects_changed(self, notice: Usd.Notice.ObjectsChanged) -> None:
         for path in notice.GetResyncedPaths():
             if not path.IsAbsoluteRootOrPrimPath():
                 continue

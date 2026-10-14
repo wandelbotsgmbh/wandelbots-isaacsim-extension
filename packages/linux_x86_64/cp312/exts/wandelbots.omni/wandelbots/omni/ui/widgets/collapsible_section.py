@@ -1,5 +1,5 @@
 import omni.ui as ui
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 from wandelbots.omni.ui.colors import NOVAColor
 from wandelbots.omni.ui.wb_theme import CORNER_RADIUS, INDENT_STEP
 from wandelbots.omni.ui.utils import get_icon, is_ui_busy
@@ -52,7 +52,7 @@ class CollapsibleSection(ui.VStack):
         subtitle: Optional[str] = None,
         margin: int = 1,
         content_padding: int = 1,
-        **kwargs,
+        **kwargs: Any,
     ):
         kwargs.setdefault("height", 0)
         super().__init__(**kwargs)
@@ -89,7 +89,7 @@ class CollapsibleSection(ui.VStack):
         return self._collapsed
 
     @collapsed.setter
-    def collapsed(self, value: bool):
+    def collapsed(self, value: bool) -> None:
         if self._collapsed == value:
             return
         self._collapsed = value
@@ -117,12 +117,12 @@ class CollapsibleSection(ui.VStack):
         return self._title
 
     @title.setter
-    def title(self, value: str):
+    def title(self, value: str) -> None:
         self._title = value
         if self._title_label:
             self._title_label.text = value
 
-    def _build(self, collapsed: bool):
+    def _build(self, collapsed: bool) -> None:
         with self:
             margin = self._margin
             if margin:
@@ -284,7 +284,7 @@ class CollapsibleSection(ui.VStack):
             return
         self.collapsed = not self._collapsed
 
-    def _on_header_hover(self, hovered: bool):
+    def _on_header_hover(self, hovered: bool) -> None:
         if not self._header_bg:
             return
         cls = CollapsibleSection
@@ -338,7 +338,7 @@ class CollapsibleSection(ui.VStack):
         if winner is not None:
             winner._set_header_highlight(True)
 
-    def _set_header_highlight(self, highlighted: bool):
+    def _set_header_highlight(self, highlighted: bool) -> None:
         if not self._header_bg:
             return
         # The header overlay sits on top of the full-section background, so its

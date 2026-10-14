@@ -1,4 +1,4 @@
-from typing import Annotated, Literal, Union
+from typing import Annotated, Callable, Literal, Union
 
 
 import isaacsim.core.utils.prims as prims_utils
@@ -22,7 +22,7 @@ from fastapi.exceptions import HTTPException
 prims_router = APIRouter(prefix="/prims", tags=["Prims"])
 
 
-def validate_prim_path_query(name="prim_path") -> str:
+def validate_prim_path_query(name: str = "prim_path") -> Callable[[str], str]:
     def validator(
         prim_path: str = Query(..., description="Prim path of the object", alias=name),
     ) -> str:
@@ -274,7 +274,7 @@ class PrimsLabelsResponse(RootModel):
     },
 )
 async def list_semantic_labels(
-    prim_path: str = None,
+    prim_path: str | None = None,
 ) -> PrimsLabelsResponse:
     """
     Fetches the semantic labels set for the object in the scene. Can also be multiple labels
@@ -381,7 +381,8 @@ async def list_default_poses() -> dict[str, Union[None, Pose]]:
     """
     Returns a dictionary of prim paths to their saved default poses.
     """
-    return host_database.get("default_poses", {})
+    default_poses: dict[str, Union[None, Pose]] = host_database.get("default_poses", {})
+    return default_poses
 
 
 @prims_router.delete(
@@ -511,11 +512,11 @@ async def set_prim_visibility(
 
 class PrimSelection(BaseModel):
     prim_paths: list[str] = Field(
-        ..., descirption="Prims which will replace the selection"
+        ..., description="Prims which will replace the selection"
     )
 
 
-def validate_prim_selection(selection: PrimSelection) -> str:
+def validate_prim_selection(selection: PrimSelection) -> PrimSelection:
     invalid_prim_paths = []
     for prim_path in selection.prim_paths:
         if not PrimUtils.is_prim_valid(prim_path):

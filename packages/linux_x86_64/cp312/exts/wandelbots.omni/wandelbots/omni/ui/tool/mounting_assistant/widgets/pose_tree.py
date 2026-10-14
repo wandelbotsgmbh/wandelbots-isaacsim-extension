@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 import omni.ui as ui
 
@@ -21,7 +21,7 @@ class PoseTree(ui.VStack):
         self,
         on_visibility_changed: Optional[Callable[[int, bool], None]] = None,
         on_config_changed: Optional[Callable[[int, int], None]] = None,
-        **kwargs,
+        **kwargs: Any,
     ):
         kwargs.setdefault("spacing", 2)
         kwargs.setdefault("height", 0)

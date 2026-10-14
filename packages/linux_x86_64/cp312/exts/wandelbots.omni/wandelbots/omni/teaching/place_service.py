@@ -63,7 +63,9 @@ class PlacementResult:
         return f"{self.max_joint_residual:.2e} rad - placed"
 
 
-async def _is_virtual_controller(api_client, cell: str, controller: str) -> bool:
+async def _is_virtual_controller(
+    api_client: wb_v2.ApiClient, cell: str, controller: str
+) -> bool:
     robot_controller = await asyncio.wait_for(
         wb_v2.ControllerApi(api_client).get_robot_controller(
             cell=cell, controller=controller
@@ -76,7 +78,9 @@ async def _is_virtual_controller(api_client, cell: str, controller: str) -> bool
 
 
 async def _set_joint_position(
-    api_client, stream_config: MotionStreamConfiguration, joint_position: list[float]
+    api_client: wb_v2.ApiClient,
+    stream_config: MotionStreamConfiguration,
+    joint_position: list[float],
 ) -> None:
     """Teleport the virtual robot, switching to monitor mode if it is not there.
 
@@ -116,7 +120,7 @@ async def _set_joint_position(
 
 
 async def _read_joint_position(
-    api_client, stream_config: MotionStreamConfiguration
+    api_client: wb_v2.ApiClient, stream_config: MotionStreamConfiguration
 ) -> list[float] | None:
     try:
         state = await asyncio.wait_for(

@@ -1,5 +1,5 @@
 import asyncio
-from typing import Literal, Optional
+from typing import TYPE_CHECKING, Literal, Optional
 
 import carb
 import omni.usd
@@ -16,6 +16,7 @@ from fastapi.websockets import WebSocketState
 
 import isaacsim.core.utils.prims as prims_utils
 import wandelbots_api_client.v2.models as wb_v2_models
+from pxr import Usd
 from pydantic import BaseModel, Field
 from wandelbots.omni.datatypes import (
     GhostObjectSource,
@@ -29,6 +30,12 @@ from wandelbots.omni.utils.prims import PrimUtils
 
 
 from wandelbots.omni.utils.teaching import GhostObjectUtils
+
+if TYPE_CHECKING:
+    from wandelbots.omni.ui.tool.trajectory_planner.trajectory_planner_store import (
+        PoseConfig,
+        TrajectoryPlannerConfig,
+    )
 
 teaching_router = APIRouter(prefix="/teaching", tags=["Teaching"])
 trajectory_planner_router = APIRouter(
@@ -150,7 +157,7 @@ async def create_ghost_object(ghost_object_data: CreateGhostObject) -> None:
     response_model=None,
     responses={204: {"description": "Successfully deleted specified ghost objects"}},
 )
-async def clear_ghost_objects(prim_path: str = None) -> None:
+async def clear_ghost_objects(prim_path: str | None = None) -> None:
     """
     Remove all ghost objects
     """
@@ -207,7 +214,7 @@ async def pose_tracker_websocket(
     relative_to_prim: str = Query(
         None, description="Prim path to which the ghost object poses are relative"
     ),
-) -> GhostObjectsMessage:
+) -> None:
     """
     WebSocket endpoint that streams ghost object poses to connected clients.
     """
@@ -241,6 +248,7 @@ class ExportedGhostObject(BaseModel):
     # [x, y, z, rx, ry, rz], relative to ``robot_prim_path`` (the linked motion group).
     pose: list[float] = Field(default_factory=list)
     preferred_joint_values: list[float] | None = None
+    preferred_kinematic_configuration: dict | None = None
 
 
 class ExportedGhostObjects(BaseModel):
@@ -268,6 +276,7 @@ def build_ghost_objects_export() -> ExportedGhostObjects:
                 else None,
                 pose=list(ghost.pose.pose),
                 preferred_joint_values=ghost.preferred_joint_values,
+                preferred_kinematic_configuration=ghost.preferred_kinematic_configuration,
             )
         )
     return ExportedGhostObjects(ghost_objects=items)
@@ -380,7 +389,7 @@ class ExportedTrajectoryPlan(BaseModel):
 
 
 def _resolve_pose_for_prim(
-    stage, prim_path: str, mg_prim_path: str | None
+    stage: Usd.Stage, prim_path: str, mg_prim_path: str | None
 ) -> wb_v2_models.Pose | None:
     prim = stage.GetPrimAtPath(prim_path)
     if not prim or not prim.IsValid():
@@ -405,19 +414,19 @@ def _resolve_pose_for_prim(
     return ws_pose.to_nova_pose()
 
 
-def _get_joint_config(pose_cfg) -> list[float] | None:
-    jc = pose_cfg.selected_joint_config
+def _get_joint_config(pose_cfg: "PoseConfig") -> list[float] | None:
+    joint_config: list[float] | None = pose_cfg.selected_joint_config
     if (
-        jc is None
+        joint_config is None
         and pose_cfg.joint_configs
         and pose_cfg.selected_config_idx < len(pose_cfg.joint_configs)
     ):
-        jc = pose_cfg.joint_configs[pose_cfg.selected_config_idx]
-    return jc
+        joint_config = pose_cfg.joint_configs[pose_cfg.selected_config_idx]
+    return joint_config
 
 
 async def _fetch_motion_group_setups(
-    config, stage, tcp_names: set[str | None]
+    config: "TrajectoryPlannerConfig", stage: Usd.Stage, tcp_names: set[str | None]
 ) -> dict[str | None, wb_v2_models.MotionGroupSetup]:
     """Build one MotionGroupSetup per requested TCP from a single description fetch.
 
@@ -470,7 +479,7 @@ async def _fetch_motion_group_setups(
         for tcp in tcp_names:
             if tcp == config.tcp_name:
                 tcp_offset = ctx.tcp_offset
-            elif tcp and getattr(description, "tcps", None):
+            elif tcp and description.tcps:
                 tcp_data = description.tcps.get(tcp)
                 tcp_offset = tcp_data.pose if tcp_data else None
             else:
@@ -489,7 +498,9 @@ async def _fetch_motion_group_setups(
         return setups
 
 
-def _build_metadata(config, stage=None) -> SkillMetadata:
+def _build_metadata(
+    config: "TrajectoryPlannerConfig", stage: Usd.Stage | None = None
+) -> SkillMetadata:
     """Build metadata section with motion group, scene and per-pose prim paths."""
     scene_path: str | None = None
     if stage is not None:
@@ -512,12 +523,17 @@ def _build_metadata(config, stage=None) -> SkillMetadata:
     )
 
 
-def _effective_tcp(pose_cfg, config) -> str | None:
+def _effective_tcp(
+    pose_cfg: "PoseConfig", config: "TrajectoryPlannerConfig"
+) -> str | None:
     """Per-pose TCP override, falling back to the skill's default TCP."""
-    return getattr(pose_cfg, "tcp_name", None) or config.tcp_name
+    tcp_name: str | None = getattr(pose_cfg, "tcp_name", None) or config.tcp_name
+    return tcp_name
 
 
-def _group_poses_by_tcp(poses, config) -> list[list[int]]:
+def _group_poses_by_tcp(
+    poses: list["PoseConfig"], config: "TrajectoryPlannerConfig"
+) -> list[list[int]]:
     """Group the target poses (poses[1:]) into contiguous runs sharing one TCP.
 
     Returns a list of runs, each a list of indices into ``poses``. The first pose
@@ -587,7 +603,11 @@ def _build_motion_command(pose_cfg, stage, config, global_blending, global_limit
     )
 
 
-def _segment_blending(pose_cfg, config, global_blending) -> dict | None:
+def _segment_blending(
+    pose_cfg: "PoseConfig",
+    config: "TrajectoryPlannerConfig",
+    global_blending: wb_v2_models.MotionCommandBlending | None,
+) -> dict | None:
     """Inter-segment blend for a TCP boundary pose, as a BlendingPosition dict.
 
     The mergeTrajectories segment blending accepts only a ``BlendingPosition``.
@@ -611,7 +631,9 @@ def _segment_blending(pose_cfg, config, global_blending) -> dict | None:
     return None
 
 
-async def _build_normal_skill(config, stage) -> ExportedSkill:
+async def _build_normal_skill(
+    config: "TrajectoryPlannerConfig", stage: Usd.Stage
+) -> ExportedSkill:
     from wandelbots.omni.ui.tool.trajectory_planner.widgets.motion_settings_dialog import (
         blending_from_dict,
         limits_from_dict,
@@ -652,7 +674,7 @@ async def _build_normal_skill(config, stage) -> ExportedSkill:
         # exported structure stays consistent (matches prior behaviour).
         start = _get_joint_config(poses[0]) if poses else []
         request = wb_v2_models.PlanTrajectoryRequest(
-            motion_group_setup=setups.get(config.tcp_name),
+            motion_group_setup=setups[config.tcp_name],
             start_joint_position=start or [],
             motion_commands=[],
         )
@@ -679,7 +701,7 @@ async def _build_normal_skill(config, stage) -> ExportedSkill:
                 is not None
             ]
             request = wb_v2_models.PlanTrajectoryRequest(
-                motion_group_setup=setups.get(seg_tcp),
+                motion_group_setup=setups[seg_tcp],
                 start_joint_position=seg_start or [],
                 motion_commands=seg_commands,
             )
@@ -726,7 +748,9 @@ async def _build_normal_skill(config, stage) -> ExportedSkill:
     )
 
 
-async def _build_collision_free_skill(config, stage) -> ExportedSkill:
+async def _build_collision_free_skill(
+    config: "TrajectoryPlannerConfig", stage: Usd.Stage
+) -> ExportedSkill:
     cf_max_iterations = getattr(config, "cf_max_iterations", 10000)
     cf_step_size = getattr(config, "cf_step_size", None)
     # Same algorithm the planner uses; see plan_collision_free.
@@ -735,7 +759,7 @@ async def _build_collision_free_skill(config, stage) -> ExportedSkill:
     # Collision-free planning operates in joint space and uses the skill's single
     # default TCP for the whole motion.
     setups = await _fetch_motion_group_setups(config, stage, {config.tcp_name})
-    mg_setup = setups.get(config.tcp_name)
+    motion_group_setup = setups[config.tcp_name]
 
     requests = []
     for i in range(len(config.poses) - 1):
@@ -744,7 +768,7 @@ async def _build_collision_free_skill(config, stage) -> ExportedSkill:
         if not start_jc or not target_jc:
             continue
         req = wb_v2_models.PlanCollisionFreeRequest(
-            motion_group_setup=mg_setup,
+            motion_group_setup=motion_group_setup,
             start_joint_position=start_jc,
             target=target_jc,
             algorithm=algorithm,
@@ -762,7 +786,9 @@ async def _build_collision_free_skill(config, stage) -> ExportedSkill:
     )
 
 
-async def build_skill(config, stage) -> ExportedSkill:
+async def build_skill(
+    config: "TrajectoryPlannerConfig", stage: Usd.Stage
+) -> ExportedSkill:
     # plan_collision_free is independent of collision_setup: a collision scene
     # can be selected (e.g. for IK reachability checks) while the skill was
     # actually planned in normal motion-type mode. Branching on collision_setup
@@ -818,7 +844,7 @@ async def export_trajectory_plans():
         404: {"description": "Skill not found."},
     },
 )
-async def export_trajectory_plan_skill(skill_name: str):
+async def export_trajectory_plan_skill(skill_name: str) -> ExportedSkill:
     """Export a single trajectory planner skill by name."""
     from wandelbots.omni.ui.tool.trajectory_planner.trajectory_planner_window import (
         TrajectoryPlannerWindow,

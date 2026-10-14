@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import webbrowser
 import carb
+import carb.events
 import carb.settings
 import omni.ext
 import omni.timeline
@@ -15,7 +16,10 @@ from omni.kit.menu.utils import add_menu_items, remove_menu_items, MenuItemDescr
 from omni.services.core import main
 from wandelbots.omni.base import omniservice_base_app
 from wandelbots.omni.environment import host_database
-from wandelbots.omni.ui.schema.schema_extension_ui import register_schema_extension_ui
+from wandelbots.omni.ui.schema.schema_extension_ui import (
+    SchemaExtensionUISubscription,
+    register_schema_extension_ui,
+)
 from wandelbots.omni.io import (
     get_io_stream_service,
     IOStreamService,
@@ -37,6 +41,7 @@ from wandelbots.omni.ui.preferences import (
     register_preferences_page,
     register_setting_defaults,
 )
+from wandelbots.omni.ui.preferences.registration import PreferencesPageSubscription
 from wandelbots.omni.instances.events import subscribe_to_open_instances_panel
 import wandelbots.omni.router.v2.base as v2
 import omni.kit.app
@@ -50,7 +55,9 @@ from wandelbots.omni.ui.asset_browser.browser import WandelbotsAssetBrowserManag
 kit_app = main.get_app()
 
 
-def stop_timeline_with_the_streams(timeline, motion_group_service) -> None:
+def stop_timeline_with_the_streams(
+    timeline: omni.timeline.Timeline, motion_group_service: MotionGroupService
+) -> None:
     """Stop the timeline so the streams still get their stop.
 
     on_shutdown drops the timeline subscription before it stops the timeline,
@@ -67,16 +74,18 @@ def stop_timeline_with_the_streams(timeline, motion_group_service) -> None:
 
 
 class OmniService(omni.ext.IExt):
-    def on_startup(self, ext_id) -> None:
-        self.schema_extension = register_schema_extension_ui()
+    def on_startup(self, ext_id: str) -> None:
+        self.schema_extension: SchemaExtensionUISubscription | None = (
+            register_schema_extension_ui()
+        )
         carb.log_info("Mounting /omniservice")
 
         # Collect services to bind them to the timeline state
         self.io_stream_service = get_io_stream_service()
         self.bus_io_stream_service = get_bus_io_stream_service()
         self.motion_group_service = get_motion_group_service()
-        self.instance_list_window: NOVAInstanceListUIBuilder = None
-        self.diagnose_package_window: DiagnosePackageUIBuilder = None
+        self.instance_list_window: NOVAInstanceListUIBuilder | None = None
+        self.diagnose_package_window: DiagnosePackageUIBuilder | None = None
 
         self.timeline = omni.timeline.get_timeline_interface()
         carb.log_verbose(f"{self} listening to timeline events")
@@ -111,13 +120,17 @@ class OmniService(omni.ext.IExt):
         # that exist in carb, and a tool writes its own only once it saves.
         register_setting_defaults()
         # A page in Kit's own Preferences window: see preferences_page.
-        self._preferences_subscription = register_preferences_page()
+        self._preferences_subscription: PreferencesPageSubscription | None = (
+            register_preferences_page()
+        )
         self._load_overlays()
 
-        self._asset_browser_manager = WandelbotsAssetBrowserManager()
+        self._asset_browser_manager: WandelbotsAssetBrowserManager | None = (
+            WandelbotsAssetBrowserManager()
+        )
         self._generate_schema()
 
-    def register_snippets(self, ext_id: str):
+    def register_snippets(self, ext_id: str) -> None:
         carb.log_verbose(f"Registering {ext_id} snippets")
         self._settings = carb.settings.get_settings()
         manager = omni.kit.app.get_app().get_extension_manager()
@@ -138,7 +151,9 @@ class OmniService(omni.ext.IExt):
         await self.io_stream_service.start_all_streams()
         await self.bus_io_stream_service.start_all_streams()
 
-    def _on_timeline_events(self, async_loop: asyncio.AbstractEventLoop, event):
+    def _on_timeline_events(
+        self, async_loop: asyncio.AbstractEventLoop, event: carb.events.IEvent
+    ) -> None:
         if event.type == omni.timeline.TimelineEventType.PLAY.value:
             async_loop.create_task(self.start_all_io_streams())
             async_loop.create_task(self.motion_group_service.start_streams())

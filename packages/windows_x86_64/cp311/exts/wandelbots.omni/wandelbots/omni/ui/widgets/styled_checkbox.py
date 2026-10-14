@@ -1,3 +1,5 @@
+from typing import Any
+
 import omni.ui as ui
 
 from wandelbots.omni.ui.wb_theme import (
@@ -7,7 +9,7 @@ from wandelbots.omni.ui.wb_theme import (
 
 
 def styled_checkbox(
-    model: ui.AbstractValueModel | None = None, **kwargs
+    model: ui.AbstractValueModel | None = None, **kwargs: Any
 ) -> ui.CheckBox:
     """Build a CheckBox with the NOVA purple-when-checked styling.
 

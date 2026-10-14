@@ -249,9 +249,7 @@ class ConvertPoseService:
             world_pose = PrimUtils.get_prim_pose(
                 pose_path, coordinate_system="world", stage=stage
             )
-            preferred_joint_values = GhostObjectUtils.get_preferred_joint_values(
-                pose_prim
-            )
+            preferred = GhostObjectUtils.read_preferred_configuration(pose_prim)
 
             # Build the ghost at a scratch path first — a failure here (e.g. no
             # TCP source found) must not delete the pose it would have replaced.
@@ -281,10 +279,9 @@ class ConvertPoseService:
             # The ghost origin is the TCP; reuse the pose's local transform so the
             # TCP coincides with where the pose was.
             PrimUtils.set_prim_pose(pose_path, pose_local, stage=stage)
-            if preferred_joint_values is not None:
-                GhostObjectUtils.set_preferred_joint_values(
-                    stage.GetPrimAtPath(pose_path), preferred_joint_values
-                )
+            GhostObjectUtils.write_preferred_configuration(
+                stage.GetPrimAtPath(pose_path), preferred
+            )
             return pose_path
         except Exception as exc:
             carb.log_error(
@@ -313,9 +310,7 @@ class ConvertPoseService:
             pose_local = PrimUtils.get_prim_pose(
                 pose_path, coordinate_system="local", stage=stage
             )
-            preferred_joint_values = GhostObjectUtils.get_preferred_joint_values(
-                pose_prim
-            )
+            preferred = GhostObjectUtils.read_preferred_configuration(pose_prim)
 
             # CopySpec replaces the destination spec in place (including stale
             # children/customData), so the pose is only ever overwritten once the
@@ -330,19 +325,14 @@ class ConvertPoseService:
                 )
                 return False
             PrimUtils.set_prim_pose(pose_path, pose_local, stage=stage)
-            # CopySpec above also copied the template's own preferredJointValues
-            # (if any). Restore this pose's own preference, or clear the
-            # inherited template value if it didn't have one — otherwise every
-            # pose without a manual selection would silently inherit the first
-            # pose's preferred config.
-            if preferred_joint_values is not None:
-                GhostObjectUtils.set_preferred_joint_values(
-                    stage.GetPrimAtPath(pose_path), preferred_joint_values
-                )
-            else:
-                GhostObjectUtils.clear_preferred_joint_values(
-                    stage.GetPrimAtPath(pose_path)
-                )
+            # CopySpec above also copied the template's own preferred
+            # configuration (if any). Restore this pose's own preference, or
+            # clear the inherited template value if it didn't have one - otherwise
+            # every pose without a manual selection would silently inherit the
+            # first pose's preferred config.
+            GhostObjectUtils.write_preferred_configuration(
+                stage.GetPrimAtPath(pose_path), preferred
+            )
             return True
         except Exception as exc:
             carb.log_error(f"Failed to copy ghost to pose '{pose_path}': {exc}")

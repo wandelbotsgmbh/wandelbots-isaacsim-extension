@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import weakref
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
+import carb.events
 import omni.ui as ui
 import omni.usd
 
@@ -24,7 +25,7 @@ class GridSettings(ui.VStack):
         on_any_prim_changed: Optional[Callable[[bool], None]] = None,
         on_overlay_color_changed: Optional[Callable[[list[float]], None]] = None,
         initial_overlay_color: Optional[list[float]] = None,
-        **kwargs,
+        **kwargs: Any,
     ):
         kwargs.setdefault("spacing", 6)
         kwargs.setdefault("height", 0)
@@ -68,24 +69,28 @@ class GridSettings(ui.VStack):
     @property
     def spacing(self) -> float:
         """Grid spacing in mm."""
-        return SceneUtils.value_to_millimeters(self._grid_spacing_model.as_float)
+        stage_value: float = self._grid_spacing_model.as_float
+        return SceneUtils.value_to_millimeters(stage_value)
 
     @property
     def range(self) -> float:
         """Grid range in mm."""
-        return SceneUtils.value_to_millimeters(self._grid_range_model.as_float)
+        stage_value: float = self._grid_range_model.as_float
+        return SceneUtils.value_to_millimeters(stage_value)
 
     @property
     def show_only_valid(self) -> bool:
         if self._show_only_valid_checkbox is None:
             return False
-        return self._show_only_valid_checkbox.model.get_value_as_bool()
+        show_only_valid: bool = self._show_only_valid_checkbox.model.get_value_as_bool()
+        return show_only_valid
 
     @property
     def any_prim(self) -> bool:
         if self._any_prim_checkbox is None:
             return False
-        return self._any_prim_checkbox.model.get_value_as_bool()
+        any_prim: bool = self._any_prim_checkbox.model.get_value_as_bool()
+        return any_prim
 
     def get_axes(self) -> tuple[bool, bool, bool]:
         return (
@@ -100,7 +105,7 @@ class GridSettings(ui.VStack):
             else True,
         )
 
-    def _on_stage_event(self, event) -> None:
+    def _on_stage_event(self, event: carb.events.IEvent) -> None:
         if event.type == int(omni.usd.StageEventType.OPENED):
             stage = omni.usd.get_context().get_stage()
             if stage is not None:

@@ -2,7 +2,7 @@ import asyncio
 import json
 import uuid
 import weakref
-from typing import Callable, Optional
+from typing import Awaitable, Callable, Optional, TypeAlias
 
 import carb
 from tenacity import RetryCallState, retry, stop_after_attempt, wait_exponential
@@ -24,27 +24,37 @@ from wandelbots.omni.core.networks.nats_connector import (
 from wandelbots.omni.instances.instances_api import get_instances_api
 from wandelbots_api_client.v2.exceptions import ApiException
 
-OnInitCallback = Callable[[dict[str, IOValue]], None]
-OnChangeCallback = Callable[[str, IOValue], None]
+# The API model IOValue is only a oneOf wrapper around one of these. This
+# service caches and hands around the unwrapped values and wraps them again
+# when it writes them back through the API.
+BusIOValue = IOBooleanValue | IOIntegerValue | IOFloatValue
+
+OnInitCallback = Callable[[dict[str, BusIOValue]], None]
+OnChangeCallback = Callable[[str, BusIOValue], None]
 
 
-def _log_bus_io_retry_state(state: RetryCallState):
+def _log_bus_io_retry_state(state: RetryCallState) -> None:
+    # tenacity only calls this after a failed attempt, so the outcome is set.
+    if state.outcome is None:
+        return
     carb.log_error(
         f"Bus IO connection error #{state.attempt_number} ({state.outcome.exception()}). "
         f"Reconnecting in {state.upcoming_sleep}s"
     )
 
 
-def get_io_value_from_dict(io_value_dict: dict) -> IOValue | None:
-    """Extract IO value from NATS message dict and convert to IOValue
-    Returns the actual value compatible with wb_models.IOValue
-    """
+def get_io_value_from_dict(io_value_dict: dict) -> BusIOValue | None:
+    """Extract IO value from NATS message dict and convert to a bus IO value"""
     io = io_value_dict.get("io")
     value = io_value_dict.get("value")
     value_type = io_value_dict.get("value_type")
 
     if value is None:
         carb.log_warn(f"IO value is None in {io_value_dict}")
+        return None
+
+    if not isinstance(io, str):
+        carb.log_warn(f"IO identifier is missing in {io_value_dict}")
         return None
 
     try:
@@ -74,13 +84,13 @@ def get_io_value_from_dict(io_value_dict: dict) -> IOValue | None:
 
 
 class Subscription:
-    Id = str
+    Id: TypeAlias = uuid.UUID
 
     def __init__(
         self,
-        unsubscribe: Callable[[str], None],
+        unsubscribe: Callable[[Id], None],
         on_change: OnChangeCallback,
-        get_value: Callable[[str], IOValue | None],
+        get_value: Callable[[str], Awaitable[BusIOValue | None]],
         on_init: Optional[OnInitCallback] = None,
     ):
         self.id: Subscription.Id = uuid.uuid4()
@@ -109,12 +119,12 @@ class BusIOStream:
     ):
         self.cell = cell
         self.subscription_ios: dict[Subscription.Id, list[str]] = {}
-        self.subscriptions: weakref.WeakKeyDictionary[Subscription.Id, Subscription] = (
-            weakref.WeakValueDictionary()
-        )
+        self.subscriptions: weakref.WeakValueDictionary[
+            Subscription.Id, Subscription
+        ] = weakref.WeakValueDictionary()
         self._subscription_lock = asyncio.Lock()
         self.io_subscriptions: dict[str, weakref.WeakSet[Subscription]] = {}
-        self.io_cache: dict[str, IOValue] = {}
+        self.io_cache: dict[str, BusIOValue] = {}
         self._nats_lock = asyncio.Lock()
         self.api_configuration = api_configuration
 
@@ -151,7 +161,7 @@ class BusIOStream:
             carb.log_verbose(f"Bus IO Subscription {subscription.id} created")
             return subscription
 
-    async def get_io_value(self, io: str) -> IOValue | None:
+    async def get_io_value(self, io: str) -> BusIOValue | None:
         async with self._nats_lock:
             if io not in self.io_subscriptions:
                 raise ValueError(f"BusIOStream {self.cell} is not subscribed to {io}")
@@ -175,14 +185,14 @@ class BusIOStream:
             carb.log_error(f"Failed to get available Bus IOs: {ex}")
             return []
 
-    def _unsubscribe_callback(self, subscription_id: Subscription.Id):
+    def _unsubscribe_callback(self, subscription_id: Subscription.Id) -> None:
         loop = asyncio.get_event_loop()
         if loop.is_running():
             loop.create_task(self._unsubscribe(subscription_id))
         else:
             loop.run_until_complete(self._unsubscribe(subscription_id))
 
-    async def _unsubscribe(self, subscription_id: Subscription.Id):
+    async def _unsubscribe(self, subscription_id: Subscription.Id) -> None:
         carb.log_verbose(f"Unsubscribe Bus IO {subscription_id}")
         async with self._subscription_lock:
             stream_running = self._nats_service is not None
@@ -194,7 +204,7 @@ class BusIOStream:
             if stream_running and len(self.io_subscriptions.keys()) > 0:
                 await self.start_stream()
 
-    def _add_subscription(self, subscription: Subscription, ios: list[str]):
+    def _add_subscription(self, subscription: Subscription, ios: list[str]) -> None:
         self.subscriptions[subscription.id] = subscription
         self.subscription_ios[subscription.id] = ios
 
@@ -204,7 +214,7 @@ class BusIOStream:
             else:
                 self.io_subscriptions[io] = weakref.WeakSet([subscription])
 
-    def _remove_subscription(self, subscription_id: Subscription.Id):
+    def _remove_subscription(self, subscription_id: Subscription.Id) -> None:
         # remove from tracked subscriptions
         ios: list[str] = []
         if subscription_id in self.subscription_ios:
@@ -231,7 +241,7 @@ class BusIOStream:
         await self.stop_stream()
         await self.start_stream()
 
-    def _update_value(self, io: str, value: IOValue):
+    def _update_value(self, io: str, value: BusIOValue) -> None:
         # Check if we're subscribed to this IO
         if io not in self.io_subscriptions:
             return
@@ -318,7 +328,7 @@ class BusIOStream:
         wait=wait_exponential(multiplier=1, min=1, max=10),
         reraise=False,
     )
-    async def _connect(self, ios: list[str]):
+    async def _connect(self, ios: list[str]) -> None:
         watched_ios: list[str] = []
         try:
             async with get_api_client_from_config(self.api_configuration) as api_client:
@@ -329,6 +339,9 @@ class BusIOStream:
                 )
                 for io_value_obj in io_values_response:
                     io_value = io_value_obj.actual_instance
+                    if io_value is None:
+                        carb.log_warn(f"Bus IO value without a payload: {io_value_obj}")
+                        continue
                     io_id = io_value.io
                     if io_id not in ios:
                         continue
@@ -368,7 +381,15 @@ class BusIOStream:
             subscription = self.subscriptions[subscription_id]
             if not subscription.on_init:
                 continue
-            subscription.on_init({io: self.io_cache.get(io) for io in subscription_ios})
+            # An IO that could not be read is left out rather than reported as a
+            # None value.
+            subscription.on_init(
+                {
+                    io: self.io_cache[io]
+                    for io in subscription_ios
+                    if io in self.io_cache
+                }
+            )
 
         subject = f"nova.v2.cells.{self.cell}.bus-ios.ios"
         self._nats_service = NatsSubscriptionService(
@@ -449,7 +470,7 @@ class BusIOStreamService:
 
     async def get_io_value(
         self, api_configuration: ApiConfiguration, cell: str, io: str
-    ) -> IOValue | None:
+    ) -> BusIOValue | None:
         """Get cached Bus IO value from the service
 
         Returns the latest cached value or None if not available
@@ -483,8 +504,8 @@ class BusIOStreamService:
         api_configuration: ApiConfiguration,
         cell: str,
         io: str,
-        value: IOValue,
-    ):
+        value: BusIOValue,
+    ) -> None:
         """Set Bus IO value via API using BUSInputsOutputsApi.set_output_values"""
 
         carb.log_verbose(f"{cell} Set Bus IO {io} to {value}")

@@ -6,14 +6,14 @@ class OverlayRegistry:
     def __init__(self):
         self._overlays: dict[str, ViewportOverlay] = {}
 
-    def register_overlay(self, name: str, overlay: ViewportOverlay):
+    def register_overlay(self, name: str, overlay: ViewportOverlay) -> None:
         self._overlays[name] = overlay
         overlay.attach_to_viewport(get_active_viewport_window())
 
     def get_overlay(self, name: str) -> ViewportOverlay | None:
         return self._overlays.get(name)
 
-    def unregister_overlay(self, name: str):
+    def unregister_overlay(self, name: str) -> None:
         if name in self._overlays:
             del self._overlays[name]
 

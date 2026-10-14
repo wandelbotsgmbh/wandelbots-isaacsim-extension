@@ -12,11 +12,12 @@ import omni.usd
 from omni.kit.async_engine import run_coroutine
 from omni.kit.window.filepicker import FilePickerDialog
 from omni.usd import get_watcher
-from pxr import Usd
+from pxr import Sdf, Usd
 import wandelbots_api_client.v2 as wb_v2
 
 from wandelbots.omni.instances.instances_api import get_instances_api
 from wandelbots.omni.instances.models import (
+    NOVACellData,
     NOVAInstance,
     NOVAMotionGroupData,
 )
@@ -95,7 +96,7 @@ class RobotSpawnWindow:
         )
         self._build_ui()
 
-    def open(self, payload=None) -> None:
+    def open(self, payload: dict | None = None) -> None:
         self._selected_instance_idx = 0
         self._selected_motion_group_idx = 0
         self._selected_manufacturer_idx = 0
@@ -215,7 +216,9 @@ class RobotSpawnWindow:
                             def _on_preview_color_changed(
                                 model: ui.AbstractItemModel,
                                 item: ui.AbstractItem,
-                                weak_self=weakref.ref(self),
+                                weak_self: weakref.ref[RobotSpawnWindow] = weakref.ref(
+                                    self
+                                ),
                             ) -> None:
                                 ws = weak_self()
                                 if not ws:
@@ -272,7 +275,9 @@ class RobotSpawnWindow:
         if stage is None:
             return
 
-        def _on_location_picked(prim, ws=weakref.ref(self)) -> None:
+        def _on_location_picked(
+            prim: Usd.Prim, ws: weakref.ref[RobotSpawnWindow] = weakref.ref(self)
+        ) -> None:
             obj = ws()
             if obj is None:
                 return
@@ -303,7 +308,10 @@ class RobotSpawnWindow:
 
         prim_path = self._location_prim.GetPath().pathString
 
-        def _on_location_changed(path=None, ws=weakref.ref(self)) -> None:
+        def _on_location_changed(
+            path: Sdf.Path | None = None,
+            ws: weakref.ref[RobotSpawnWindow] = weakref.ref(self),
+        ) -> None:
             obj = ws()
             if obj is None:
                 return
@@ -326,11 +334,13 @@ class RobotSpawnWindow:
 
     def _refresh_instances(self) -> None:
         api = get_instances_api()
-        self._instances = [
+        instances: list[NOVAInstance] = [
             inst
-            for instances in api.get_cloud_instances().values()
-            for inst in instances
-        ] + api.get_custom_instances()
+            for cloud_instances in api.get_cloud_instances().values()
+            for inst in cloud_instances
+        ]
+        instances.extend(api.get_custom_instances())
+        self._instances = instances
 
     def _rebuild_instance_row(self) -> None:
         if self._instance_frame is None:
@@ -347,7 +357,9 @@ class RobotSpawnWindow:
             )
 
             def _on_instance_changed(
-                model: ui.AbstractItemModel, _, ws=weakref.proxy(self)
+                model: ui.AbstractItemModel,
+                _: ui.AbstractItem | None,
+                ws: RobotSpawnWindow = weakref.proxy(self),
             ) -> None:
                 new_idx = model.get_item_value_model().as_int
                 if new_idx == ws._selected_instance_idx:  # spurious event on creation
@@ -393,7 +405,9 @@ class RobotSpawnWindow:
             combo.enabled = bool(self._motion_groups)
 
             def _on_motion_group_changed(
-                model: ui.AbstractItemModel, _, ws=weakref.proxy(self)
+                model: ui.AbstractItemModel,
+                _: ui.AbstractItem | None,
+                ws: RobotSpawnWindow = weakref.proxy(self),
             ) -> None:
                 new_idx = model.get_item_value_model().as_int
                 if new_idx == ws._selected_motion_group_idx:
@@ -469,7 +483,9 @@ class RobotSpawnWindow:
                 combo.enabled = has_instance
 
                 def _on_manufacturer_changed(
-                    model: ui.AbstractItemModel, _, ws=weakref.proxy(self)
+                    model: ui.AbstractItemModel,
+                    _: ui.AbstractItem | None,
+                    ws: RobotSpawnWindow = weakref.proxy(self),
                 ) -> None:
                     ws._selected_manufacturer_idx = model.get_item_value_model().as_int
                     ws._start_model_fetch()
@@ -509,7 +525,9 @@ class RobotSpawnWindow:
             )
 
             def _on_model_changed(
-                model: ui.AbstractItemModel, _, ws=weakref.proxy(self)
+                model: ui.AbstractItemModel,
+                _: ui.AbstractItem | None,
+                ws: RobotSpawnWindow = weakref.proxy(self),
             ) -> None:
                 ws._selected_model_idx = model.get_item_value_model().as_int
                 ws._update_preview()
@@ -520,7 +538,7 @@ class RobotSpawnWindow:
             self._update_preview()
 
     @staticmethod
-    def _extract_motion_groups(cells) -> list[NOVAMotionGroupData]:
+    def _extract_motion_groups(cells: list[NOVACellData]) -> list[NOVAMotionGroupData]:
         return [
             mg
             for cell in cells
@@ -612,14 +630,17 @@ class RobotSpawnWindow:
     def _resolve_pending_model_name(self) -> str:
         """The catalog entry matching the pending model name, or the raw name
         when the catalog has none."""
-        normalized = _normalize_model_name(self._pending_model_name)
+        pending_model_name = self._pending_model_name
+        if pending_model_name is None:
+            raise ValueError("No pending model name to resolve")
+        normalized = _normalize_model_name(pending_model_name)
         return next(
             (
                 model_name
                 for model_name in self._models
                 if _normalize_model_name(model_name) == normalized
             ),
-            self._pending_model_name,
+            pending_model_name,
         )
 
     async def _fetch_models(self) -> None:
@@ -694,8 +715,11 @@ class RobotSpawnWindow:
     def _open_folder_picker(self) -> None:
         model = self._models[min(self._selected_model_idx, len(self._models) - 1)]
 
-        def _on_apply(filename: str, path: str, ws=weakref.proxy(self)) -> None:
-            ws._file_picker.hide()
+        def _on_apply(
+            filename: str, path: str, ws: RobotSpawnWindow = weakref.proxy(self)
+        ) -> None:
+            if ws._file_picker is not None:
+                ws._file_picker.hide()
             if filename and "://" in path:
                 download_path = path.rstrip("/") + "/" + filename
             elif filename:
@@ -704,8 +728,11 @@ class RobotSpawnWindow:
                 download_path = path
             run_coroutine(ws._spawn_robot(download_path))
 
-        def _on_picker_cancel(filename: str, path: str, ws=weakref.proxy(self)) -> None:
-            ws._file_picker.hide()
+        def _on_picker_cancel(
+            filename: str, path: str, ws: RobotSpawnWindow = weakref.proxy(self)
+        ) -> None:
+            if ws._file_picker is not None:
+                ws._file_picker.hide()
             ws.window.visible = True
             ws.window.focus()
 

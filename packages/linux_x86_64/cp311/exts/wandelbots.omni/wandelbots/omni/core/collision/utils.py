@@ -1,6 +1,5 @@
 import carb
 import wandelbots_api_client.v2 as nova_api
-from typing import cast
 from pxr import Sdf, Usd
 import wandelbots.omni.core.collision.shapes as collision_shapes
 from wandelbots.omni.usd.schema_utils import SchemaUtils
@@ -151,20 +150,26 @@ def merge_link_chain_extras(
     return merged
 
 
+def collider_pose_values(
+    collider: nova_api.models.Collider | collision_shapes.Collider,
+) -> list[float]:
+    """The collider's offset from its reference frame as NOVA sends it:
+    position in millimeters followed by a rotation vector in radians. A
+    collider without a pose sits at the frame's origin."""
+    pose = collider.pose
+    if pose is None:
+        return [0.0] * 6
+    position = pose.position if pose.position else [0.0, 0.0, 0.0]
+    orientation = pose.orientation if pose.orientation else [0.0, 0.0, 0.0]
+    return [float(value) for value in list(position) + list(orientation)]
+
+
 def to_nova_collider(
     shape: collision_shapes.Collider,
 ) -> nova_api.models.Collider:
     pose = nova_api.models.Pose(
-        position=[
-            shape.pose.position[0],
-            shape.pose.position[1],
-            shape.pose.position[2],
-        ],
-        orientation=[
-            shape.pose.orientation[0],
-            shape.pose.orientation[1],
-            shape.pose.orientation[2],
-        ],
+        position=shape.pose.position,
+        orientation=shape.pose.orientation,
     )
 
     if isinstance(shape.shape, collision_shapes.Sphere):
@@ -224,10 +229,7 @@ def to_nova_collider(
             shape=nova_api.models.ColliderShape(
                 nova_api.models.ConvexHull(
                     shape_type="convex_hull",
-                    vertices=cast(
-                        collision_shapes.ConvexHull,
-                        shape.shape,
-                    ).vertices,
+                    vertices=shape.shape.vertices,
                 )
             ),
             pose=pose,

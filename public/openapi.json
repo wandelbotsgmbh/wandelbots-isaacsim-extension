@@ -3,7 +3,7 @@
     "info": {
         "title": "Wandelbots NOVA - Isaac Sim Extension API",
         "description": "This extension enables seamless connection between NVIDIA Isaac Sim\u2122 and Wandelbots NOVA. Wandelbots NOVA simplifies the programming of industrial robots and cobots from multiple brands, allowing users to easily configure various robot models and teach them through an intuitive interface or by leveraging their preferred programming languages via APIs. Start programming your favorite robot brands like ABB, FANUC, KUKA, Staeubli, Techman, Universal Robots and Yaskawa in an Omniverse simulation scene, benefitting from its realistic behaviour.\n\nThe API provides comprehensive capabilities including:\n- **Stage Management**: Load, save, and manipulate USD stages\n- **Prims & Scene Graph**: Create and modify scene primitives and hierarchies\n- **Cameras**: Configure virtual cameras and viewports for visualization\n- **Motion Groups**: Define and control robot motion groups and kinematics\n- **Teaching & Trajectory**: Record, playback, and execute robot trajectories\n- **Collision Detection**: Manage collision worlds and colliders for safe path planning\n- **Nucleus Integration**: Access Omniverse Nucleus storage and collaboration features\n- **UI Control**: Interact with the Isaac Sim user interface programmatically",
-        "version": "2.74.0"
+        "version": "2.76.0"
     },
     "paths": {
         "/stage/scene": {
@@ -632,7 +632,14 @@
                         "in": "query",
                         "required": false,
                         "schema": {
-                            "type": "string",
+                            "anyOf": [
+                                {
+                                    "type": "string"
+                                },
+                                {
+                                    "type": "null"
+                                }
+                            ],
                             "title": "Prim Path"
                         }
                     }
@@ -1227,6 +1234,14 @@
                 "responses": {
                     "200": {
                         "description": "Successfully fetched color image from camera",
+                        "headers": {
+                            "X-Camera-Intrinsics": {
+                                "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, as a JSON array, computed for the requested capture resolution.",
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
                         "content": {
                             "image/png": {
                                 "schema": {
@@ -1335,17 +1350,7 @@
                         "content": {
                             "application/json": {
                                 "schema": {
-                                    "type": "array",
-                                    "items": {
-                                        "type": "array",
-                                        "items": {
-                                            "type": "array",
-                                            "items": {
-                                                "type": "number"
-                                            }
-                                        }
-                                    },
-                                    "title": "Response Capture Normals Image"
+                                    "$ref": "#/components/schemas/NormalsCaptureResult"
                                 }
                             },
                             "image/png": {
@@ -1358,6 +1363,14 @@
                                 "schema": {
                                     "type": "string",
                                     "format": "binary"
+                                }
+                            }
+                        },
+                        "headers": {
+                            "X-Camera-Intrinsics": {
+                                "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, as a JSON array, computed for the requested capture resolution.",
+                                "schema": {
+                                    "type": "string"
                                 }
                             }
                         }
@@ -1522,6 +1535,14 @@
                                     "format": "binary"
                                 }
                             }
+                        },
+                        "headers": {
+                            "X-Camera-Intrinsics": {
+                                "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, as a JSON array, computed for the requested capture resolution.",
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
                         }
                     },
                     "404": {
@@ -1614,6 +1635,14 @@
                             "application/json": {
                                 "schema": {
                                     "$ref": "#/components/schemas/PointCloud"
+                                }
+                            }
+                        },
+                        "headers": {
+                            "X-Camera-Intrinsics": {
+                                "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, as a JSON array, computed for the requested capture resolution.",
+                                "schema": {
+                                    "type": "string"
                                 }
                             }
                         }
@@ -1718,11 +1747,7 @@
                         "content": {
                             "application/json": {
                                 "schema": {
-                                    "type": "array",
-                                    "items": {
-                                        "$ref": "#/components/schemas/BoundingBox2D"
-                                    },
-                                    "title": "Response Capture Boundingbox 2D"
+                                    "$ref": "#/components/schemas/BoundingBox2DCaptureResult"
                                 }
                             },
                             "image/png": {
@@ -1735,6 +1760,14 @@
                                 "schema": {
                                     "type": "string",
                                     "format": "binary"
+                                }
+                            }
+                        },
+                        "headers": {
+                            "X-Camera-Intrinsics": {
+                                "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, as a JSON array, computed for the requested capture resolution.",
+                                "schema": {
+                                    "type": "string"
                                 }
                             }
                         }
@@ -1847,11 +1880,7 @@
                         "content": {
                             "application/json": {
                                 "schema": {
-                                    "type": "array",
-                                    "items": {
-                                        "$ref": "#/components/schemas/BoundingBox3D"
-                                    },
-                                    "title": "Response Capture Boundingbox 3D"
+                                    "$ref": "#/components/schemas/BoundingBox3DCaptureResult"
                                 }
                             },
                             "image/png": {
@@ -1864,6 +1893,14 @@
                                 "schema": {
                                     "type": "string",
                                     "format": "binary"
+                                }
+                            }
+                        },
+                        "headers": {
+                            "X-Camera-Intrinsics": {
+                                "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, as a JSON array, computed for the requested capture resolution.",
+                                "schema": {
+                                    "type": "string"
                                 }
                             }
                         }
@@ -1990,6 +2027,14 @@
                                     "format": "binary"
                                 }
                             }
+                        },
+                        "headers": {
+                            "X-Camera-Intrinsics": {
+                                "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, as a JSON array, computed for the requested capture resolution.",
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
                         }
                     },
                     "404": {
@@ -2112,6 +2157,14 @@
                                 "schema": {
                                     "type": "string",
                                     "format": "binary"
+                                }
+                            }
+                        },
+                        "headers": {
+                            "X-Camera-Intrinsics": {
+                                "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, as a JSON array, computed for the requested capture resolution.",
+                                "schema": {
+                                    "type": "string"
                                 }
                             }
                         }
@@ -2303,7 +2356,14 @@
                         "in": "query",
                         "required": false,
                         "schema": {
-                            "type": "string",
+                            "anyOf": [
+                                {
+                                    "type": "string"
+                                },
+                                {
+                                    "type": "null"
+                                }
+                            ],
                             "title": "Prim Path"
                         }
                     }
@@ -3558,6 +3618,40 @@
                 ],
                 "title": "2D Bounding Box"
             },
+            "BoundingBox2DCaptureResult": {
+                "properties": {
+                    "bounding_boxes": {
+                        "items": {
+                            "$ref": "#/components/schemas/BoundingBox2D"
+                        },
+                        "type": "array",
+                        "title": "Bounding Boxes",
+                        "description": "One entry per labelled object in view."
+                    },
+                    "camera_intrinsics": {
+                        "items": {
+                            "items": {
+                                "type": "number"
+                            },
+                            "type": "array",
+                            "maxItems": 3,
+                            "minItems": 3
+                        },
+                        "type": "array",
+                        "maxItems": 3,
+                        "minItems": 3,
+                        "title": "Camera Intrinsics",
+                        "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, computed for the requested capture resolution."
+                    }
+                },
+                "type": "object",
+                "required": [
+                    "bounding_boxes",
+                    "camera_intrinsics"
+                ],
+                "title": "BoundingBox2DCaptureResult",
+                "description": "Pixel-space boxes and the matrix they were measured with."
+            },
             "BoundingBox3D": {
                 "properties": {
                     "label": {
@@ -3608,6 +3702,40 @@
                     "transform"
                 ],
                 "title": "3D Bounding Box"
+            },
+            "BoundingBox3DCaptureResult": {
+                "properties": {
+                    "bounding_boxes": {
+                        "items": {
+                            "$ref": "#/components/schemas/BoundingBox3D"
+                        },
+                        "type": "array",
+                        "title": "Bounding Boxes",
+                        "description": "One entry per labelled object in view."
+                    },
+                    "camera_intrinsics": {
+                        "items": {
+                            "items": {
+                                "type": "number"
+                            },
+                            "type": "array",
+                            "maxItems": 3,
+                            "minItems": 3
+                        },
+                        "type": "array",
+                        "maxItems": 3,
+                        "minItems": 3,
+                        "title": "Camera Intrinsics",
+                        "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, computed for the requested capture resolution."
+                    }
+                },
+                "type": "object",
+                "required": [
+                    "bounding_boxes",
+                    "camera_intrinsics"
+                ],
+                "title": "BoundingBox3DCaptureResult",
+                "description": "Oriented boxes and the matrix that projects them."
             },
             "Box": {
                 "properties": {
@@ -4085,6 +4213,18 @@
                             }
                         ],
                         "title": "Preferred Joint Values"
+                    },
+                    "preferred_kinematic_configuration": {
+                        "anyOf": [
+                            {
+                                "additionalProperties": true,
+                                "type": "object"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "title": "Preferred Kinematic Configuration"
                     }
                 },
                 "type": "object",
@@ -4269,6 +4409,18 @@
                             }
                         ],
                         "title": "Preferred Joint Values"
+                    },
+                    "preferred_kinematic_configuration": {
+                        "anyOf": [
+                            {
+                                "additionalProperties": true,
+                                "type": "object"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "title": "Preferred Kinematic Configuration"
                     }
                 },
                 "type": "object",
@@ -4342,12 +4494,28 @@
                     "info": {
                         "$ref": "#/components/schemas/InstanceSegmentationInfo",
                         "description": "Instance segmentation metadata"
+                    },
+                    "camera_intrinsics": {
+                        "items": {
+                            "items": {
+                                "type": "number"
+                            },
+                            "type": "array",
+                            "maxItems": 3,
+                            "minItems": 3
+                        },
+                        "type": "array",
+                        "maxItems": 3,
+                        "minItems": 3,
+                        "title": "Camera Intrinsics",
+                        "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, computed for the requested capture resolution."
                     }
                 },
                 "type": "object",
                 "required": [
                     "data",
-                    "info"
+                    "info",
+                    "camera_intrinsics"
                 ],
                 "title": "InstanceSegmentationData"
             },
@@ -4438,6 +4606,7 @@
                         "type": "string",
                         "title": "Controller",
                         "description": "Id of controller. A of <A>@<B> is used if motion group has this format",
+                        "default": "",
                         "example": "ur10e"
                     },
                     "response_rate": {
@@ -4460,6 +4629,46 @@
                     "motion_group"
                 ],
                 "title": "MotionStreamConfiguration"
+            },
+            "NormalsCaptureResult": {
+                "properties": {
+                    "normals": {
+                        "items": {
+                            "items": {
+                                "items": {
+                                    "type": "number"
+                                },
+                                "type": "array"
+                            },
+                            "type": "array"
+                        },
+                        "type": "array",
+                        "title": "Normals",
+                        "description": "Per-pixel surface normal. Pixels without geometry carry no normal and are returned as 0.0, since JSON cannot represent the non-finite value the annotator puts there."
+                    },
+                    "camera_intrinsics": {
+                        "items": {
+                            "items": {
+                                "type": "number"
+                            },
+                            "type": "array",
+                            "maxItems": 3,
+                            "minItems": 3
+                        },
+                        "type": "array",
+                        "maxItems": 3,
+                        "minItems": 3,
+                        "title": "Camera Intrinsics",
+                        "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, computed for the requested capture resolution."
+                    }
+                },
+                "type": "object",
+                "required": [
+                    "normals",
+                    "camera_intrinsics"
+                ],
+                "title": "NormalsCaptureResult",
+                "description": "Surface normals and the matrix needed to interpret them."
             },
             "NucleusServerMetadata": {
                 "properties": {
@@ -4659,13 +4868,29 @@
                         "type": "array",
                         "title": "Normals",
                         "description": "List of surface normals for each point"
+                    },
+                    "camera_intrinsics": {
+                        "items": {
+                            "items": {
+                                "type": "number"
+                            },
+                            "type": "array",
+                            "maxItems": 3,
+                            "minItems": 3
+                        },
+                        "type": "array",
+                        "maxItems": 3,
+                        "minItems": 3,
+                        "title": "Camera Intrinsics",
+                        "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, computed for the requested capture resolution."
                     }
                 },
                 "type": "object",
                 "required": [
                     "points",
                     "colors",
-                    "normals"
+                    "normals",
+                    "camera_intrinsics"
                 ],
                 "title": "Point Cloud"
             },
@@ -4781,7 +5006,7 @@
                         },
                         "type": "array",
                         "title": "Prim Paths",
-                        "descirption": "Prims which will replace the selection"
+                        "description": "Prims which will replace the selection"
                     }
                 },
                 "type": "object",
@@ -4933,12 +5158,28 @@
                     "info": {
                         "$ref": "#/components/schemas/SemanticSegmentationInfo",
                         "description": "Semantic segmentation metadata"
+                    },
+                    "camera_intrinsics": {
+                        "items": {
+                            "items": {
+                                "type": "number"
+                            },
+                            "type": "array",
+                            "maxItems": 3,
+                            "minItems": 3
+                        },
+                        "type": "array",
+                        "maxItems": 3,
+                        "minItems": 3,
+                        "title": "Camera Intrinsics",
+                        "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, computed for the requested capture resolution."
                     }
                 },
                 "type": "object",
                 "required": [
                     "data",
-                    "info"
+                    "info",
+                    "camera_intrinsics"
                 ],
                 "title": "SemanticSegmentationData"
             },
@@ -4997,6 +5238,9 @@
                     }
                 },
                 "type": "object",
+                "required": [
+                    "timeline"
+                ],
                 "title": "SimulationState"
             },
             "SkillMetadata": {

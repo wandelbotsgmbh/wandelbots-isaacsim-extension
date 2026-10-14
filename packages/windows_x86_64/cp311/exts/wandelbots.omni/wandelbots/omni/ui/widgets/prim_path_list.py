@@ -160,7 +160,7 @@ class PrimPathList:
         return list(self._paths)
 
     @paths.setter
-    def paths(self, value: list[str]):
+    def paths(self, value: list[str]) -> None:
         self._paths = list(value)
         self._rebuild()
 
@@ -210,15 +210,15 @@ class PrimPathList:
             targets_limit=0, on_targets_selected=self._on_targets_selected
         )
 
-    def _on_targets_selected(self, paths: list[str]):
+    def _on_targets_selected(self, paths: list[str]) -> None:
         for path in paths:
             if path not in self._paths:
                 self._paths.append(path)
         self._rebuild()
         self._notify_changed()
 
-    def _replace_path(self, old_path: str):
-        def on_selected(paths: list[str]):
+    def _replace_path(self, old_path: str) -> None:
+        def on_selected(paths: list[str]) -> None:
             if not paths:
                 return
             try:
@@ -231,7 +231,7 @@ class PrimPathList:
 
         self._picker.show(targets_limit=1, on_targets_selected=on_selected)
 
-    def _remove_path(self, path: str):
+    def _remove_path(self, path: str) -> None:
         if path in self._paths:
             self._paths.remove(path)
 
@@ -242,7 +242,7 @@ class PrimPathList:
 
         run_coroutine(_deferred())
 
-    def reset(self, stage: Usd.Stage | None = None):
+    def reset(self, stage: Usd.Stage | None = None) -> None:
         self._paths.clear()
         if stage is not None:
             self._picker.clean()

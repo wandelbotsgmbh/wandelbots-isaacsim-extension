@@ -4,7 +4,8 @@ import omni.usd
 import omni.ui
 from pxr import UsdGeom
 import omni.usd
-from pydantic import BaseModel, Field, RootModel
+from pydantic import BaseModel, Field, RootModel, ValidationError
+from wandelbots_api_client.v2.exceptions import ApiException
 from wandelbots.omni.datatypes import UsdStageModel
 from wandelbots.omni.manipulators import get_scene_motion_group_prim_paths
 import omni.timeline
@@ -23,7 +24,7 @@ from fastapi import (
 )
 from wandelbots.omni.environment import host_database
 from wandelbots.omni.manipulators import (
-    MotionGroup,
+    MotionGroupConfiguration,
     MotionGroupService,
     get_motion_group_service,
 )
@@ -36,9 +37,7 @@ TimelineAction = Literal["play", "pause", "stop"]
 
 
 class SimulationState(BaseModel):
-    timeline: TimelineState = Field(
-        default=None, description="State simulation timeline"
-    )
+    timeline: TimelineState = Field(..., description="State simulation timeline")
 
 
 class StageUnits(BaseModel):
@@ -82,7 +81,7 @@ async def get_active_scene() -> str:
     Fetches the current active scene in the scene
     """
     try:
-        uri = omni.usd.get_context().get_stage_url()
+        uri: str = omni.usd.get_context().get_stage_url()
         return uri
     except Exception as e:
         raise HTTPException(500, f"Unable to fetch active scene : {e}")
@@ -105,7 +104,7 @@ async def list_stage_motion_groups() -> StageMotionGroupsResponse:
     Returns:
         list of robot prim paths
     """
-    return get_scene_motion_group_prim_paths()
+    return StageMotionGroupsResponse(get_scene_motion_group_prim_paths())
 
 
 @stage_router.get(
@@ -158,7 +157,7 @@ async def update_stage_units(
         raise HTTPException(500, f"Unable to set scene units: {e}")
 
 
-def apply_timeline_state(state: TimelineState):
+def apply_timeline_state(state: TimelineState) -> None:
     timeline = omni.timeline.get_timeline_interface()
     if state == "playing":
         timeline.play()
@@ -202,8 +201,7 @@ def get_timeline_state() -> TimelineState:
         return "playing"
     if timeline.is_stopped():
         return "stopped"
-    if not timeline.is_playing():
-        return "paused"
+    return "paused"
 
 
 @stage_router.get(
@@ -214,7 +212,7 @@ def get_timeline_state() -> TimelineState:
         status.HTTP_200_OK: {"description": "Successfully retrieved simulation status"},
     },
 )
-async def simulation_state() -> bool:
+async def simulation_state() -> SimulationState:
     """
     Fetches if the simulation is running or stopped as a boolean
     """
@@ -227,6 +225,56 @@ async def simulation_state() -> bool:
 data_router = APIRouter(prefix="/data", tags=["Data"])
 
 RobotServiceDep = Annotated[MotionGroupService, Depends(get_motion_group_service)]
+
+
+def _as_mapping(value: object, message: str) -> dict:
+    """A key written with no value loads as None and counts as empty."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise HTTPException(422, message)
+    return value
+
+
+def read_scene_configuration(
+    content: bytes,
+) -> tuple[str | None, list[MotionGroupConfiguration]]:
+    """Returns the scene uri and the robots of an uploaded configuration.
+
+    Raises HTTPException 400 for text that is not yaml and 422 for yaml of the
+    wrong shape, so a bad file never reaches the 500 path.
+    """
+    try:
+        config = yaml.safe_load(content.decode("utf-8"))
+    except (UnicodeDecodeError, yaml.YAMLError) as error:
+        raise HTTPException(
+            400, f"Invalid yaml file format for omniservice configuration: {error}"
+        ) from error
+    if not isinstance(config, dict):
+        raise HTTPException(422, "The configuration must be a mapping of keys")
+
+    scene = _as_mapping(config.get("scene"), "scene must be a mapping with a uri")
+    uri = scene.get("uri")
+    if uri is not None and not isinstance(uri, str):
+        raise HTTPException(422, "The scene uri must be a string")
+    # The yaml key is only a label; a motion group is identified by its prim path.
+    robots = _as_mapping(
+        config.get("robots"), "robots must be a mapping of name to robot"
+    )
+    configurations = []
+    for label, robot in robots.items():
+        robot = _as_mapping(
+            robot, f"Robot '{label}' must be a mapping with a configuration"
+        )
+        try:
+            configurations.append(
+                MotionGroupConfiguration.model_validate(robot.get("configuration", {}))
+            )
+        except ValidationError as error:
+            raise HTTPException(
+                422, f"Invalid configuration for robot '{label}': {error}"
+            ) from error
+    return uri, configurations
 
 
 @stage_router.post(
@@ -259,35 +307,33 @@ async def import_configuration(
     - `streams`: the streams which you want to configure
     """
     # ToDo: verify this functionality after setting periphery
+    uri, configurations = read_scene_configuration(await file.read())
     try:
-        yaml_content = await file.read()
-        config = yaml.safe_load(yaml_content.decode("utf-8"))
-    except Exception as e:
-        raise HTTPException(
-            400, f"Invalid yaml file format for omniservice configuration: {e}"
-        )
-
-    try:
-        # load scene
-        uri = config.get("scene", {}).get("uri")
         if uri:
             success, error = await omni.usd.get_context().open_stage_async(uri)
             if not success:
                 raise HTTPException(404, f"Failed to open - {uri}")
+        for configuration in configurations:
+            await robot_service.create_motion_group(configuration)
 
-        # configure robots
-        for identifier, val in config.get("robots", {}).items():
-            config_data: MotionGroup.Configuration = val.get("configuration", {})
-            config_data.identifier = identifier
-            await robot_service.create_robot(config_data)
-
+    except HTTPException:
+        raise
     except Exception as e:
-        if "404" in e:
-            raise HTTPException(status_code=404, detail=f"Resource not found: {e}")
-        elif "401" in e:
-            raise HTTPException(status_code=401, detail=f"Unauthorized: {e}")
-        else:
-            raise HTTPException(status_code=500, detail=f"Unexpected error: {e}")
+        # The status comes from whatever failed, not from the message text.
+        # create_motion_group wraps it in a RuntimeError, so the original is
+        # reached through the chain: validate_request raises HTTPException,
+        # the API client raises ApiException.
+        cause = e.__cause__
+        if isinstance(cause, HTTPException):
+            raise HTTPException(
+                status_code=cause.status_code, detail=cause.detail
+            ) from e
+        api_error = e if isinstance(e, ApiException) else cause
+        if isinstance(api_error, ApiException) and api_error.status in (401, 404):
+            raise HTTPException(
+                status_code=api_error.status, detail=f"{api_error.reason}: {e}"
+            ) from e
+        raise HTTPException(status_code=500, detail=f"Unexpected error: {e}") from e
 
 
 @stage_router.get(

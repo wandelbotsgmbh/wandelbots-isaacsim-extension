@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 import carb
 import omni.ui as ui
@@ -9,8 +9,10 @@ from pxr import Usd
 from wandelbots.omni.instances.instances_service import NOVAInstancesService
 from wandelbots.omni.instances.models import NOVAInstance
 from wandelbots.omni.instances.stage_discovery import find_robot_prim
+from wandelbots.omni.manipulators import MotionGroupConfiguration
 from wandelbots.omni.manipulators.utils import get_scene_motion_group_prim_paths
 from wandelbots.omni.ui.colors import NOVAColor
+from wandelbots.omni.ui.utils import weak_cb
 from wandelbots.omni.ui.widgets.collapsible_section import CollapsibleSection
 
 from wandelbots.omni.ui.instances.articulations.unassigned_articulation_row import (
@@ -31,8 +33,8 @@ class UnassignedArticulations(ui.VStack):
         instances: list[NOVAInstance],
         instances_service: NOVAInstancesService,
         on_created: Optional[Callable[[], None]] = None,
-        **kwargs,
-    ):
+        **kwargs: Any,
+    ) -> None:
         kwargs.setdefault("height", 0)
         super().__init__(**kwargs)
 
@@ -77,12 +79,12 @@ class UnassignedArticulations(ui.VStack):
                             prim=prim,
                             instances=self._instances,
                             instances_service=self._instances_service,
-                            on_expand=lambda r, _self=self: _self._on_row_expanded(r),
+                            on_expand=weak_cb(self, "_on_row_expanded"),
                             on_created=self._on_created,
                         )
                         self._rows.append(row)
 
-    def _on_row_expanded(self, row: UnassignedArticulationRow):
+    def _on_row_expanded(self, row: UnassignedArticulationRow) -> None:
         if self._expanded_row and self._expanded_row is not row:
             self._expanded_row.collapse()
         self._expanded_row = row
@@ -130,7 +132,7 @@ class UnassignedArticulations(ui.VStack):
             carb.log_warn(f"[Unassigned] Error finding prims: {e}")
             return []
 
-    def _is_assigned_to_known_instance(self, config) -> bool:
+    def _is_assigned_to_known_instance(self, config: MotionGroupConfiguration) -> bool:
         # Assigned as soon as a known reachable instance owns the connection; a
         # controller that instance no longer reports is handled in its own
         # section (Create Virtual Controller). Foreign and unreachable hosts fall

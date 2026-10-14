@@ -1,5 +1,53 @@
 # Changelog - Wandelbots NOVA x Nvidia Isaac Sim
 
+## 2.76.0 (2026-10-13)
+
+### Features
+
+* **camera:** Answer every capture with the camera intrinsics
+
+## 2.75.0 (2026-10-07)
+
+### Features
+
+* **teaching:** Use NOVA kinematic configurations for pose selection
+
+## 2.74.6 (2026-09-25)
+
+### Bug Fixes
+
+* Keep held prims' xformOps when the Contact Gripper fixes a prim so PhysX tensor views survive a grab
+
+## 2.74.5 (2026-09-25)
+
+### Bug Fixes
+
+* **nucleus:** Read servers from the connection manager registry
+
+## 2.74.4 (2026-09-25)
+
+### Bug Fixes
+
+* **manipulators:** Read the NOVA model in the units of the scene
+
+## 2.74.3 (2026-09-25)
+
+### Bug Fixes
+
+* **instances:** Refresh only the connected row and order the sections
+
+## 2.74.2 (2026-09-24)
+
+### Bug Fixes
+
+* **CSI-3078:** Keep a deleted ghost from emptying the mesh cache
+
+## 2.74.1 (2026-09-24)
+
+### Bug Fixes
+
+* **CSI-2327:** Clear the type checker and make it blocking
+
 ## 2.74.0 (2026-09-24)
 
 ### Features

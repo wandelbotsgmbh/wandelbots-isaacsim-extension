@@ -224,6 +224,7 @@ class TestCameraCaptureDataHandling(omni.kit.test.AsyncTestCase):
         UsdGeom.SetStageMetersPerUnit(
             omni.usd.get_context().get_stage(), 0.01
         )  # centimeter stage
+        UsdGeom.Camera.Define(omni.usd.get_context().get_stage(), "/World/Camera")
         capture = {
             "data": np.array([[1.0, 2.0, 3.0]]),
             "info": {
@@ -237,6 +238,33 @@ class TestCameraCaptureDataHandling(omni.kit.test.AsyncTestCase):
                 pointcloud = await self.service.get_pointcloud("/World/Camera", (1, 1))
         # 1 cm = 10 mm
         self.assertEqual(pointcloud.points, [[10.0, 20.0, 30.0]])
+
+    async def test_pointcloud_carries_the_intrinsics_of_its_camera(self):
+        """The matrix belongs to the capture resolution, not the camera's own."""
+        await omni.usd.get_context().new_stage_async()
+        stage = omni.usd.get_context().get_stage()
+        camera = UsdGeom.Camera.Define(stage, "/World/Camera")
+        camera.GetFocalLengthAttr().Set(24.0)
+        camera.GetHorizontalApertureAttr().Set(20.955)
+        capture = {
+            "data": np.array([[1.0, 2.0, 3.0]]),
+            "info": {
+                "pointRgb": np.array([[255, 0, 0, 255]]),
+                "pointNormals": np.array([[0.0, 0.0, 1.0, 0.0]]),
+            },
+        }
+        identity = mock.AsyncMock(return_value=np.eye(4))
+        with _capture_returning(capture):
+            with mock.patch.object(SyntheticDataUtils, "get_camera_tfm", identity):
+                pointcloud = await self.service.get_pointcloud(
+                    "/World/Camera", (1280, 720)
+                )
+
+        self.assertEqual(
+            pointcloud.camera_intrinsics,
+            self.service.get_camera_intrinsics("/World/Camera", (1280, 720)),
+        )
+        self.assertEqual(pointcloud.camera_intrinsics[0][2], 640.0)
 
     @staticmethod
     def _a_captured_3d_box(extent, translation):
@@ -326,6 +354,7 @@ class TestCameraCaptureDataHandling(omni.kit.test.AsyncTestCase):
         """
         await omni.usd.get_context().new_stage_async()
         UsdGeom.SetStageMetersPerUnit(omni.usd.get_context().get_stage(), 1.0)
+        UsdGeom.Camera.Define(omni.usd.get_context().get_stage(), "/World/Camera")
         capture = {
             "data": np.array([[1.0, np.inf, 3.0], [1.0, 2.0, 3.0]]),
             "info": {

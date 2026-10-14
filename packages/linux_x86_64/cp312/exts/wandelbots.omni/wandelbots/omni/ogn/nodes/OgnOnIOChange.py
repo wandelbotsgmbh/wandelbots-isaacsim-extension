@@ -14,6 +14,7 @@ from omni.graph.action_core import get_interface
 from wandelbots.omni.io import (
     IOStreamService,
     IOValue,
+    Subscription,
     get_io_stream_service,
 )
 from wandelbots.omni.manipulators import (
@@ -29,18 +30,19 @@ timeline = omni.timeline.get_timeline_interface()
 
 class OgnOnIOChangeState:
     def __init__(self):
-        self.io_stream_service: IOStreamService = None
-        self.robot_service: MotionGroupService = None
-        self.robot_prim: usdrt.Sdf.Path = None
-        self.robot_config: MotionGroupConfiguration = None
-        self.io_id = None
-        self.io_change_queue = Queue()
+        self.io_stream_service: IOStreamService | None = None
+        self.robot_service: MotionGroupService | None = None
+        self.robot_prim: usdrt.Sdf.Path | None = None
+        self.robot_config: MotionGroupConfiguration | None = None
+        self.io_id: str | None = None
+        self.io_change_queue: Queue[IOValue] = Queue()
+        self.io_sub: Subscription | None = None
 
-    def on_change(self, io: str, new_value: IOValue):
+    def on_change(self, io: str, new_value: IOValue) -> None:
         carb.log_verbose(f"Change io={io} value={new_value}")
         self.io_change_queue.put(new_value)
 
-    def set_metadata(self, robot_prim: list[usdrt.Sdf.Path], io_id: str):
+    def set_metadata(self, robot_prim: list[usdrt.Sdf.Path], io_id: str) -> None:
         self.io_stream_service = get_io_stream_service()
         self.robot_service = get_motion_group_service()
         if len(robot_prim) == 0:
@@ -64,15 +66,20 @@ class OgnOnIOChangeState:
             self.robot_config.motion_stream_configuration.get_api_configuration()
         )
 
+        # The default argument keeps the proxy out of the closure, so the
+        # subscription never holds the state alive.
+        def on_change(
+            io: str, value: IOValue, weak_self: OgnOnIOChangeState = weakref.proxy(self)
+        ) -> None:
+            weak_self.on_change(io, value)
+
         self.io_sub = asyncio.get_event_loop().run_until_complete(
             get_io_stream_service().subscribe(
                 self.api_configuration,
                 self.robot_config.motion_stream_configuration.cell,
                 self.robot_config.motion_stream_configuration.controller,
                 [self.io_id],
-                on_change=lambda io, value, weak_self=weakref.proxy(self): (
-                    weak_self.on_change(io, value)
-                ),
+                on_change=on_change,
             )
         )
 
@@ -113,7 +120,7 @@ class OgnOnIOChange:
 
         if not timeline.is_playing():
             state.reset()
-            return
+            return False
 
         if len(db.inputs.robot) == 0:
             db.log_error("Robot root prim not defined")
@@ -124,10 +131,10 @@ class OgnOnIOChange:
                 state.set_metadata(db.inputs.robot, db.inputs.io_id)
 
             if not state.enabled:
-                return
+                return False
 
             if state.io_change_queue.empty():
-                return
+                return False
 
             value = state.io_change_queue.get(block=True)
             carb.log_info(f"New io value {value}")

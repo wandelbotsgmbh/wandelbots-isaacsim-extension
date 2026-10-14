@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
+import wandelbots_api_client.v2.models as wb_v2_models
 
 
 @dataclass
@@ -42,11 +43,14 @@ class DHChain:
             return positions_mm
         rotation = self.base[:3, :3].astype(positions_mm.dtype)
         translation = self.base[:3, 3].astype(positions_mm.dtype)
-        return positions_mm @ rotation.T + translation
+        mounted: np.ndarray = positions_mm @ rotation.T + translation
+        return mounted
 
 
 def dh_chain_from_description(
-    dh_parameters, joint_limits=None, kinematic_chain_offset=None
+    dh_parameters: list[wb_v2_models.DHParameter],
+    joint_limits: list[wb_v2_models.LimitRange | None] | None = None,
+    kinematic_chain_offset: wb_v2_models.Pose | None = None,
 ) -> DHChain:
     """Build a :class:`DHChain` from NOVA ``DHParameter`` list + optional limits.
 
@@ -78,7 +82,7 @@ def dh_chain_from_description(
             lower.append(-np.pi)
             upper.append(np.pi)
 
-    def as_float32(values) -> np.ndarray:
+    def as_float32(values: list[float]) -> np.ndarray:
         return np.asarray(values, dtype=np.float32)
 
     base = None

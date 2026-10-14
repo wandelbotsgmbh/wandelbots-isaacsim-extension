@@ -33,7 +33,7 @@ class WandelbotsAssetBrowserManager:
             self._window.destroy()
             self._window = None
 
-    def _show_window(self, visible: bool):
+    def _show_window(self, visible: bool) -> None:
         """Show or hide the window"""
         if visible:
             if self._window is None:

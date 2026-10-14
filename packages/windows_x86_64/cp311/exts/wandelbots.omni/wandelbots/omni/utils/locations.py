@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import re
 import urllib.parse
+from typing import cast
 from urllib.request import url2pathname
 
 import omni.client
@@ -68,7 +69,7 @@ def join_location(directory: str, name: str) -> str:
     if not name:
         return directory
     if is_url(directory):
-        return omni.client.combine_urls(f"{directory.rstrip('/')}/", name)
+        return cast(str, omni.client.combine_urls(f"{directory.rstrip('/')}/", name))
     return os.path.join(directory, name)
 
 

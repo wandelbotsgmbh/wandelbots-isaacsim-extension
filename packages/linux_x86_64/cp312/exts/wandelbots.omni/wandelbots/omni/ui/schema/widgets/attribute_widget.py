@@ -25,15 +25,13 @@ class AttributeWidget(SchemaPropertiesWidget):
     def __init__(
         self,
         title: str,
-        schema: str,
+        schema: type[Usd.APISchemaBase],
         on_remove_schema_fn: Callable[[list[Usd.Prim]], None],
         attributes_order: list[str] = [],
     ):
         super().__init__(title, schema, False)
-        self._button_frame = None
+        self._button_frame: ui.Frame | None = None
         self._allow_refresh = True
-        self._property_utils = {}
-        self._ext_prop_specs = {}
         self._attributes_order = attributes_order
         self._payload: PrimSelectionPayload = None
         self._on_remove_schema_fn = on_remove_schema_fn
@@ -43,9 +41,10 @@ class AttributeWidget(SchemaPropertiesWidget):
         """
         Check if the given prim has the schema.
         """
-        return prim.HasAPI(self._schema)
+        has_schema: bool = prim.HasAPI(self._schema)
+        return has_schema
 
-    def on_new_payload(self, payload: PrimSelectionPayload):
+    def on_new_payload(self, payload: PrimSelectionPayload) -> bool:
         """
         Called when a new payload is delivered. PropertyWidget can take this opportunity to update its UI models,
         or schedule full UI rebuild.
@@ -59,7 +58,9 @@ class AttributeWidget(SchemaPropertiesWidget):
             return False
         return True
 
-    def _filter_props_to_build(self, prim_properties: list[Usd.Property]):
+    def _filter_props_to_build(
+        self, prim_properties: list[Usd.Property]
+    ) -> list[Usd.Property]:
         self._collapsable = len(prim_properties)
 
         prop_names: set[str] = set(utils.getSchemaPropertyNames(self._schema))
@@ -67,10 +68,10 @@ class AttributeWidget(SchemaPropertiesWidget):
             prop for prop in prim_properties if prop.GetName() in prop_names
         ]
 
-        def split_at_capitals(title) -> list[str]:
+        def split_at_capitals(title: str) -> list[str]:
             return re.findall(".[^A-Z]*", title)
 
-        def get_display_name(name: str):
+        def get_display_name(name: str) -> str:
             name_segments = name.split(":")
             if len(name_segments) == 0:
                 return name
@@ -86,7 +87,9 @@ class AttributeWidget(SchemaPropertiesWidget):
 
         return filtered_props
 
-    def _customize_props_layout(self, props: list[UsdPropertyUiEntry]):
+    def _customize_props_layout(
+        self, props: list[UsdPropertyUiEntry]
+    ) -> list[UsdPropertyUiEntry]:
         indices = {name: pos for pos, name in enumerate(self._attributes_order)}
         sorted_props = sorted(
             props,

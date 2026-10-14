@@ -1,6 +1,6 @@
 import carb
 import omni.ui as ui
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 from wandelbots.omni.instances.instances_service import NOVAInstancesService
 from wandelbots.omni.instances.models import (
     NOVAInstance,
@@ -33,7 +33,7 @@ class ConnectButton(ui.HStack):
         config: Optional[MotionGroupConfiguration] = None,
         on_connection_changed: Optional[Callable] = None,
         leading_builder: Optional[Callable[[], None]] = None,
-        **kwargs,
+        **kwargs: Any,
     ):
         kwargs.setdefault("height", BUTTON_HEIGHT)
         super().__init__(**kwargs)
@@ -77,7 +77,7 @@ class ConnectButton(ui.HStack):
         return self._prim_path
 
     @prim_path.setter
-    def prim_path(self, value: Optional[str]):
+    def prim_path(self, value: Optional[str]) -> None:
         self._prim_path = value
 
     @property
@@ -85,19 +85,19 @@ class ConnectButton(ui.HStack):
         return self._use_external_joint_stream
 
     @use_external_joint_stream.setter
-    def use_external_joint_stream(self, value: bool):
+    def use_external_joint_stream(self, value: bool) -> None:
         self._use_external_joint_stream = value
 
-    def set_error(self, message: str):
+    def set_error(self, message: str) -> None:
         """Display (or clear) an error message next to the button."""
         self._error_label.text = message
         self._error_label.visible = bool(message)
 
-    def update_state(self, is_connected: bool, can_connect: bool = False):
+    def update_state(self, is_connected: bool, can_connect: bool = False) -> None:
         """Refresh the visual state (e.g. after the articulation selection changes)."""
         self._apply_state(is_connected, can_connect)
 
-    def _apply_state(self, is_connected: bool, can_connect: bool):
+    def _apply_state(self, is_connected: bool, can_connect: bool) -> None:
         if is_connected:
             self._button.text = "Disconnect"
             self._button.enabled = True
@@ -166,7 +166,7 @@ class ConnectButton(ui.HStack):
             lambda: build_tooltip("Connecting to articulation...")
         )
 
-        def on_complete(success: bool, message: str = ""):
+        def on_complete(success: bool, message: str = "") -> None:
             if success:
                 if self._on_connection_changed:
                     self._on_connection_changed()
@@ -199,7 +199,7 @@ class ConnectButton(ui.HStack):
             lambda: build_tooltip("Disconnecting articulation...")
         )
 
-        def on_complete(success: bool):
+        def on_complete(success: bool) -> None:
             if self._on_connection_changed:
                 self._on_connection_changed()
 

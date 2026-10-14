@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 import carb
+import carb.events
 import omni.kit.actions.core
 import omni.kit.menu.utils
 import omni.kit.notification_manager as nm
@@ -16,7 +17,7 @@ import omni.usd
 from wandelbots.omni.constants import EXTENSION_ID, EXTENSION_WINDOW_MENU_ROOT
 from wandelbots.omni.ui.colors import NOVAColor
 from wandelbots.omni.ui.wb_theme import TOOLTIP_STYLE, TOOLTIP_RESET, build_tooltip
-from wandelbots.omni.ui.utils import defer_call, get_icon
+from wandelbots.omni.ui.utils import defer_call, get_icon, weak_cb
 from wandelbots.omni.ui.tool.trajectory_planner.import_skill_dialog import (
     ImportSkillDialog,
 )
@@ -28,6 +29,7 @@ from wandelbots.omni.ui.tool.trajectory_planner.trajectory_planner_widget import
     TrajectoryPlannerWidget,
 )
 from wandelbots.omni.ui.tool.trajectory_planner.trajectory_planner_store import (
+    TrajectoryPlannerConfig,
     get_trajectory_planner_store,
 )
 
@@ -126,16 +128,17 @@ class TrajectoryPlannerWindow:
         try:
             from wandelbots.omni.ui.overlay import (
                 GHOST_TEACHING_OVERLAY_NAME,
+                GhostTeachingOverlay,
                 get_overlay_registry,
             )
 
             overlay = get_overlay_registry().get_overlay(GHOST_TEACHING_OVERLAY_NAME)
-            if overlay is not None:
+            if isinstance(overlay, GhostTeachingOverlay):
                 overlay.set_suppressed(suppressed)
         except Exception as exc:
             carb.log_warn(f"Failed to toggle ghost overlay suppression: {exc}")
 
-    def _on_stage_event(self, event) -> None:
+    def _on_stage_event(self, event: carb.events.IEvent) -> None:
         if event.type == int(omni.usd.StageEventType.OPENED):
             self._reset()
         elif event.type == int(omni.usd.StageEventType.CLOSED):
@@ -186,6 +189,8 @@ class TrajectoryPlannerWindow:
                     ui.Spacer(height=4)
 
     def _build_name_field(self) -> None:
+        if self._name_field_model is None:
+            return
         with ui.ZStack():
             ui.Rectangle(
                 style={
@@ -477,12 +482,8 @@ class TrajectoryPlannerWindow:
         """Create a widget wired with the standard window callbacks."""
         return TrajectoryPlannerWidget(
             name=name,
-            on_delete=lambda w, ws=weakref.ref(self): (
-                ws()._remove_widget(w) if ws() else None
-            ),
-            on_selection_changed=lambda w, item, ws=weakref.ref(self): (
-                ws()._on_widget_selection_changed(w, item) if ws() else None
-            ),
+            on_delete=weak_cb(self, "_remove_widget"),
+            on_selection_changed=weak_cb(self, "_on_widget_selection_changed"),
         )
 
     # -- Load from Nova ----------------------------------------------------
@@ -502,7 +503,7 @@ class TrajectoryPlannerWindow:
             except Exception as exc:
                 carb.log_warn(f"Refresh trajectory failed: {exc}")
 
-    def _apply_loaded_config(self, config) -> None:
+    def _apply_loaded_config(self, config: TrajectoryPlannerConfig) -> None:
         # Load by name overwrites an already-open skill with the same name.
         for w in [w for w in self._widgets if w.name == config.name]:
             w.destroy()
@@ -519,7 +520,7 @@ class TrajectoryPlannerWindow:
         # Re-plan the imported skill so its trajectory is computed and rendered
         # (the stored curve lives in the non-persisted session layer). Deferred
         # after the rebuild so the motion group + poses are restored first.
-        defer_call(lambda w=widget: w.plan())
+        defer_call(widget.plan)
         nm.post_notification(
             f"Loaded skill '{config.name}' from Nova.",
             duration=3.0,
@@ -554,7 +555,7 @@ class TrajectoryPlannerWindow:
 
 @dataclass
 class TrajectoryPlannerSubscription:
-    window: TrajectoryPlannerWindow = None
+    window: TrajectoryPlannerWindow | None = None
     menu_subscriptions: list = field(default_factory=list)
     context_menu_sub: object = None
 
@@ -579,8 +580,9 @@ def register_trajectory_planner_window():
         window_ref: Callable[[], TrajectoryPlannerWindow | None] = weakref.ref(
             planner_window
         ),
-    ):
-        return window_ref().window.visible if window_ref() else False
+    ) -> bool:
+        window_instance = window_ref()
+        return window_instance.window.visible if window_instance else False
 
     ext_id = EXTENSION_ID
     name = "Trajectory Planner"

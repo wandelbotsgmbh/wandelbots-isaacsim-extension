@@ -1,7 +1,10 @@
+from collections.abc import Iterable
+
 import omni.graph.core as og
 import omni.timeline
 import omni.usd
 
+from wandelbots.omni.ogn.OgnContactGripperDatabase import OgnContactGripperDatabase
 from wandelbots.omni.utils.contact_gripper import ContactGripperModel
 
 
@@ -11,7 +14,7 @@ class OgnContactGripper:
         return ContactGripperModel()
 
     @staticmethod
-    def compute(db) -> bool:
+    def compute(db: OgnContactGripperDatabase) -> bool:
         model: ContactGripperModel = db.per_instance_state
         stick = bool(db.inputs.stick)
         fix_all = bool(db.inputs.fixAll)
@@ -70,24 +73,28 @@ class OgnContactGripper:
         return True
 
     @staticmethod
-    def _write_state_outputs(db, model: ContactGripperModel) -> None:
+    def _write_state_outputs(
+        db: OgnContactGripperDatabase, model: ContactGripperModel
+    ) -> None:
         db.outputs.isAttached = model.is_attached
         db.outputs.attachedPrimPath = model.attached_prim_path
         db.outputs.attachedPrimPaths = model.attached_prim_paths
 
     @staticmethod
-    def _set_exec_outputs(db, event_attached: bool, event_released: bool) -> None:
+    def _set_exec_outputs(
+        db: OgnContactGripperDatabase, event_attached: bool, event_released: bool
+    ) -> None:
         if hasattr(db.outputs, "execAttached") and event_attached:
             db.outputs.execAttached = og.ExecutionAttributeState.ENABLED
         if hasattr(db.outputs, "execReleased") and event_released:
             db.outputs.execReleased = og.ExecutionAttributeState.ENABLED
 
     @staticmethod
-    def _normalize_token_list(token_list) -> list[str]:
+    def _normalize_token_list(token_list: Iterable[str]) -> list[str]:
         return [str(t).strip() for t in token_list if str(t).strip()]
 
     @staticmethod
-    def _extract_target_paths(target_value) -> list[str]:
+    def _extract_target_paths(target_value: object) -> list[str]:
         if target_value is None:
             return []
 

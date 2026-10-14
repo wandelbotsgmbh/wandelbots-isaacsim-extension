@@ -1,9 +1,14 @@
 import weakref
+from typing import TYPE_CHECKING
 
+import carb.events
 import omni.kit.notification_manager as nm
 import omni.kit.viewport.utility
 import omni.usd
 from pxr import Gf, Sdf, Usd
+
+if TYPE_CHECKING:
+    from omni.kit.widget.viewport.api import ViewportAPI
 
 
 class CameraNearClipCheck:
@@ -27,7 +32,7 @@ class CameraNearClipCheck:
         self._dismissed_cameras.clear()
         self._dismiss_pending_notification()
 
-    def _on_stage_event(self, event) -> None:
+    def _on_stage_event(self, event: carb.events.IEvent) -> None:
         if event.type == int(omni.usd.StageEventType.OPENED):
             self._reset_state()
             self._subscribe_to_viewport()
@@ -59,7 +64,10 @@ class CameraNearClipCheck:
         self._pending_notification = None
 
     def _on_render_settings_changed(
-        self, camera_path: Sdf.Path, resolution, viewport_api
+        self,
+        camera_path: Sdf.Path,
+        resolution: tuple[int, int],
+        viewport_api: "ViewportAPI",
     ) -> None:
         if camera_path == self._active_camera_path:
             return

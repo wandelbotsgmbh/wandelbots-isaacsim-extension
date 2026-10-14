@@ -72,7 +72,7 @@ _BODIES_HINT = (
 
 
 def is_xformable(prim: Usd.Prim) -> bool:
-    return prim.IsA(UsdGeom.Xformable)
+    return bool(prim.IsA(UsdGeom.Xformable))
 
 
 def default_reference_prim(stage: Usd.Stage | None) -> Usd.Prim | None:
@@ -141,8 +141,10 @@ class PayloadExportForm:
 
     def _make_section(self, title: str, default_collapsed: bool) -> CollapsibleSection:
         def _on_collapsed_changed(
-            value: bool, section_title=title, weak_self=weakref.proxy(self)
-        ):
+            value: bool,
+            section_title: str = title,
+            weak_self: PayloadExportForm = weakref.proxy(self),
+        ) -> None:
             weak_self._section_collapsed[section_title] = value
 
         return CollapsibleSection(
@@ -163,7 +165,7 @@ class PayloadExportForm:
                 self._build_target_section()
                 self._build_payload_section()
                 if self._properties is not None:
-                    self._build_result_section()
+                    self._build_result_section(self._properties)
                 if self.calculating:
                     message_row(
                         "Calculating the mass properties...",
@@ -205,8 +207,7 @@ class PayloadExportForm:
             message_row(_BODIES_HINT, NOVAColor.TEXT_SECONDARY.color)
             ui.Spacer(height=SPACING_SM)
 
-    def _build_result_section(self):
-        properties = self._properties
+    def _build_result_section(self, properties: PayloadProperties) -> None:
         section = self._make_section("Result", default_collapsed=False)
         with section.body:
             ui.Spacer(height=FORM_HEADER_GAP)
@@ -269,7 +270,8 @@ class PayloadExportForm:
         self._deferred_build_ui()
 
     def _cancel_calculation(self) -> None:
-        if self.calculating:
+        # Cancelling a finished task does nothing.
+        if self._calculate_task is not None:
             self._calculate_task.cancel()
         # The finished callback drops a future that is no longer the current
         # task, so a late completion cannot publish a stale result.
@@ -334,12 +336,15 @@ class PayloadExportForm:
         if self._input_errors:
             self._deferred_build_ui()
             return
+        # get_store_errors has reported a missing result or instance already.
+        properties = self._properties
+        instance = self._instance_picker.instance
+        if properties is None or instance is None:
+            return
         # Taken at click time, so an input edited while the request runs does
         # not change what gets stored.
-        payload = self._properties.to_payload(self._payload_name.as_string.strip())
-        self._store_task = run_coroutine(
-            self._store_payload(self._instance_picker.instance, payload)
-        )
+        payload = properties.to_payload(self._payload_name.as_string.strip())
+        self._store_task = run_coroutine(self._store_payload(instance, payload))
         self._store_task.add_done_callback(weak_cb(self, "_store_finished"))
         self._deferred_build_ui()
 
@@ -372,7 +377,7 @@ class PayloadExportForm:
 
     def reset(self) -> None:
         self._cancel_calculation()
-        if self.storing:
+        if self._store_task is not None:
             self._store_task.cancel()
         self._reference_prim = default_reference_prim(self._stage)
         self._properties = None

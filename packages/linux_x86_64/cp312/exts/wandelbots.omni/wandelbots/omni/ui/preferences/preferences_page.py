@@ -88,7 +88,7 @@ class WandelbotsPreferencesPage(PreferenceBuilder):
                         for setting in group:
                             self._build_row(setting)
 
-    def _build_row(self, setting: Setting):
+    def _build_row(self, setting: Setting) -> None:
         constraint = constraint_for(setting.path)
         if constraint is not None and self._build_constrained_row(setting, constraint):
             return
@@ -142,7 +142,7 @@ class WandelbotsPreferencesPage(PreferenceBuilder):
         )
         return False
 
-    def _build_editor(self, setting: Setting):
+    def _build_editor(self, setting: Setting) -> None:
         if setting.kind == COLOR:
             self._build_color(setting)
             return
@@ -154,7 +154,7 @@ class WandelbotsPreferencesPage(PreferenceBuilder):
         # the edit.
         ui.Label(str(setting.value), elided_text=True)
 
-    def _build_color(self, setting: Setting):
+    def _build_color(self, setting: Setting) -> None:
         """A colour picker that writes back in the format it read.
 
         Most colours here are hex strings (see float_array_to_hex), but
@@ -164,12 +164,17 @@ class WandelbotsPreferencesPage(PreferenceBuilder):
         a list as if it were a hex string raises, which took the whole page
         down with it.
         """
-        stored_as_hex = isinstance(setting.value, str)
-        components = (
-            hex_to_float_array(setting.value)
-            if stored_as_hex
-            else [float(part) for part in setting.value]
-        )
+        value = setting.value
+        stored_as_hex = isinstance(value, str)
+        if isinstance(value, str):
+            components = hex_to_float_array(value)
+        elif isinstance(value, (list, tuple)):
+            components = [float(part) for part in value]
+        else:
+            # Neither shape classify_setting calls a colour; show it rather
+            # than raise and take the page down.
+            ui.Label(str(value), elided_text=True)
+            return
         with ui.HStack():
             with ui.VStack(width=_COLOR_SIDE):
                 widget = ui.ColorWidget(
@@ -186,7 +191,7 @@ class WandelbotsPreferencesPage(PreferenceBuilder):
 
         widget.model.add_end_edit_fn(_write)
 
-    def _build_multiline(self, setting: Setting):
+    def _build_multiline(self, setting: Setting) -> None:
         field = ui.StringField(multiline=True, height=_TEXT_FIELD_HEIGHT)
         field.model.set_value(str(setting.value))
         field.model.add_end_edit_fn(
@@ -237,6 +242,9 @@ def _extension_title(extension_name: str) -> Optional[str]:
         extension_id = manager.get_enabled_extension_id(extension_name)
         if not extension_id:
             return None
-        return manager.get_extension_dict(extension_id).get("package/title")
+        title: str | None = manager.get_extension_dict(extension_id).get(
+            "package/title"
+        )
+        return title
     except (AttributeError, KeyError, RuntimeError, TypeError):
         return None

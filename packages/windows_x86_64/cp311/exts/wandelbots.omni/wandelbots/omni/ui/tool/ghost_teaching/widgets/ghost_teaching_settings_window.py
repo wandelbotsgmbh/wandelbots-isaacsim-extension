@@ -28,12 +28,12 @@ CARB_MOTION_COMMAND = f"{CARB_SETTINGS_PREFIX}/motion_command"
 
 @dataclass
 class Observable:
-    property_changed_fn: Callable[[str, Any, Any], None] = field(
+    property_changed_fn: Callable[[str, Any, Any], None] | None = field(
         init=False, repr=False, default=None
     )
 
-    def _notify(self, property_name: str, old, new):
-        if self.property_changed_fn and isinstance(self.property_changed_fn, Callable):
+    def _notify(self, property_name: str, old: Any, new: Any) -> None:
+        if callable(self.property_changed_fn):
             self.property_changed_fn(property_name, old, new)
 
     def __setattr__(self, key, value):
@@ -80,9 +80,9 @@ class GhostTeachingSettingsWindow(ui.Window):
         )
         self.model = model
         self.motion_stream_configuration = motion_stream_configuration
-        self._operation_limits: wb_models.OperationLimits = None
+        self._operation_limits: wb_models.OperationLimits | None = None
         self._limits_loading: bool = False
-        self._show_task: asyncio.Task = None
+        self._show_task: asyncio.Task | None = None
 
     def show(self, x, y):
         if self._show_task and not self._show_task.done():
@@ -140,7 +140,7 @@ class GhostTeachingSettingsWindow(ui.Window):
                 tooltip="If enabled, the ghost teaching tool bar will stay open even if no ghost object is selected",
             )
 
-            def set_stay_open(m: ui.SimpleBoolModel):
+            def set_stay_open(m: ui.SimpleBoolModel) -> None:
                 self.model.stay_open = m.get_value_as_bool()
 
             int_drag.model.add_value_changed_fn(set_stay_open)
@@ -154,7 +154,7 @@ class GhostTeachingSettingsWindow(ui.Window):
                 tooltip="If enabled, the ghost teaching tool bar will open automatically when a ghost object is created",
             )
 
-            def set_open_with_ghost_object(m: ui.SimpleBoolModel):
+            def set_open_with_ghost_object(m: ui.SimpleBoolModel) -> None:
                 self.model.open_with_ghost_object = m.get_value_as_bool()
 
             int_drag.model.add_value_changed_fn(set_open_with_ghost_object)
@@ -169,7 +169,7 @@ class GhostTeachingSettingsWindow(ui.Window):
                 tooltip="If enabled, the ghost object will be selected in the scene when selected in the tool bar",
             )
 
-            def set_select_in_scene(m: ui.SimpleBoolModel):
+            def set_select_in_scene(m: ui.SimpleBoolModel) -> None:
                 self.model.select_ghost_object_in_scene = m.get_value_as_bool()
 
             int_drag.model.add_value_changed_fn(set_select_in_scene)
@@ -186,7 +186,7 @@ class GhostTeachingSettingsWindow(ui.Window):
                 tooltip="If enabled, the ghost object overlay will be visible in the viewport",
             )
 
-            def set_overlay_visible(m: ui.SimpleBoolModel):
+            def set_overlay_visible(m: ui.SimpleBoolModel) -> None:
                 self.model.overlay_visible = m.get_value_as_bool()
                 settings.set(CARB_OVERLAY_VISIBLE, self.model.overlay_visible)
 
@@ -199,8 +199,10 @@ class GhostTeachingSettingsWindow(ui.Window):
             def _overlay_color_changed(
                 model: ui.AbstractItemModel,
                 item: ui.AbstractItem,
-                weak_self=weakref.ref(self),
-            ):
+                weak_self: Callable[
+                    [], GhostTeachingSettingsWindow | None
+                ] = weakref.ref(self),
+            ) -> None:
                 self_instance = weak_self()
 
                 if not self_instance:
@@ -238,8 +240,11 @@ class GhostTeachingSettingsWindow(ui.Window):
             )
 
             def set_max_joint_configs(
-                m: ui.SimpleIntModel, weak_self=weakref.ref(self)
-            ):
+                m: ui.SimpleIntModel,
+                weak_self: Callable[
+                    [], GhostTeachingSettingsWindow | None
+                ] = weakref.ref(self),
+            ) -> None:
                 instance = weak_self()
                 if instance:
                     instance.model.max_joint_configs = m.get_value_as_int()
@@ -272,7 +277,7 @@ class GhostTeachingSettingsWindow(ui.Window):
                 enabled=not self._limits_loading,
             )
 
-            def set_velocity(m: ui.SimpleIntModel):
+            def set_velocity(m: ui.SimpleIntModel) -> None:
                 self.model.velocity = m.get_value_as_int()
                 label.text = to_label_string(self.model.velocity)
 
@@ -289,7 +294,7 @@ class GhostTeachingSettingsWindow(ui.Window):
                 tooltip="Acceleration of motion",
             )
 
-            def set_acceleration(m: ui.SimpleIntModel):
+            def set_acceleration(m: ui.SimpleIntModel) -> None:
                 self.model.acceleration = m.get_value_as_int()
 
             int_drag.model.add_value_changed_fn(set_acceleration)
@@ -324,13 +329,17 @@ class GhostTeachingSettingsWindow(ui.Window):
 
     @property
     def max_tcp_velocity(self) -> int:
-        if self._operation_limits and self._operation_limits.manual_limits.tcp.velocity:
-            return self._operation_limits.manual_limits.tcp.velocity
+        manual_limits = self.operation_limit_set
+        tcp_limits = manual_limits.tcp if manual_limits else None
+        if tcp_limits and tcp_limits.velocity:
+            return int(tcp_limits.velocity)
         # if there is no limit we go with the save jogging limit
         return 250
 
     @property
-    def operation_limit_set(self) -> wb_models.LimitSet:
+    def operation_limit_set(self) -> wb_models.LimitSet | None:
+        if self._operation_limits is None:
+            return None
         return self._operation_limits.manual_limits
 
 
@@ -372,7 +381,7 @@ def apply_ghost_teaching_carb_settings(settings_model: SettingsModel) -> None:
         settings_model.max_joint_configs = settings.get_as_int(CARB_MAX_JOINT_CONFIGS)
 
 
-def save_ghost_teaching_carb_settings(model: SettingsModel):
+def save_ghost_teaching_carb_settings(model: SettingsModel) -> None:
     settings: carb.settings.ISettings = carb.settings.get_settings()
     settings.set(CARB_STAY_OPEN, model.stay_open)
     settings.set(CARB_OPEN_WITH_GHOST_OBJECT, model.open_with_ghost_object)

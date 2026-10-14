@@ -10,6 +10,8 @@ Planning functions have moved to :mod:`wandelbots.omni.ui.tool.planner_utils`.
 
 from __future__ import annotations
 
+import wandelbots_api_client.v2.models as wb_v2_models
+
 from wandelbots.omni.utils.api import ApiConfiguration
 
 from .execution_service import ExecutionService
@@ -50,7 +52,7 @@ class TrajectoryPlannerService(IKService, ExecutionService):
         controller: str,
         motion_group: str,
         tcp_name: str,
-    ):
+    ) -> wb_v2_models.Pose | None:
         """Resolve TCP offset pose from the motion group description."""
         from wandelbots.omni.utils.api import get_api_client_from_config
 

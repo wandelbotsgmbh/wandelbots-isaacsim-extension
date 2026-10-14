@@ -82,7 +82,8 @@ def _solution_margins(
     upper = np.asarray(upper, dtype=np.float64)
     half_span = np.maximum((upper - lower) / 2.0, 1e-9)
     distance = np.minimum(solutions - lower, upper - solutions) / half_span
-    return np.clip(distance.min(axis=1), 0.0, 1.0)
+    margins: np.ndarray = np.clip(distance.min(axis=1), 0.0, 1.0)
+    return margins
 
 
 class InverseKinematicsProbe:

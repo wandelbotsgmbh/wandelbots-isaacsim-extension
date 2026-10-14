@@ -9,6 +9,7 @@ import carb
 import omni.kit.notification_manager as nm
 import omni.ui as ui
 import omni.usd
+from pxr import Usd
 
 import wandelbots_api_client.v2.models as wb_v2_models
 
@@ -61,10 +62,22 @@ from wandelbots.omni.ui.wb_theme import (
     TOOLTIP_RESET,
     build_tooltip,
 )
-from wandelbots.omni.ui.utils import get_icon
+from wandelbots.omni.ui.utils import get_icon, weak_cb
 from wandelbots.omni.utils.api import ApiConfiguration
+from wandelbots.omni.utils.kinematics import (
+    kinematic_configurations_from_dicts,
+    kinematic_configurations_to_dicts,
+)
 from wandelbots.omni.utils.prims import PrimUtils
 from wandelbots.omni.utils.teaching import make_ghost_tcp_matcher
+
+
+def _to_xyz(values: list[float]) -> tuple[float, float, float] | None:
+    """The stored mounting values as the three components the planner takes."""
+    if len(values) != 3:
+        return None
+    x, y, z = values
+    return x, y, z
 
 
 class TrajectoryPlannerWidget:
@@ -80,6 +93,7 @@ class TrajectoryPlannerWidget:
     ) -> None:
         self._name = name
         self._on_delete = on_delete
+        self._on_selection_changed = on_selection_changed
 
         # UI elements rebuilt on each _rebuild()
         self._frame: ui.Frame | None = None
@@ -180,8 +194,10 @@ class TrajectoryPlannerWidget:
             get_settings=self._get_planning_settings,
             events=self._events,
             get_tcp_for_item=self._get_tcp_for_pose_item,
-            get_mounting_offset=lambda: tuple(self._rendering_settings.mounting_offset),
-            get_mounting_rotation=lambda: tuple(
+            get_mounting_offset=lambda: _to_xyz(
+                self._rendering_settings.mounting_offset
+            ),
+            get_mounting_rotation=lambda: _to_xyz(
                 self._rendering_settings.mounting_rotation
             ),
             get_reference_frame_path=lambda: (
@@ -217,13 +233,9 @@ class TrajectoryPlannerWidget:
             ik_manager=self._ik_manager,
             executor=self._executor,
             pose_list=self._pose_list,
-            on_selection_changed=lambda item, ws=weakref.ref(self): (
-                on_selection_changed(ws(), item) if ws() else None
-            ),
-            rebuild_fn=lambda ws=weakref.ref(self): ws()._rebuild() if ws() else None,
-            update_poses_title_fn=lambda ws=weakref.ref(self): (
-                ws()._update_poses_section_title() if ws() else None
-            ),
+            on_selection_changed=weak_cb(self, "_forward_selection_changed"),
+            rebuild_fn=weak_cb(self, "_rebuild"),
+            update_poses_title_fn=weak_cb(self, "_update_poses_section_title"),
             get_planning_pose=self._get_planning_pose,
         )
 
@@ -292,6 +304,14 @@ class TrajectoryPlannerWidget:
                 selected_joint_config=item.selected_joint_config,
                 joint_configs=item.joint_configs,
                 selected_config_idx=item.selected_config_idx,
+                kinematic_configurations=kinematic_configurations_to_dicts(
+                    item.kinematic_configurations
+                ),
+                selected_kinematic_configuration=(
+                    item.selected_kinematic_configuration.to_dict()
+                    if item.selected_kinematic_configuration is not None
+                    else None
+                ),
                 is_ghost_object=item.is_ghost_object,
                 tcp_name=item.tcp_name,
                 blending=item.blending,
@@ -408,7 +428,12 @@ class TrajectoryPlannerWidget:
                         is_ghost_object=pose_cfg.is_ghost_object,
                     )
                     item.motion_type = pose_cfg.motion_type
-                    item.joint_configs = pose_cfg.joint_configs
+                    item.set_ik_solutions(
+                        pose_cfg.joint_configs,
+                        kinematic_configurations_from_dicts(
+                            pose_cfg.kinematic_configurations
+                        ),
+                    )
                     item.selected_config_idx = pose_cfg.selected_config_idx
                     item.tcp_name = getattr(pose_cfg, "tcp_name", None)
                     item.blending = pose_cfg.blending
@@ -437,7 +462,7 @@ class TrajectoryPlannerWidget:
                 wb_v2_models.JointTrajectory(
                     joint_positions=pt.joint_positions,
                     locations=pt.locations,
-                    times=pt.times if pt.times else None,
+                    times=[*pt.times] if pt.times else [],
                 ),
                 via_joint_positions=pt.via_joint_positions,
             )
@@ -455,6 +480,9 @@ class TrajectoryPlannerWidget:
         self._tree_view = None
         self._frame = None
         self._skill_section = None
+
+    def _forward_selection_changed(self, item: PoseItem | None) -> None:
+        self._on_selection_changed(self, item)
 
     def _rebuild(self) -> None:
         if self._frame is None:
@@ -528,6 +556,19 @@ class TrajectoryPlannerWidget:
             ui.Spacer()
 
     def _build_body(self) -> None:
+        # The section hands its own frame to the header builder, which this one
+        # does not need, so it cannot go through weak_cb.
+        def build_poses_header(
+            section: CollapsibleSection,
+            widget_ref: Callable[[], TrajectoryPlannerWidget | None] = weakref.ref(
+                self
+            ),
+        ) -> None:
+            widget = widget_ref()
+            if widget is None:
+                return
+            widget._build_poses_header_buttons()
+
         with ui.VStack(spacing=4, height=0):
             ui.Spacer(height=4)
 
@@ -541,12 +582,8 @@ class TrajectoryPlannerWidget:
             self._poses_section = CollapsibleSection(
                 title=f"Poses ({len(self._pose_model.items)})",
                 collapsed=self._poses_collapsed,
-                build_header_fn=lambda section, ws=weakref.ref(self): (
-                    ws()._build_poses_header_buttons() if ws() else None
-                ),
-                on_collapsed_changed=lambda collapsed, ws=weakref.ref(self): (
-                    ws()._on_poses_collapsed_changed(collapsed) if ws() else None
-                ),
+                build_header_fn=build_poses_header,
+                on_collapsed_changed=weak_cb(self, "_on_poses_collapsed_changed"),
             )
             with self._poses_section.body:
                 self._tree_view = ui.TreeView(
@@ -737,7 +774,9 @@ class TrajectoryPlannerWidget:
             "velocity_coloring": self._rendering_settings.velocity_coloring,
         }
 
-    def _get_planning_pose(self, prim_path: str, stage=None) -> WSPose:
+    def _get_planning_pose(
+        self, prim_path: str, stage: Usd.Stage | None = None
+    ) -> WSPose:
         """World pose of a target prim (mm plus rotation vector).
 
         Planning and IK requests carry world-frame poses plus the mounting,
@@ -746,12 +785,15 @@ class TrajectoryPlannerWidget:
         """
         if stage is None:
             stage = omni.usd.get_context().get_stage()
-        return PrimUtils.get_prim_pose(
+        pose = PrimUtils.get_prim_pose(
             prim_path=prim_path,
             coordinate_system="world",
             rotation_type="cartesian",
             stage=stage,
         )
+        if not isinstance(pose, WSPose):
+            raise ValueError(f"Prim {prim_path} returned a non-rotation-vector pose")
+        return pose
 
     def _build_poses_header_buttons(self) -> None:
         self._add_poses_btn = ui.Button(

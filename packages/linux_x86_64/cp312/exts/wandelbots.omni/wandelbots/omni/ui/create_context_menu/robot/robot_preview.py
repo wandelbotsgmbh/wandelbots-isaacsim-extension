@@ -108,7 +108,7 @@ class RobotPreview:
         self._active_model = model_name
         self._active_prim_path = prim_path
 
-        if not self._ensure_scene():
+        if not self._ensure_scene() or self._scene_view is None:
             return
 
         api_client = self._make_api_client(instance)
@@ -124,6 +124,8 @@ class RobotPreview:
                 )
             )
             dh_parameters = kinematic_model.dh_parameters
+            if dh_parameters is None:
+                raise ValueError(f"Model '{model_name}' has no DH parameters")
 
             collision_model: list[
                 dict[str, wb_v2_models.Collider]
@@ -153,10 +155,15 @@ class RobotPreview:
                 for link_idx, link in enumerate(collision_model):
                     if link_idx >= len(fk_chain):
                         break
-                    for _collider_id, collider in link.items():
-                        mesh_pose = list(collider.pose.position) + list(
-                            collider.pose.orientation
-                            if collider.pose.orientation
+                    for collider_id, collider in link.items():
+                        collider_pose = collider.pose
+                        if collider_pose is None or collider_pose.position is None:
+                            raise ValueError(
+                                f"Collider '{collider_id}' of '{model_name}' has no pose"
+                            )
+                        mesh_pose = list(collider_pose.position) + list(
+                            collider_pose.orientation
+                            if collider_pose.orientation
                             else [0, 0, 0]
                         )
                         local_transform = nova_pose_to_scene_matrix(

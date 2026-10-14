@@ -10,7 +10,7 @@ import asyncio
 import carb
 from omni.kit.async_engine import run_coroutine
 
-from wandelbots.omni.ui.overlay import ROBOT_OVERLAY_NAME
+from wandelbots.omni.ui.overlay import ROBOT_OVERLAY_NAME, RobotOverlay
 from wandelbots.omni.ui.overlay.overlay_registry import get_overlay_registry
 
 #: What a ghost is on screen for. A caller that only wants to take its own ghost
@@ -59,7 +59,7 @@ class TrajectoryPlannerPreview:
         filled: bool = True,
     ) -> None:
         overlay = get_overlay_registry().get_overlay(ROBOT_OVERLAY_NAME)
-        if overlay is None:
+        if not isinstance(overlay, RobotOverlay):
             carb.log_warn("RobotOverlay not registered; cannot show preview.")
             return
         try:
@@ -86,7 +86,7 @@ class TrajectoryPlannerPreview:
         if only_if is not None and self._reason != only_if:
             return
         overlay = get_overlay_registry().get_overlay(ROBOT_OVERLAY_NAME)
-        if overlay is None:
+        if not isinstance(overlay, RobotOverlay):
             return
         overlay.hide(self._motion_group_prim_path)
         self._motion_group_prim_path = None

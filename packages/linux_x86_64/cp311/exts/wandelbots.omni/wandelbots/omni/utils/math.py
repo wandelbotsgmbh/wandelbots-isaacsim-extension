@@ -1,6 +1,15 @@
 import math
+from collections.abc import Iterable
+
 import numpy as np
 import omni.ui.scene as sc
+
+
+def to_vector3(values: Iterable[float]) -> tuple[float, float, float]:
+    """The three components of *values* as a fixed-size tuple, for the places
+    whose annotation says a vector has exactly three."""
+    x, y, z = values
+    return x, y, z
 
 
 def m_to_mm(meter: float) -> float:
@@ -198,7 +207,7 @@ def matrix_to_pose(mat: np.ndarray) -> list[float]:
     Returns:
         List of 6 floats [x, y, z, rx, ry, rz] where rotation is a rotation vector.
     """
-    trans = mat[:3, 3].tolist()
+    trans: list[float] = mat[:3, 3].tolist()
     rotvec = matrix_to_rotvec(mat[:3, :3])
     return trans + rotvec
 
@@ -243,7 +252,9 @@ def rotvec_angle_between(rotvec1: list[float], rotvec2: list[float]) -> float:
     return float(np.linalg.norm(relative))
 
 
-def nova_pose_to_scene_matrix(pose: list[float], stage_meters_per_unit: float = 1.0):
+def nova_pose_to_scene_matrix(
+    pose: list[float], stage_meters_per_unit: float = 1.0
+) -> sc.Matrix44:
     """Convert a Nova pose to omni.ui.scene.Matrix44.
 
     Nova poses are [x, y, z, rx, ry, rz] where:

@@ -1,6 +1,6 @@
 import carb
 import omni.ui as ui
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from wandelbots.omni.ui.wb_theme import COMBOBOX_STYLE, build_tooltip
 
@@ -20,7 +20,7 @@ class ArticulationSelector(ui.HStack):
         connected_prim_path: Optional[str] = None,
         initial_selection: Optional[str] = None,
         read_only: bool = False,
-        **kwargs,
+        **kwargs: Any,
     ):
         kwargs.setdefault("height", 25)
         super().__init__(**kwargs)
@@ -40,7 +40,9 @@ class ArticulationSelector(ui.HStack):
         """Currently selected articulation prim path, or ``None``."""
         return self._selected
 
-    def _build_combo(self, initial_selection: Optional[str], read_only: bool = False):
+    def _build_combo(
+        self, initial_selection: Optional[str], read_only: bool = False
+    ) -> None:
         dropdown_items = ["-- Select Articulation --"] + self._articulations
         combo = ui.ComboBox(
             0,
@@ -53,7 +55,9 @@ class ArticulationSelector(ui.HStack):
         )
         combo.enabled = not read_only
 
-        def _on_changed(model: ui.AbstractItemModel, _):
+        def _on_changed(
+            model: ui.AbstractItemModel, _: Optional[ui.AbstractItem]
+        ) -> None:
             try:
                 idx = model.get_item_value_model().as_int
                 if 0 < idx < len(dropdown_items):

@@ -35,7 +35,7 @@ class GhostObjectsSubscription:
         # spam and a likely trigger of the sim-view rebuild that drops the arm.
         return set(GhostObjectUtils.get_ghost_object_prim_paths())
 
-    def _on_stage_event(self, event: carb.events.IEvent):
+    def _on_stage_event(self, event: carb.events.IEvent) -> None:
         if event.type != int(omni.usd.StageEventType.HIERARCHY_CHANGED):
             return
         updated_ghost_objects: set[str] = self._load_ghost_objects()

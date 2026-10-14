@@ -1,4 +1,5 @@
 import json
+from typing import Any, Protocol
 from urllib.parse import urlparse
 import omni.kit.app
 import carb.settings
@@ -10,17 +11,40 @@ from omni.kit.window.filepicker.collections.filesystem_collection import (
 from pydantic import BaseModel, Field, field_validator
 
 try:
-    # Isaac Sim 6.0: server connections are managed by the connection manager
+    # Isaac Sim 6.1 (filepicker 3.x): the connection manager owns the server
+    # registry, and the global event below is gone.
     from omni.kit.widget.connection_manager import (
         get_instance as get_connection_manager,
     )
 
     _HAS_CONNECTION_MANAGER = True
 except ImportError:
-    # Isaac Sim 5.1: the filepicker adds server connections via a global event
+    # Isaac Sim 5.1 and 6.0 (filepicker 2.x): servers are added by event.
     from omni.kit.window.filepicker.extension import NUCLEUS_SERVER_ADDED_GLOBAL_EVENT
 
     _HAS_CONNECTION_MANAGER = False
+
+try:
+    # Filepicker 3.x shows each address a discovery server resolved to under
+    # this name, so the API lists them the way the content browser does.
+    from omni.kit.window.filepicker.collections.discovery_server_item import (
+        _name_for_address as discovered_address_name,
+    )
+except ImportError:
+
+    def discovered_address_name(url: str) -> str:
+        return urlparse(url).hostname or url
+
+
+class ServerRegistry(Protocol):
+    """The part of the 6.1 connection manager's registry the listing reads."""
+
+    def get_manual_servers(self) -> list[Any]: ...
+
+    def get_discovery_servers(self) -> list[Any]: ...
+
+    def get_bookmarks(self) -> dict[str, str]: ...
+
 
 _CARB_TOKENS_KEY = "/persistent/exts/wandelbots.omni/nucleus/api_tokens"
 
@@ -66,7 +90,7 @@ class NucleusService:
     def __init__(self):
         self._auth_subs: dict = {}
 
-    def add_nucleus_server(self, server: NucleusServerModel):
+    def add_nucleus_server(self, server: NucleusServerModel) -> None:
         if _HAS_CONNECTION_MANAGER:
             connection_manager = get_connection_manager()
             if connection_manager is None:
@@ -79,26 +103,74 @@ class NucleusService:
         )
 
     def list_nucleus_servers(self) -> dict[str, NucleusServerMetadata]:
+        return {
+            name: self._server_metadata(name, url)
+            for name, url in self._known_servers()
+            # Filter Add new connection item
+            if urlparse(url).scheme == "omniverse"
+        }
+
+    def _known_servers(self) -> list[tuple[str, str]]:
+        if _HAS_CONNECTION_MANAGER:
+            connection_manager = get_connection_manager()
+            if connection_manager is None:
+                return []
+            return self._registry_servers(connection_manager.registry)
+        # Filepicker 2.x has no registry to ask, so the content browser's own
+        # collection is the only place the servers it knows about are listed.
         omniverse: FileSystemCollectionItem | None = (
             get_content_instance()._window._widget._view.collections.get(
                 "omniverse", None
             )
         )
         if omniverse is None:
-            return {}
-        return {
-            connection_name: NucleusServerMetadata(
-                name=connection_name,
-                url=connection_data.path,
-                token_auth_configured=self._token_auth_configured(connection_data.path),
-                user_metadata=self.get_server_user_metadata(connection_data.path)
-                if self._token_auth_configured(connection_data.path)
-                else None,
+            return []
+        return [(name, item.path) for name, item in omniverse.children.items()]
+
+    @staticmethod
+    def _registry_servers(registry: ServerRegistry) -> list[tuple[str, str]]:
+        """The same set the content browser lists.
+
+        The filepicker fills its omniverse collection from manual servers,
+        the addresses each discovery server resolved to, and bookmarks, so
+        reading only one of the three would drop servers the token
+        endpoints still have to resolve by name.
+        """
+        servers: list[tuple[str, str]] = [
+            (server.name, server.url) for server in registry.get_manual_servers()
+        ]
+        for discovered in registry.get_discovery_servers():
+            servers.extend(
+                (discovered_address_name(address), address)
+                for address in discovered.cached_addresses
             )
-            for connection_name, connection_data in omniverse.children.items()
-            if urlparse(connection_data.path).scheme
-            == "omniverse"  # Filter Add new connection item
-        }
+        servers.extend(registry.get_bookmarks().items())
+
+        seen_urls: set[str] = set()
+        taken_names: set[str] = set()
+        unique: list[tuple[str, str]] = []
+        for name, url in servers:
+            if url in seen_urls:
+                continue
+            seen_urls.add(url)
+            # The token endpoints resolve servers by name, so a name another
+            # URL already has would hide this one; its URL is unique instead.
+            if name in taken_names:
+                name = url
+            taken_names.add(name)
+            unique.append((name, url))
+        return unique
+
+    def _server_metadata(self, name: str, url: str) -> NucleusServerMetadata:
+        token_auth_configured = self._token_auth_configured(url)
+        return NucleusServerMetadata(
+            name=name,
+            url=url,
+            token_auth_configured=token_auth_configured,
+            user_metadata=self.get_server_user_metadata(url)
+            if token_auth_configured
+            else None,
+        )
 
     def get_server_user_metadata(self, url: str) -> ServerUserMetadata | None:
         try:
@@ -111,11 +183,11 @@ class NucleusService:
             print(f"Error getting user metadata for {url}: {e}")
             return None
 
-    def add_api_token(self, url: str, token: str):
+    def add_api_token(self, url: str, token: str) -> None:
         self._register_token_callback(url, token)
         self._persist_tokens({url: token})
 
-    def remove_api_token(self, url: str):
+    def remove_api_token(self, url: str) -> None:
         self._auth_subs.pop(url, None)
         stored = self._load_stored_tokens()
         stored.pop(url, None)
@@ -133,13 +205,14 @@ class NucleusService:
     def _token_auth_configured(self, url: str) -> bool:
         return self._auth_subs.get(url) is not None
 
-    def _register_token_callback(self, url: str, token: str):
-        def authenticate(omniverse_url: str):
-            if omniverse_url.startswith(url):
-                return (
-                    "$omni-api-token",
-                    token,
-                )
+    def _register_token_callback(self, url: str, token: str) -> None:
+        def authenticate(omniverse_url: str) -> tuple[str, str] | None:
+            if not omniverse_url.startswith(url):
+                return None
+            return (
+                "$omni-api-token",
+                token,
+            )
 
         self._auth_subs[url] = omni.client.register_authentication_callback(
             authenticate
@@ -150,11 +223,12 @@ class NucleusService:
         if not raw:
             return {}
         try:
-            return json.loads(raw)
+            tokens: dict[str, str] = json.loads(raw)
         except json.JSONDecodeError:
             return {}
+        return tokens
 
-    def _persist_tokens(self, new_tokens: dict[str, str]):
+    def _persist_tokens(self, new_tokens: dict[str, str]) -> None:
         stored = self._load_stored_tokens()
         stored.update(new_tokens)
         carb.settings.get_settings().set_string(_CARB_TOKENS_KEY, json.dumps(stored))

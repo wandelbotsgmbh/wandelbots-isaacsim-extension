@@ -24,7 +24,7 @@ class MoveToButton:
         Args:
             configure_execution_fn (Callable[[], MoveToExecuteSettings  |  None]): Configuration may be none if no valid configuration could be created
         """
-        self._move_to_task = None
+        self._move_to_task: asyncio.Task | None = None
         self._move_to_pressed = False
         self._move_to_state = MoveToState.IDLE
         self._configure_execution_fn = configure_execution_fn
@@ -75,7 +75,7 @@ class MoveToButton:
         elif self._move_to_state == MoveToState.EXECUTE:
             return "Executing..."
 
-    def _set_move_to_state(self, state: MoveToState):
+    def _set_move_to_state(self, state: MoveToState) -> None:
         if state == self._move_to_state:
             return
         self._move_to_state = state
@@ -87,8 +87,8 @@ class MoveToButton:
         x: float,
         y: float,
         button: int,
-        modifier,
-    ):
+        modifier: int,
+    ) -> None:
         if self.enabled is False:
             return
 
@@ -101,7 +101,7 @@ class MoveToButton:
             self._execute_planning_configuration(configuration)
         )
 
-        def on_done(future: asyncio.Future):
+        def on_done(future: asyncio.Future) -> None:
             try:
                 future.result()
             except asyncio.CancelledError:
@@ -118,14 +118,14 @@ class MoveToButton:
         x: float,
         y: float,
         button: int,
-        modifier,
-    ):
+        modifier: int,
+    ) -> None:
         self._move_to_pressed = False
         self._stop_move_to()
         if self._on_released_fn:
             self._on_released_fn()
 
-    def _stop_move_to(self):
+    def _stop_move_to(self) -> None:
         if self._stop_event is not None:
             self._stop_event.set()
         if self._move_to_task is not None:
@@ -133,19 +133,21 @@ class MoveToButton:
 
     async def _execute_planning_configuration(
         self, configuration: MoveToExecuteSettings
-    ):
+    ) -> None:
         self._stop_event = asyncio.Event()
 
         def on_state_change(
             state: MoveToState,
-            weak_self: Callable[[], MoveToButton] = weakref.ref(self),
-        ):
+            weak_self: Callable[[], MoveToButton | None] = weakref.ref(self),
+        ) -> None:
             self_instance = weak_self()
             if self_instance is None:
                 return
             self_instance._set_move_to_state(state)
 
-        def on_stopped(weak_self: Callable[[], MoveToButton] = weakref.ref(self)):
+        def on_stopped(
+            weak_self: Callable[[], MoveToButton | None] = weakref.ref(self),
+        ) -> None:
             self_instance = weak_self()
             if self_instance is None:
                 return
@@ -167,7 +169,7 @@ class MoveToButton:
         return self._enabled
 
     @enabled.setter
-    def enabled(self, value: bool):
+    def enabled(self, value: bool) -> None:
         self._enabled = value
         if self._button:
             self._button.enabled = value
@@ -177,7 +179,7 @@ class MoveToButton:
         return self._is_following
 
     @is_following.setter
-    def is_following(self, value: bool):
+    def is_following(self, value: bool) -> None:
         self._is_following = value
         if self._button:
             self._button.text = self._get_state_button_text()

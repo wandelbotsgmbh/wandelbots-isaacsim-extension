@@ -10,9 +10,9 @@ import omni.kit.clipboard
 import omni.kit.notification_manager as nm
 import omni.usd
 from omni.kit.async_engine import run_coroutine
-from pxr import UsdGeom
+from pxr import Usd, UsdGeom
 
-import wandelbots.usd as wb_schema  # type: ignore
+import wandelbots.usd as wb_schema
 
 from wandelbots.omni.datatypes import WSPose
 from wandelbots.omni.ui.dialogs import PrimSelectDialog
@@ -104,7 +104,7 @@ class PoseListManager:
             self._events.pose_added.emit(item)
 
     @staticmethod
-    def is_pose_prim(prim) -> bool:
+    def is_pose_prim(prim: Usd.Prim) -> bool:
         try:
             if prim.HasAPI(wb_schema.GhostObjectAPI):
                 return True
@@ -140,7 +140,7 @@ class PoseListManager:
             self._pose_dialog.show(sys.maxsize, self.is_pose_prim)
         ).add_done_callback(_on_picked)
 
-    def _on_poses_picked(self, prims) -> None:
+    def _on_poses_picked(self, prims: list[Usd.Prim]) -> None:
         if not prims:
             return
         stage = omni.usd.get_context().get_stage()
@@ -165,7 +165,7 @@ class PoseListManager:
             self._events.pose_added.emit(item)
 
     @staticmethod
-    def _restore_pose_motion_metadata(prim, item: PoseItem) -> None:
+    def _restore_pose_motion_metadata(prim: Usd.Prim, item: PoseItem) -> None:
         """Restore a POSE prim's persisted TCP name. The joint-config selection is
         restored once IK is fetched, via the prim's preferredJointValues attribute
         (see ik_manager._read_preferred_from_prim). Ghost objects use their own schema."""
@@ -175,7 +175,7 @@ class PoseListManager:
         if tcp_name is not None:
             item.tcp_name = tcp_name
 
-    def _resolve_ghost_tcp(self, prim) -> str | None:
+    def _resolve_ghost_tcp(self, prim: Usd.Prim) -> str | None:
         nova_tcps = self._get_nova_tcps() if self._get_nova_tcps else {}
         matched = make_ghost_tcp_matcher(prim)(nova_tcps) if nova_tcps else None
         carb.log_info(
@@ -185,9 +185,9 @@ class PoseListManager:
         return matched
 
     @staticmethod
-    def _is_ghost_object_prim(prim) -> bool:
+    def _is_ghost_object_prim(prim: Usd.Prim) -> bool:
         try:
-            return prim.HasAPI(wb_schema.GhostObjectAPI)
+            return bool(prim.HasAPI(wb_schema.GhostObjectAPI))
         except Exception:
             return False
 

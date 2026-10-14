@@ -9,7 +9,7 @@ import omni.timeline
 import omni.usd
 from pxr import Sdf, Usd
 
-import wandelbots.usd as wb_schema  # type: ignore
+import wandelbots.usd as wb_schema
 from wandelbots.omni.manipulators import (
     MotionGroup,
     MotionGroupConfiguration,
@@ -41,7 +41,7 @@ class MotionGroupService:
         # ensure_stream_live waits for it instead of starting a second one.
         self._streams_starting = False
 
-    def _on_update(self, _event) -> None:
+    def _on_update(self, _event: carb.events.IEvent) -> None:
         # Coalesced joint application: the websocket receive handlers only store
         # the newest target per motion group (a plain per-connection cache, no
         # USD involved) and reply their feedback inline from the per-frame
@@ -241,14 +241,18 @@ class MotionGroupService:
                 return False
         return True
 
-    async def create_motion_group(self, configuration: MotionGroupConfiguration):
+    async def create_motion_group(
+        self, configuration: MotionGroupConfiguration
+    ) -> None:
         async with self.motion_group_lock:
             try:
                 await configuration.check_connection()
             except Exception as ex:
+                # Chained, so a caller can recover the API status instead of
+                # reading it out of the message text.
                 raise RuntimeError(
                     f"Connection validation failed {ex} ({ex.__class__.__name__})"
-                )
+                ) from ex
 
             configuration.apply_to_prim(self._stage)
 
@@ -256,7 +260,7 @@ class MotionGroupService:
         self,
         motion_group_prim_path: str,
         motion_stream_configuration: MotionStreamConfiguration,
-    ):
+    ) -> None:
         async with self.motion_group_lock:
             old_configuration = self.get_motion_group_configuration(
                 motion_group_prim_path
@@ -301,7 +305,7 @@ class MotionGroupService:
             if was_streaming:
                 await self._start_stream(motion_stream)
 
-    async def remove_motion_group(self, motion_group_prim_path: str):
+    async def remove_motion_group(self, motion_group_prim_path: str) -> None:
         async with self.motion_group_lock:
             if not self.has_motion_group(motion_group_prim_path):
                 raise RuntimeError(f"MotionGroup {motion_group_prim_path} not found")
@@ -439,7 +443,7 @@ class MotionGroupService:
 
     async def _create_stream(
         self, motion_group_prim_path: str, check_connection: bool = True
-    ):
+    ) -> MotionStreamConnector:
         """Build the stream connector for *motion_group_prim_path*.
 
         ``check_connection=False`` is for callers that already probed (see
@@ -451,11 +455,11 @@ class MotionGroupService:
                 f"{motion_group_prim_path} is already created. Please delete it first to create a new stream"
             )
         try:
+            configuration = self.get_motion_group_configuration(motion_group_prim_path)
+            if configuration is None:
+                raise ValueError(f"{motion_group_prim_path} is not a motion group")
             stream = MotionStreamConnector(
-                motion_group=MotionGroup(
-                    self._stage,
-                    self.get_motion_group_configuration(motion_group_prim_path),
-                )
+                motion_group=MotionGroup(self._stage, configuration)
             )
             if check_connection:
                 await stream.check_connection()
@@ -470,21 +474,27 @@ class MotionGroupService:
 
         try:
             carb.log_info(f"Opening {stream_connector.motion_group.identifier} stream")
-            stream_connector.motion_group.articulation.initialize()
+            articulation = stream_connector.motion_group.articulation
+            if articulation is None:
+                raise ValueError("its prim resolves to no articulation")
+            articulation.initialize()
             task = asyncio.create_task(stream_connector.open())
 
-            def _on_open_done(completed_task: asyncio.Task):
-                if not completed_task.cancelled() and completed_task.exception():
-                    exception = completed_task.exception()
-                    traceback_str = "".join(
-                        traceback.format_exception(
-                            type(exception), exception, exception.__traceback__
-                        )
+            def _on_open_done(completed_task: asyncio.Task) -> None:
+                if completed_task.cancelled():
+                    return
+                exception = completed_task.exception()
+                if exception is None:
+                    return
+                traceback_str = "".join(
+                    traceback.format_exception(
+                        type(exception), exception, exception.__traceback__
                     )
-                    carb.log_error(
-                        f"Stream {stream_connector.motion_group.identifier} failed: {exception}"
-                    )
-                    carb.log_verbose(traceback_str)
+                )
+                carb.log_error(
+                    f"Stream {stream_connector.motion_group.identifier} failed: {exception}"
+                )
+                carb.log_verbose(traceback_str)
 
             task.add_done_callback(_on_open_done)
         except Exception as e:
@@ -494,7 +504,7 @@ class MotionGroupService:
 
         carb.log_info(f"Stream {stream_connector.motion_group.identifier} started")
 
-    async def _stop_stream(self, stream_connector: MotionStreamConnector):
+    async def _stop_stream(self, stream_connector: MotionStreamConnector) -> None:
         try:
             stream = stream_connector.stream
             if not stream:
@@ -510,7 +520,7 @@ class MotionGroupService:
             )
         carb.log_info(f"Stream:{stream_connector.motion_group.identifier} stopped")
 
-    async def _remove_stream(self, motion_group_prim_path: str):
+    async def _remove_stream(self, motion_group_prim_path: str) -> None:
         if not self.has_motion_group(motion_group_prim_path):
             return
 
@@ -530,5 +540,5 @@ class MotionGroupService:
 _motion_group_service = MotionGroupService()
 
 
-def get_motion_group_service() -> MotionGroupService | None:
+def get_motion_group_service() -> MotionGroupService:
     return _motion_group_service

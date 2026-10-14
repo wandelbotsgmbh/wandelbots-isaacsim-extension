@@ -1,20 +1,24 @@
 robots:
   ur:
     configuration:
-      host: 172.30.1.136
-      cell: cell
-      controller_id: ur10e
-      motion_group_id: 0
+      name: ur
       prim_path: /World/UR10eWorkspace/universalrobots_ur10e/universalrobots_UR10e
-      is_secured: false
+      motion_stream_configuration:
+        host: 172.30.1.136
+        cell: cell
+        motion_group: 0@ur10e
+        controller: ur10e
+        secure_connection: false
   abb:
     configuration:
-      host: 172.30.1.136
-      cell: cell
-      controller_id: abb
-      motion_group_id: 0
+      name: abb
       prim_path: /World/ABB_IR1200Workspace/abb_IRB1200_700/abb_IRB1200_700_1
-      is_secured: false
+      motion_stream_configuration:
+        host: 172.30.1.136
+        cell: cell
+        motion_group: 0@abb
+        controller: abb
+        secure_connection: false
 tools:
   conveyor:
     configuration:

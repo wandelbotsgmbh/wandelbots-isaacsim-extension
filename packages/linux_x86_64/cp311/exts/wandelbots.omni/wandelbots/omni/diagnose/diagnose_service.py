@@ -229,7 +229,7 @@ async def create_diagnose_package(
     )
     completed = 0
 
-    async def report(message: str):
+    async def report(message: str) -> None:
         """Report progress and yield a frame so the UI can repaint."""
         if progress_cb is not None:
             progress_cb(message, min(completed / total_steps, 1.0))
@@ -315,7 +315,7 @@ async def create_diagnose_package(
             contents.append(entry_name)
 
         if log_bytes is not None:
-            log_entry = os.path.basename(log_path) or "isaac-sim.log"
+            log_entry = os.path.basename(log_path or "") or "isaac-sim.log"
             outer.writestr(log_entry, log_bytes)
             contents.append(log_entry)
 

@@ -26,18 +26,24 @@ from wandelbots.omni.utils.teaching import (
 from wandelbots.omni.utils.kinematics import (
     fetch_joint_configs_for_pose,
     InverseKinematicsResult,
+    kinematic_configuration_label,
+    resolve_configured_joint_position,
 )
+from wandelbots.omni.utils.teaching import PreferredConfiguration
 from wandelbots.omni.datatypes import WSPose
 from wandelbots.omni.teaching.ghost_teaching_follow_service import (
     GhostTeachingFollowService,
 )
 
-from wandelbots.omni.manipulators import get_motion_group_configuration_from_prim
+from wandelbots.omni.manipulators import (
+    MotionStreamConfiguration,
+    get_motion_group_configuration_from_prim,
+)
 from wandelbots.omni.manipulators.utils import get_link_0_from_motion_group_prim
 import omni.kit.notification_manager as nm
 import omni.usd
 from wandelbots.omni.ui.widgets import TcpSelector
-from wandelbots.omni.ui.utils import get_icon
+from wandelbots.omni.ui.utils import get_icon, weak_cb
 from wandelbots.omni.ui.colors import NOVAColor
 from .widgets.ghost_teaching_settings_window import (
     GhostTeachingSettingsWindow,
@@ -61,24 +67,22 @@ class GhostTeachingToolBar:
         self._tool_bar: ui.ToolBar = None
         self._ghost_objects: dict[str, GhostObject] = {}
         self._motion_group_prim: Usd.Prim = None
-        self._selected_ghost_object: GhostObject = None
-        self._move_to_settings: MoveToExecuteSettings = None
-        self._move_to_button: MoveToButton = None
+        self._selected_ghost_object: GhostObject | None = None
+        self._move_to_settings: MoveToExecuteSettings | None = None
+        self._move_to_button: MoveToButton | None = None
         self._settings_model: SettingsModel = load_ghost_teaching_carb_settings()
         self._settings_window: GhostTeachingSettingsWindow | None = None
-        self._tcp_selector: TcpSelector = None
-        self._ghost_object_selector: GhostObjectSelector = None
-        self._deferred_build_task: asyncio.Task = None
-        self._connectivity_check_task: asyncio.Task = None
+        self._tcp_selector: TcpSelector | None = None
+        self._ghost_object_selector: GhostObjectSelector | None = None
+        self._deferred_build_task: asyncio.Task | None = None
+        self._connectivity_check_task: asyncio.Task | None = None
         self._motion_group_reachable: bool | None = None
         self._follow_button: ui.Button = None
         self._joint_config_selector: JointConfigSelector | None = None
-        self._selected_ghost_object_path: str = None
+        self._selected_ghost_object_path: str | None = None
         self._ghost_objects_subscription: GhostObjectsSubscription = (
             GhostObjectsSubscription(
-                ghost_object_changed_fn=lambda weak_self=weakref.proxy(self): (
-                    weak_self._ghost_object_changed_fn()
-                )
+                ghost_object_changed_fn=weak_cb(self, "_ghost_object_changed_fn")
             )
         )
 
@@ -112,10 +116,8 @@ class GhostTeachingToolBar:
             )
         )
 
-        self._settings_model.property_changed_fn = (
-            lambda prop, old, new, obj=weakref.proxy(self): (
-                obj._on_settings_property_changed(prop, old, new)
-            )
+        self._settings_model.property_changed_fn = weak_cb(
+            self, "_on_settings_property_changed"
         )
 
         # The Preferences page writes carb directly. Without this the next move
@@ -246,15 +248,13 @@ class GhostTeachingToolBar:
                             tcp_name: str,
                             obj: GhostTeachingToolBar = weakref.proxy(self),
                             path: str | None = ghost_prim_path,
-                        ):
+                        ) -> None:
                             if path is not None:
                                 obj._tcp_selection_cache[path] = tcp_name
-                            ghost_overlay: overlay.GhostTeachingOverlay = (
-                                overlay.get_overlay_registry().get_overlay(
-                                    overlay.GHOST_TEACHING_OVERLAY_NAME
-                                )
+                            ghost_overlay = overlay.get_overlay_registry().get_overlay(
+                                overlay.GHOST_TEACHING_OVERLAY_NAME
                             )
-                            if ghost_overlay:
+                            if isinstance(ghost_overlay, overlay.GhostTeachingOverlay):
                                 run_coroutine(ghost_overlay.update_tcp_offset(tcp_name))
 
                         if cached_tcp is not None:
@@ -295,7 +295,7 @@ class GhostTeachingToolBar:
                         def ghost_object_changed_fn(
                             ghost_object: GhostObject,
                             obj: GhostTeachingToolBar = weakref.proxy(self),
-                        ):
+                        ) -> None:
                             obj._assign_ghost_object(ghost_object)
 
                         with ui.VStack(width=ui.Pixel(300)):
@@ -319,21 +319,22 @@ class GhostTeachingToolBar:
                         stage = omni.usd.get_context().get_stage()
                         ghost_prim = stage.GetPrimAtPath(selected_ghost.prim_path)
                         if ghost_prim and ghost_prim.IsValid():
-                            ghost_overlay: overlay.GhostTeachingOverlay = (
-                                overlay.get_overlay_registry().get_overlay(
-                                    overlay.GHOST_TEACHING_OVERLAY_NAME
-                                )
+                            ghost_overlay = overlay.get_overlay_registry().get_overlay(
+                                overlay.GHOST_TEACHING_OVERLAY_NAME
                             )
+                            # Lines keep the start configuration, so the selector
+                            # only applies to point-to-point commands.
                             with ui.HStack(
-                                width=ui.Pixel(160),
-                                visible=self.settings.motion_command == "joint_p2p",
+                                width=ui.Pixel(200),
+                                visible=self.settings.motion_command
+                                in ("joint_p2p", "cartesian_p2p"),
                             ):
                                 self._joint_config_selector = JointConfigSelector(
                                     ghost_object_prim=ghost_prim,
                                     initial_joint_configs=[],
                                     initial_joint_limits=[],
                                 )
-                            if ghost_overlay:
+                            if isinstance(ghost_overlay, overlay.GhostTeachingOverlay):
                                 ghost_overlay.joint_configs_changed_fn = (
                                     self._joint_config_selector.update_joint_configs
                                 )
@@ -342,6 +343,9 @@ class GhostTeachingToolBar:
                                         InverseKinematicsResult(
                                             joint_configs=ghost_overlay.cached_joints,
                                             joint_limits=ghost_overlay.cached_joint_limits,
+                                            kinematic_configurations=(
+                                                ghost_overlay.cached_kinematic_configurations
+                                            ),
                                         )
                                     )
                                 elif ghost_overlay.is_loading:
@@ -350,8 +354,8 @@ class GhostTeachingToolBar:
                     # Recreating the button would lead to losing the move to task and blocking the motion group control so we recycle the existing one
                     if self._move_to_button is None:
                         self._move_to_button = MoveToButton(
-                            configure_execution_fn=lambda weak_self=weakref.proxy(self): (
-                                weak_self._get_planning_configuration()
+                            configure_execution_fn=weak_cb(
+                                self, "_get_planning_configuration"
                             ),
                         )
                     else:
@@ -415,11 +419,13 @@ class GhostTeachingToolBar:
         self._deferred_build_task = asyncio.ensure_future(_build_ui_async())
 
     def _on_settings_button_mouse_pressed(
-        self, x: float, y: float, button: int, modifier
-    ):
+        self, x: float, y: float, button: int, modifier: int
+    ) -> None:
+        if self._settings_window is None:
+            return
         self._settings_window.show(x, y)
 
-    def _assign_ghost_object(self, ghost_object: GhostObject):
+    def _assign_ghost_object(self, ghost_object: GhostObject) -> None:
         self._selected_ghost_object = ghost_object
         stage: Usd.Stage = omni.usd.get_context().get_stage()
 
@@ -471,7 +477,7 @@ class GhostTeachingToolBar:
             self._move_to_button.enabled = not new_state
             self._move_to_button.is_following = new_state
 
-    def _on_follow_toggled(self, model: ui.SimpleBoolModel):
+    def _on_follow_toggled(self, model: ui.SimpleBoolModel) -> None:
         """Handle follow button toggle."""
         if model.as_bool:
             self._start_follow_service()
@@ -491,9 +497,7 @@ class GhostTeachingToolBar:
         self._stop_follow_service()
         self._follow_service = GhostTeachingFollowService(
             prim_path=self._selected_ghost_object.prim_path,
-            configure_execution_fn=lambda weak_self=weakref.proxy(self): (
-                weak_self._get_planning_configuration()
-            ),
+            configure_execution_fn=weak_cb(self, "_get_planning_configuration"),
             delay_seconds=0.1,
         )
         self._follow_service.start()
@@ -523,11 +527,14 @@ class GhostTeachingToolBar:
         motion_stream_configuration = motion_group.motion_stream_configuration
 
         self._refresh_ghost_objects()
-        self._selected_ghost_object_path = (
-            GhostObjectUtils.get_selected_ghost_object_from_scene(
-                self._ghost_objects
-            ).prim_path
+        selected_ghost_object = GhostObjectUtils.get_selected_ghost_object_from_scene(
+            self._ghost_objects
         )
+        if selected_ghost_object is None:
+            carb.log_error("No ghost object selected, nothing to move to")
+            return None
+
+        self._selected_ghost_object_path = selected_ghost_object.prim_path
         if self._selected_ghost_object_path not in self._ghost_objects:
             carb.log_error(
                 f"Selected ghost object {self._selected_ghost_object_path} not found"
@@ -540,88 +547,161 @@ class GhostTeachingToolBar:
             .get_stage()
             .GetPrimAtPath(self._selected_ghost_object_path)
         )
-        preferred_joints = GhostObjectUtils.get_preferred_joint_values(ghost_prim)
+        preferred = GhostObjectUtils.read_preferred_configuration(ghost_prim)
 
         cmd_type = self.settings.motion_command
 
-        # Cartesian commands need only the target pose — no IK needed.
+        # The selected TCP names both the IK offset and the TCP the move executes on.
+        tcp_name = self._tcp_selector.selected_tcp if self._tcp_selector else None
+        if tcp_name is None:
+            carb.log_error("No TCP selected, cannot move to the ghost object")
+            return None
+
+        motion_command: wb_models.MotionCommand | None
+
+        # Cartesian commands need only the target pose - no IK needed.
         if cmd_type == "cartesian_p2p":
-            motion_command = wb_models.MotionCommand(
-                path=wb_models.MotionCommandPath(
-                    wb_models.PathCartesianPTP(
-                        target_pose=target_pose.to_nova_pose(),
-                        path_definition_name="PathCartesianPTP",
-                    )
-                )
+            motion_command = self._build_cartesian_p2p_command(
+                target_pose, preferred.kinematic_configuration
             )
         elif cmd_type == "line":
-            motion_command = wb_models.MotionCommand(
-                path=wb_models.MotionCommandPath(
-                    wb_models.PathLine(
-                        target_pose=target_pose.to_nova_pose(),
-                        path_definition_name="PathLine",
-                    )
-                )
-            )
+            motion_command = self._build_line_command(target_pose)
         else:
-            # Always use the selected TCP from the dropdown for IK — look up its offset by name.
-            tcp_name = self._tcp_selector.selected_tcp if self._tcp_selector else None
-            tcp_offset_obj = (
-                asyncio.get_event_loop().run_until_complete(
-                    planner_utils.get_tcp_offset_by_name(
-                        motion_stream_configuration, tcp_name
-                    )
-                )
-                if tcp_name
-                else None
-            )
-            # fetch_joint_configs_for_pose expects a WSPose for the tcp_offset argument.
-            tcp_offset_ws = (
-                WSPose(
-                    pose=[
-                        *tcp_offset_obj.pose.position,
-                        *tcp_offset_obj.pose.orientation,
-                    ]
-                )
-                if tcp_offset_obj is not None
-                else None
-            )
-
-            ik_result = asyncio.get_event_loop().run_until_complete(
-                fetch_joint_configs_for_pose(
-                    stream_config=motion_stream_configuration,
-                    pose=target_pose,
-                    tcp_offset=tcp_offset_ws,
-                    preferred_joint_values=preferred_joints,
-                )
-            )
-            motion_command = (
-                wb_models.MotionCommand(
-                    path=wb_models.MotionCommandPath(
-                        wb_models.PathJointPTP(
-                            target_joint_position=ik_result.joint_configs[0],
-                            path_definition_name="PathJointPTP",
-                        )
-                    )
-                )
-                if ik_result.joint_configs
-                else None
+            motion_command = self._build_joint_p2p_command(
+                motion_stream_configuration, target_pose, preferred
             )
 
         if motion_command is None:
             carb.log_error(
-                f"Could not build motion command for '{self.settings.motion_command}': no IK solution found"
+                f"Could not build motion command for '{cmd_type}': no joint position for the ghost pose"
             )
             return None
 
         return MoveToExecuteSettings(
             motion_stream_configuration=motion_stream_configuration,
-            tcp=self._tcp_selector.selected_tcp,
+            tcp=tcp_name,
             motion_command=motion_command,
             auto_play_simulation=self.settings.auto_play_simulation,
             velocity=self.settings.velocity,
             acceleration=self.settings.acceleration,
         )
+
+    @staticmethod
+    def _build_cartesian_p2p_command(
+        target_pose: WSPose,
+        kinematic_configuration: wb_models.KinematicConfiguration | None,
+    ) -> wb_models.MotionCommand:
+        # Without a configuration NOVA keeps the start branch; the stored one
+        # makes the move end in the arm shape the user picked.
+        return wb_models.MotionCommand(
+            path=wb_models.MotionCommandPath(
+                wb_models.PathCartesianPTP(
+                    target_pose=target_pose.to_nova_pose(),
+                    kinematic_configuration=kinematic_configuration,
+                    path_definition_name="PathCartesianPTP",
+                )
+            )
+        )
+
+    @staticmethod
+    def _build_line_command(target_pose: WSPose) -> wb_models.MotionCommand:
+        return wb_models.MotionCommand(
+            path=wb_models.MotionCommandPath(
+                wb_models.PathLine(
+                    target_pose=target_pose.to_nova_pose(),
+                    path_definition_name="PathLine",
+                )
+            )
+        )
+
+    def _build_joint_p2p_command(
+        self,
+        motion_stream_configuration: MotionStreamConfiguration,
+        target_pose: WSPose,
+        preferred: PreferredConfiguration,
+    ) -> wb_models.MotionCommand | None:
+        tcp_offset = self._selected_tcp_offset(motion_stream_configuration)
+        if preferred.kinematic_configuration is not None:
+            target_joints = self._resolve_preferred_joint_position(
+                motion_stream_configuration,
+                target_pose,
+                tcp_offset,
+                preferred.kinematic_configuration,
+            )
+        else:
+            target_joints = self._nearest_ik_solution(
+                motion_stream_configuration,
+                target_pose,
+                tcp_offset,
+                preferred.joint_values,
+            )
+        if target_joints is None:
+            return None
+        return wb_models.MotionCommand(
+            path=wb_models.MotionCommandPath(
+                wb_models.PathJointPTP(
+                    target_joint_position=target_joints,
+                    path_definition_name="PathJointPTP",
+                )
+            )
+        )
+
+    def _selected_tcp_offset(
+        self, motion_stream_configuration: MotionStreamConfiguration
+    ) -> WSPose | None:
+        """Offset of the TCP picked in the dropdown, looked up by name on NOVA."""
+        tcp_name = self._tcp_selector.selected_tcp if self._tcp_selector else None
+        if not tcp_name:
+            return None
+        tcp_offset = asyncio.get_event_loop().run_until_complete(
+            planner_utils.get_tcp_offset_by_name(motion_stream_configuration, tcp_name)
+        )
+        pose = tcp_offset.pose if tcp_offset else None
+        if pose is None or not pose.position or not pose.orientation:
+            return None
+        return WSPose(pose=[*pose.position, *pose.orientation])
+
+    @staticmethod
+    def _resolve_preferred_joint_position(
+        motion_stream_configuration: MotionStreamConfiguration,
+        target_pose: WSPose,
+        tcp_offset: WSPose | None,
+        configuration: wb_models.KinematicConfiguration,
+    ) -> list[float] | None:
+        result = asyncio.get_event_loop().run_until_complete(
+            resolve_configured_joint_position(
+                stream_config=motion_stream_configuration,
+                pose=target_pose,
+                tcp_offset=tcp_offset,
+                configuration=configuration,
+            )
+        )
+        if result.joint_position is None:
+            label = kinematic_configuration_label(configuration, "selected")
+            nm.post_notification(
+                f"Configuration {label} is not reachable at the ghost pose: "
+                f"{result.failure}",
+                duration=6.0,
+                status=nm.NotificationStatus.WARNING,
+            )
+        return result.joint_position
+
+    @staticmethod
+    def _nearest_ik_solution(
+        motion_stream_configuration: MotionStreamConfiguration,
+        target_pose: WSPose,
+        tcp_offset: WSPose | None,
+        preferred_joint_values: list[float] | None,
+    ) -> list[float] | None:
+        ik_result = asyncio.get_event_loop().run_until_complete(
+            fetch_joint_configs_for_pose(
+                stream_config=motion_stream_configuration,
+                pose=target_pose,
+                tcp_offset=tcp_offset,
+                preferred_joint_values=preferred_joint_values,
+            )
+        )
+        return ik_result.joint_configs[0] if ik_result.joint_configs else None
 
     def _refresh_ghost_objects(self):
         if self._motion_group_prim is None:
@@ -631,9 +711,14 @@ class GhostTeachingToolBar:
 
         motion_group_path = self._motion_group_prim.GetPath().pathString
         reference_prim = get_link_0_from_motion_group_prim(self._motion_group_prim)
+        if reference_prim is None:
+            self._ghost_objects = {}
+            self._selected_ghost_object_path = None
+            return
+
         reference_prim_path = reference_prim.GetPath().pathString
 
-        self._ghost_objects: dict[str, GhostObject] = {
+        self._ghost_objects = {
             ghost_object.prim_path: ghost_object
             for ghost_object in GhostObjectUtils.get_ghost_objects(
                 relative_to_prim=reference_prim_path
@@ -647,7 +732,7 @@ class GhostTeachingToolBar:
         if self._selected_ghost_object_path not in self._ghost_objects:
             self._selected_ghost_object_path = None
 
-    def _assign_motion_group_prim(self, motion_group_prim: Usd.Prim):
+    def _assign_motion_group_prim(self, motion_group_prim: Usd.Prim) -> None:
         if self._motion_group_prim == motion_group_prim:
             return
         self._motion_group_prim = motion_group_prim
@@ -668,9 +753,7 @@ class GhostTeachingToolBar:
         if self.visible:
             self._settings_window = GhostTeachingSettingsWindow(
                 self._settings_model,
-                get_motion_group_configuration_from_prim(
-                    self._motion_group_prim
-                ).motion_stream_configuration,
+                motion_group.motion_stream_configuration,
             )
 
         self._refresh_ghost_objects()
@@ -738,7 +821,7 @@ class GhostTeachingToolBar:
             self._motion_group_reachable = True
             self._deferred_build_ui()
 
-    def _on_stage_event(self, event: carb.events.IEvent):
+    def _on_stage_event(self, event: carb.events.IEvent) -> None:
         if event.type == int(omni.usd.StageEventType.SELECTION_CHANGED):
             self._select_motion_group_from_stage_selection()
             if (
@@ -786,7 +869,7 @@ class GhostTeachingToolBar:
             reference_prim.GetPath().pathString if reference_prim else None
         )
 
-        ghost_object: GhostObject = GhostObjectUtils.get_ghost_object_from_prim(
+        ghost_object = GhostObjectUtils.get_ghost_object_from_prim(
             selected_prim, reference_prim_path
         )
 
@@ -899,7 +982,9 @@ class GhostTeachingToolBar:
             )
             self._carb_settings_sub = None
 
-    def _on_settings_property_changed(self, property_name: str, old: Any, new: Any):
+    def _on_settings_property_changed(
+        self, property_name: str, old: Any, new: Any
+    ) -> None:
         carb.log_verbose(f"Settings changed: {property_name} from {old} to {new}")
         if "select_ghost_object_in_scene" == property_name:
             if self._ghost_object_selector:
@@ -934,8 +1019,8 @@ class GhostTeachingToolBar:
 
 @dataclass
 class ToolBarSubscription:
-    toolbar: GhostTeachingToolBar = None
-    menu_subscriptions: list = None
+    toolbar: GhostTeachingToolBar | None = None
+    menu_subscriptions: list | None = None
 
     def __del__(self):
         # Need to explicitly hide the toolbar because the docking causes issues on deletion
@@ -958,8 +1043,9 @@ def register_ghost_teaching_tool_bar():
 
     def _is_visible(
         toolbar: Callable[[], GhostTeachingToolBar | None] = weakref.ref(toolbar),
-    ):
-        return toolbar().visible if toolbar() else False
+    ) -> bool:
+        tool_bar_instance = toolbar()
+        return tool_bar_instance.visible if tool_bar_instance else False
 
     ext_id = EXTENSION_ID
     name = "Ghost Teaching Tool Bar"

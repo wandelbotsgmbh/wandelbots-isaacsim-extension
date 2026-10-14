@@ -58,7 +58,7 @@ class TrajectoryControls:
         self._busy: bool = False
         self._collision_free: bool = False
 
-    def build(self, live_update_widget_fn=None) -> None:
+    def build(self, live_update_widget_fn: Callable[[], None] | None = None) -> None:
         with ui.VStack(spacing=2, style=TOOLTIP_STYLE):
             with ui.HStack(height=40, spacing=8):
                 ui.Spacer(width=5)

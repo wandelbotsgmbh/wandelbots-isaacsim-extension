@@ -2,7 +2,7 @@ import carb
 import omni.ui as ui
 import weakref
 from omni.kit.async_engine import run_coroutine
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 from wandelbots.omni.instances.instances_service import NOVAInstancesService
 from wandelbots.omni.manipulators.utils import get_scene_motion_group_prim_paths
 from wandelbots.omni.manipulators import MotionGroupConfiguration
@@ -47,8 +47,8 @@ class MotionGroupWidget(ui.VStack):
         matched_prim_path: Optional[str] = None,
         fixed_prim_path: Optional[str] = None,
         on_geometry_mismatch: Optional[Callable[[str], None]] = None,
-        **kwargs,
-    ):
+        **kwargs: Any,
+    ) -> None:
         kwargs.setdefault("spacing", 10)
         super().__init__(**kwargs)
 
@@ -113,7 +113,7 @@ class MotionGroupWidget(ui.VStack):
                     self._selector = self._create_articulation_selector(
                         articulations, config
                     )
-                    if local_connection:
+                    if local_connection and config:
                         self._joint_stream_cb = ExternalJointStreamCheckbox(config)
                     # The enable/disable switch gets its own labeled row beneath the
                     # "Sync with simulation" checkbox whenever the motion group is
@@ -204,7 +204,7 @@ class MotionGroupWidget(ui.VStack):
             articulations
         )
 
-        def _on_selection_changed(prim_path: Optional[str]):
+        def _on_selection_changed(prim_path: Optional[str]) -> None:
             if prim_path:
                 self._instances_service.set_selected_articulation(prim_path, prim_path)
             if self._connect_btn:
@@ -252,7 +252,7 @@ class MotionGroupWidget(ui.VStack):
         )
         return btn
 
-    def _build_enabled_switch(self, prim_path: str):
+    def _build_enabled_switch(self, prim_path: str) -> None:
         # Vertically center the fixed-height switch so it aligns with the button.
         model = MotionGroupEnabledModel(prim_path)
         with ui.VStack(width=0):
@@ -275,7 +275,7 @@ class MotionGroupWidget(ui.VStack):
             )
             ui.Spacer()
 
-    def _build_switch_row(self, prim_path: str):
+    def _build_switch_row(self, prim_path: str) -> None:
         # Labeled row that places the enable/disable switch beneath the
         # "Sync with simulation" checkbox, mirroring that row's label layout.
         with ui.HStack(height=26):

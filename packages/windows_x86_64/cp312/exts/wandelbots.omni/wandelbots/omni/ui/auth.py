@@ -26,8 +26,8 @@ from omni.kit.async_engine import run_coroutine
 
 class Auth0UIBuilder:
     def __init__(self, auth_config_id: str):
-        self._container = None
-        self._callback = None
+        self._container: ui.Widget | None = None
+        self._callback: Callable[[bool], None] | None = None
         self._dismissed = False
         self._close_button_lbl = "Close"
         self._auth_button_lbl = "Open instance confirmation"
@@ -37,15 +37,26 @@ class Auth0UIBuilder:
             "Authentication not possible. Please try again later."
         )
         self._auth_config_id = auth_config_id
-        self._auth_config = get_auth_config(auth_config_id)
+        auth_config = get_auth_config(auth_config_id)
+        if auth_config is None:
+            raise ValueError(f"No authentication config named '{auth_config_id}'")
+        self._auth_config = auth_config
         self._polling = False
-        self._device_code = None
+        self._device_code: str | None = None
         self._auth_controller = create_auth_controller(self._auth_config)
 
-    def build_ui(self, device_code_info: dict):
+    def build_ui(self, device_code_info: dict) -> None:
+        if self._container is None:
+            carb.log_warn("No container to build the authentication dialog in")
+            return
+
         verification_url = device_code_info.get(
             "verification_uri"
         ) or device_code_info.get("verification_uri_complete")
+        if verification_url is None:
+            carb.log_error("The device code response carries no verification URL")
+            return
+
         user_code = device_code_info.get("user_code", "")
 
         # Store device code and interval for polling
@@ -134,6 +145,8 @@ class Auth0UIBuilder:
         """Async function to check authentication status and update UI"""
         try:
             carb.log_info("Starting token polling...")
+            if self._device_code is None:
+                raise ValueError("No device code to poll the token endpoint with")
             token_response = await poll_token_endpoint(
                 self._auth_controller,
                 self._device_code,
@@ -142,21 +155,26 @@ class Auth0UIBuilder:
             )
             store_auth_tokens(token_response, self._auth_config_id)
             self._polling = False
-            self._callback(True)
+            self._notify(True)
 
         except Exception as e:
             carb.log_error(f"Error during authentication: {e}")
             if self._dismissed:
                 self._polling = False
-                self._callback(False)
+                self._notify(False)
                 return
 
             self._polling = False
-            self._callback(False)
+            self._notify(False)
+
+    def _notify(self, success: bool) -> None:
+        if self._callback is None:
+            return
+        self._callback(success)
 
     def _on_dismissed(self):
         self._polling = False
-        self._callback(False)
+        self._notify(False)
 
     def _on_copy_to_clipboard(self, url):
         """Helper function to handle button click"""
@@ -187,7 +205,7 @@ class Auth0UIBuilder:
 
     def show(
         self, container: ui.Widget, callback: Optional[Callable[[bool], None]] = None
-    ):
+    ) -> None:
         self._container = container
         self._callback = callback
         self._show_device_code_ui()

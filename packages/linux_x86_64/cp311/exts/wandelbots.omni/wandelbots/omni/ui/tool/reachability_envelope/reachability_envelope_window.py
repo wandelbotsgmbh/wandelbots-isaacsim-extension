@@ -36,9 +36,11 @@ from __future__ import annotations
 import asyncio
 import time
 import weakref
+from collections.abc import Iterable, Sequence
 from typing import Callable
 
 import carb
+import carb.events
 import omni.kit.actions.core
 import omni.kit.app
 import omni.kit.menu.utils
@@ -54,6 +56,7 @@ import wandelbots_api_client.v2 as wb
 from wandelbots.omni.constants import EXTENSION_ID, EXTENSION_WINDOW_MENU_ROOT
 from wandelbots.omni.datatypes import WSPose
 from wandelbots.omni.manipulators import (
+    MotionStreamConfiguration,
     get_motion_group_configuration_from_prim,
     get_scene_motion_group_prim_paths,
 )
@@ -71,6 +74,8 @@ from wandelbots.omni.ui.overlay import (
 from wandelbots.omni.ui.overlay.reachability_envelope.reachability_envelope_overlay import (
     DEFAULT_DENSITY,
     DEFAULT_OPACITY,
+    ReachabilityEnvelopeOverlay,
+    SnapTarget,
     margin_gradient_color,
 )
 from wandelbots.omni.ui.wb_theme import (
@@ -150,7 +155,9 @@ def tcp_index_for(names: list[str], preferred: str | None) -> int:
     return 0
 
 
-def pose_vectors_match(left, right) -> bool:
+def pose_vectors_match(
+    left: Sequence[float] | None, right: Sequence[float] | None
+) -> bool:
     """Whether two [x, y, z, rx, ry, rz] vectors describe the same pose.
 
     Position entries are millimetres and rotation entries radians, so they get
@@ -246,7 +253,7 @@ def motion_chip(
     return _MOTION_BLOCKED, NOVAColor.WARNING_LIGHT.color
 
 
-def format_tcp_pose(values) -> str:
+def format_tcp_pose(values: Sequence[float]) -> str:
     """The pose as the copy chip hands it out: [x,y,z,rx,ry,rz].
 
     Position in millimetres, rotation as a rotation vector in radians - the
@@ -266,7 +273,7 @@ def envelope_is_wanted(enabled: bool, density: float) -> bool:
     return bool(enabled) and density > _DENSITY_OFF
 
 
-def deepest_pose_ancestor(path: str, poses) -> str | None:
+def deepest_pose_ancestor(path: str, poses: Iterable[str]) -> str | None:
     """Innermost pose in *poses* that *path* lies under, not the first found.
 
     Sorted order puts an enclosing folder before the poses inside it, so
@@ -280,7 +287,7 @@ def deepest_pose_ancestor(path: str, poses) -> str | None:
     return best
 
 
-def resolve_pose_prim_path(path: str, is_pose) -> str | None:
+def resolve_pose_prim_path(path: str, is_pose: Callable[[str], bool]) -> str | None:
     """Innermost pose or ghost object at or above the clicked *path*, or None.
 
     A viewport click lands on the mesh inside a ghost object, not on the prim
@@ -308,7 +315,7 @@ class ReachabilityEnvelopeWindow:
         self._mg_index = 0
         self._pose_index = 0
         self._tcp_index = 0
-        self._description = None
+        self._description: wb.models.MotionGroupDescription | None = None
         # Guards against an older description answering after the selection moved.
         self._description_token = 0
 
@@ -338,7 +345,7 @@ class ReachabilityEnvelopeWindow:
         self._overlay_busy = False
         # (fraction, hint) while the envelope computes, None when it is idle.
         # A snap target found but not applied yet - the prompt's payload.
-        self._snap_target = None
+        self._snap_target: SnapTarget | None = None
         # Last (enabled, text) pair pushed to the buttons - see _refresh_actions.
         self._actions_state: tuple | None = None
 
@@ -354,7 +361,7 @@ class ReachabilityEnvelopeWindow:
         self._last_pose_vec: tuple | None = None
         # Newest pose waiting for a solve; a solve already in flight picks it
         # up when it lands, so requests never queue up behind a drag.
-        self._pending_pose = None
+        self._pending_pose: WSPose | None = None
         self._pose_still_since = 0.0
         self._solving = False
         self._solving_since = 0.0
@@ -448,9 +455,13 @@ class ReachabilityEnvelopeWindow:
     def _stage(self):
         return omni.usd.get_context().get_stage()
 
-    def _overlay(self, attach_status: bool = True):
+    def _overlay(
+        self, attach_status: bool = True
+    ) -> ReachabilityEnvelopeOverlay | None:
         ov = get_overlay_registry().get_overlay(REACHABILITY_ENVELOPE_OVERLAY_NAME)
-        if ov is not None and attach_status:
+        if not isinstance(ov, ReachabilityEnvelopeOverlay):
+            return None
+        if attach_status:
             ov.set_status_callback(self._on_status)
         return ov
 
@@ -494,7 +505,7 @@ class ReachabilityEnvelopeWindow:
         self._on_mg_selected()
 
     @staticmethod
-    def _is_pose_prim(prim) -> bool:
+    def _is_pose_prim(prim: Usd.Prim | None) -> bool:
         """A pose prim or a ghost object - the only two things this tool targets.
 
         Both predicates come from the objects that define them (POSE custom data
@@ -801,12 +812,14 @@ class ReachabilityEnvelopeWindow:
         """
         # Without a pose the fields would read as a pose at the origin, so
         # they give way to an empty row until there is one to show.
-        self._tcp_pose_empty_row = ui.HStack(height=0, spacing=SPACING_SM)
-        with self._tcp_pose_empty_row:
+        empty_row = ui.HStack(height=0, spacing=SPACING_SM)
+        self._tcp_pose_empty_row = empty_row
+        with empty_row:
             ui.Label("TCP pose", width=ui.Pixel(_LABEL_COLUMN_W), style=_HINT_STYLE)
             ui.Label(_VALUE_EMPTY, style=_HINT_STYLE)
-        self._tcp_pose_fields = ui.VStack(height=0, spacing=SPACING_SM, visible=False)
-        with self._tcp_pose_fields:
+        pose_fields = ui.VStack(height=0, spacing=SPACING_SM, visible=False)
+        self._tcp_pose_fields = pose_fields
+        with pose_fields:
             self._build_tcp_pose_field_rows()
 
     def _build_tcp_pose_field_rows(self) -> None:
@@ -839,7 +852,9 @@ class ReachabilityEnvelopeWindow:
             ui.Spacer(width=ICON_BUTTON_SIZE)
 
     @staticmethod
-    def _coordinate_fields(models, labels, tooltip: str) -> CoordinatesInput:
+    def _coordinate_fields(
+        models: list[ui.SimpleFloatModel], labels: tuple[str, ...], tooltip: str
+    ) -> CoordinatesInput:
         """Isaac Sim's X/Y/Z coordinate fields over the given models.
 
         A read-out, so the fields are not editable but keep their axis
@@ -1117,7 +1132,7 @@ class ReachabilityEnvelopeWindow:
         else:
             self._joints_label.text = "(" + ", ".join(f"{v:.4f}" for v in joints) + ")"
 
-    def _update_tcp_pose_fields(self, pose) -> None:
+    def _update_tcp_pose_fields(self, pose: WSPose | None) -> None:
         """Mirror the pose the IK is solved for into the coordinate fields."""
         self._tcp_pose_readable = pose is not None
         if self._tcp_pose_fields is not None:
@@ -1280,7 +1295,7 @@ class ReachabilityEnvelopeWindow:
         self._unsubscribe_pose_watch()
         self._cancel_plan_check()
 
-    def _on_stage_event(self, event) -> None:
+    def _on_stage_event(self, event: carb.events.IEvent) -> None:
         """Mirror a viewport pose selection back into the pose dropdown, and
         start over when the stage itself is replaced."""
         if event.type in _STAGE_REPLACED_EVENTS:
@@ -1511,7 +1526,7 @@ class ReachabilityEnvelopeWindow:
         self._rebuild_readiness(lines)
 
     @staticmethod
-    def _set_chip(label, text: str, color: int) -> None:
+    def _set_chip(label: ui.Label | None, text: str, color: int) -> None:
         if label is None:
             return
         label.text = text
@@ -1527,7 +1542,7 @@ class ReachabilityEnvelopeWindow:
         else:
             self._progress.hide()
 
-    def _on_app_update(self, _event) -> None:
+    def _on_app_update(self, _event: carb.events.IEvent) -> None:
         """Keep the buttons honest and run the timers the watcher cannot.
 
         The pose itself is followed by the USD change watcher, not from here -
@@ -1643,7 +1658,7 @@ class ReachabilityEnvelopeWindow:
         self._solve_ik(pose)
 
     # -- IK ---------------------------------------------------------------------------
-    def _solve_ik(self, pose_ws) -> None:
+    def _solve_ik(self, pose_ws: WSPose | None) -> None:
         stream = self._stream_config()
         if stream is None or pose_ws is None or self._description is None:
             # Not ready (description still loading?) - re-arm with a small
@@ -1663,9 +1678,14 @@ class ReachabilityEnvelopeWindow:
                 tcp_ws = None
                 if tcp_name and description.tcps:
                     tcp_off = description.tcps.get(tcp_name)
-                    if tcp_off is not None:
-                        tcp_ws = WSPose(
-                            pose=[*tcp_off.pose.position, *tcp_off.pose.orientation]
+                    position = tcp_off.pose.position if tcp_off else None
+                    orientation = tcp_off.pose.orientation if tcp_off else None
+                    if position is not None and orientation is not None:
+                        tcp_ws = WSPose(pose=[*position, *orientation])
+                    elif tcp_off is not None:
+                        carb.log_warn(
+                            f"TCP '{tcp_name}' has an incomplete pose, "
+                            f"solving for the flange instead"
                         )
                 # Seed priority: last solved solution (keeps the branch stable
                 # AND skips the extra current-state fetch inside the helper),
@@ -1757,7 +1777,9 @@ class ReachabilityEnvelopeWindow:
         self._planned_joints = list(solution)
         self._plan_task = run_coroutine(self._check_plannable_async(stream, solution))
 
-    async def _check_plannable_async(self, stream, target_joints) -> None:
+    async def _check_plannable_async(
+        self, stream: MotionStreamConfiguration, target_joints: list[float]
+    ) -> None:
         try:
             result = await check_plannable_from_current_state(
                 stream.get_api_configuration(),
@@ -1778,8 +1800,10 @@ class ReachabilityEnvelopeWindow:
             # answer belongs to a pose nobody is looking at any more.
             if self._planned_joints != list(target_joints):
                 return
-            self._plannable = isinstance(result, PlanSuccess)
-            self._plan_error = None if self._plannable else result.error
+            if isinstance(result, PlanSuccess):
+                self._plannable, self._plan_error = True, None
+            else:
+                self._plannable, self._plan_error = False, result.error
         finally:
             self._planning = False
             self._plan_task = None
@@ -1807,7 +1831,11 @@ class ReachabilityEnvelopeWindow:
         return list(self._ik_configs[best])
 
     # -- envelope --------------------------------------------------------------------
-    def _with_overlay(self, fn, quiet: bool = False) -> None:
+    def _with_overlay(
+        self,
+        fn: Callable[[ReachabilityEnvelopeOverlay], None],
+        quiet: bool = False,
+    ) -> None:
         ov = self._overlay()
         if ov is None:
             if not quiet:
@@ -1815,7 +1843,7 @@ class ReachabilityEnvelopeWindow:
             return
         fn(ov)
 
-    def _on_enable(self, model) -> None:
+    def _on_enable(self, model: ui.SimpleBoolModel) -> None:
         """The checkbox shows and hides the cloud, not the whole overlay - the
         reachability marker stays on the pose either way."""
         self._push_envelope_visibility()
@@ -1828,14 +1856,14 @@ class ReachabilityEnvelopeWindow:
     def _push_envelope_visibility(self) -> None:
         self._with_overlay(lambda ov: ov.set_cloud_visible(self._envelope_wanted()))
 
-    def _on_density(self, model) -> None:
+    def _on_density(self, model: ui.SimpleFloatModel) -> None:
         # Size first, then visibility: coming back up from zero has to compute
         # at the density the slider now shows, not at the one it left behind.
         if model.as_float > _DENSITY_OFF:
             self._with_overlay(lambda ov: ov.set_density(model.as_float), quiet=True)
         self._push_envelope_visibility()
 
-    def _on_opacity(self, model) -> None:
+    def _on_opacity(self, model: ui.SimpleFloatModel) -> None:
         self._with_overlay(lambda ov: ov.set_opacity(model.as_float), quiet=True)
 
     def _on_snap(self) -> None:
@@ -1859,7 +1887,7 @@ class ReachabilityEnvelopeWindow:
         self._refresh_actions()
         run_coroutine(self._search_snap_async(ov))
 
-    async def _search_snap_async(self, ov) -> None:
+    async def _search_snap_async(self, ov: ReachabilityEnvelopeOverlay) -> None:
         try:
             target = await ov.find_snap_target()
         except Exception as e:
@@ -1909,7 +1937,7 @@ class ReachabilityEnvelopeWindow:
         self._set_snap_offset(None)
         self._refresh_actions()
 
-    def _set_snap_offset(self, target) -> None:
+    def _set_snap_offset(self, target: SnapTarget | None) -> None:
         """Mirror the pending snap offset into its own row, so it stays readable."""
         if self._snap_offset_label is None:
             return
@@ -2027,7 +2055,7 @@ class ReachabilityEnvelopeWindow:
 
 class ReachabilityEnvelopeWindowSubscription:
     def __init__(self, window: ReachabilityEnvelopeWindow, menu_subscriptions: list):
-        self.window = window
+        self.window: ReachabilityEnvelopeWindow | None = window
         self.menu_subscriptions = menu_subscriptions
 
     def __del__(self) -> None:
@@ -2048,8 +2076,9 @@ def register_reachability_envelope_window():
 
     def _is_visible(
         ref: Callable[[], ReachabilityEnvelopeWindow | None] = weakref.ref(win),
-    ):
-        return ref().window.visible if ref() else False
+    ) -> bool:
+        current_window = ref()
+        return current_window.window.visible if current_window else False
 
     ext_id = EXTENSION_ID
     name = WINDOW_TITLE

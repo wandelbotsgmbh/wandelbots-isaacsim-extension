@@ -1,3 +1,4 @@
+import json
 from typing import Annotated, Literal
 
 from fastapi.exceptions import HTTPException
@@ -8,12 +9,15 @@ from wandelbots.omni.periphery.camera_configuration import (
     DepthCaptureResult,
     DepthUnit,
     PointCloud,
-    BoundingBox2D,
-    BoundingBox3D,
     SemanticSegmentationData,
     InstanceSegmentationData,
     ImageResultType,
+    NormalsCaptureResult,
+    BoundingBox2DCaptureResult,
+    BoundingBox3DCaptureResult,
+    CAMERA_INTRINSICS_HEADER,
     encode_image,
+    intrinsics_header_value,
 )
 
 from fastapi import APIRouter
@@ -81,9 +85,16 @@ class ImageResolution:
         return self.width, self.height
 
 
-def to_image_response(image: Image, result_type: str = "rgb_png") -> Response:
+def to_image_response(
+    image: Image,
+    result_type: str = "rgb_png",
+    headers: dict[str, str] | None = None,
+) -> Response:
+    # Kit supplies fastapi at runtime and the type check treats it as untyped,
+    # so this Response is an untyped value: the endpoints that hand it straight
+    # back have to silence no-any-return.
     payload, media_type = encode_image(image, result_type)
-    return Response(content=payload, media_type=media_type)
+    return Response(content=payload, media_type=media_type, headers=headers)
 
 
 async def find_camera_or_raise(
@@ -126,6 +137,52 @@ async def find_camera_or_raise(
 CameraPath = Annotated[str, Depends(find_camera_or_raise)]
 
 
+async def camera_intrinsics_headers(
+    response: Response,
+    camera_path: CameraPath,
+    camera_service: CameraCaptureServiceDep,
+    resolution: "ImageResolution" = Depends(),
+) -> dict[str, str]:
+    """The intrinsics header that every capture answers with.
+
+    Callers that only need K - unprojecting depth, sizing an ArUco detection -
+    had to ask for a depth capture to get it, because the depth result was the
+    only response model carrying the matrix. A header reaches them from every
+    capture, including the colour one, which has no json form to put it in.
+    """
+    headers = {
+        CAMERA_INTRINSICS_HEADER: intrinsics_header_value(
+            camera_service.get_camera_intrinsics(camera_path, resolution.tuple)
+        )
+    }
+    # Covers the captures that answer with a model. The ones that hand back an
+    # image build their own Response, which replaces this one, so they pass the
+    # same dict to to_image_response.
+    response.headers.update(headers)
+    return headers
+
+
+IntrinsicsHeaders = Annotated[dict[str, str], Depends(camera_intrinsics_headers)]
+
+
+#: OpenAPI declaration for the header above, so a generated client sees it.
+def intrinsics_matrix(intrinsics: dict[str, str]) -> list[list[float]]:
+    """The matrix back out of the header dict the dependency built."""
+    return json.loads(intrinsics[CAMERA_INTRINSICS_HEADER])  # type: ignore[no-any-return]
+
+
+INTRINSICS_RESPONSE_HEADER = {
+    CAMERA_INTRINSICS_HEADER: {
+        "description": (
+            "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], "
+            "[0, 0, 1]] in pixels, as a JSON array, computed for the requested "
+            "capture resolution."
+        ),
+        "schema": {"type": "string"},
+    }
+}
+
+
 class CamerasPrimsResponse(RootModel):
     root: list[str]
 
@@ -153,7 +210,7 @@ async def list_camera_prims(
     Returns all camera prim paths defined in the current scene stage.
     """
     try:
-        return camera_service.list_camera_prims()
+        return CamerasPrimsResponse(camera_service.list_camera_prims())
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -176,7 +233,8 @@ async def get_active_camera() -> str:
     """
     try:
         viewport = omni.kit.viewport.utility.get_active_viewport()
-        return viewport.camera_path.pathString
+        camera_path: str = viewport.camera_path.pathString
+        return camera_path
     except Exception as e:
         raise HTTPException(
             status_code=500, detail=f"Unable to fetch active camera viewport: {e}"
@@ -215,6 +273,7 @@ async def set_active_camera(
     response_class=Response,
     responses={
         200: {
+            "headers": INTRINSICS_RESPONSE_HEADER,
             "description": "Successfully fetched color image from camera",
             "content": {
                 "image/png": {"schema": {"type": "string", "format": "binary"}},
@@ -228,6 +287,7 @@ async def set_active_camera(
 async def capture_color_image(
     camera_path: CameraPath,
     camera_service: CameraCaptureServiceDep,
+    intrinsics: IntrinsicsHeaders,
     resolution: ImageResolution = Depends(),
     result_type: ImageOnlyResultOption = "rgb_png",
 ) -> Response:
@@ -243,6 +303,7 @@ async def capture_color_image(
         return to_image_response(
             await camera_service.get_color_image(camera_path, resolution.tuple),
             result_type,
+            headers=intrinsics,
         )
 
     except Exception as e:
@@ -257,6 +318,7 @@ async def capture_color_image(
     operation_id="capture_normals_image",
     responses={
         200: {
+            "headers": INTRINSICS_RESPONSE_HEADER,
             "description": "Successfully fetched normals data",
             "content": {
                 "image/png": {"schema": {"type": "string", "format": "binary"}},
@@ -271,8 +333,9 @@ async def capture_normals_image(
     result_type: ImageCaptureResultOption,
     camera_path: CameraPath,
     camera_service: CameraCaptureServiceDep,
+    intrinsics: IntrinsicsHeaders,
     resolution: ImageResolution = Depends(),
-) -> list[list[list[float]]]:
+) -> NormalsCaptureResult:
     """
     Retrieves surface normal data from the camera's captured image.
 
@@ -282,10 +345,14 @@ async def capture_normals_image(
     """
     try:
         if result_type == "json":
-            return await camera_service.get_normals(camera_path, resolution.tuple)
-        return to_image_response(
+            return NormalsCaptureResult(
+                normals=await camera_service.get_normals(camera_path, resolution.tuple),
+                camera_intrinsics=intrinsics_matrix(intrinsics),
+            )
+        return to_image_response(  # type: ignore[no-any-return]
             await camera_service.get_normals_image(camera_path, resolution.tuple),
             result_type,
+            headers=intrinsics,
         )
 
     except Exception as e:
@@ -300,6 +367,7 @@ async def capture_normals_image(
     operation_id="capture_depth_image",
     responses={
         200: {
+            "headers": INTRINSICS_RESPONSE_HEADER,
             "description": "Successfully fetched depth data",
             "content": {
                 "application/json": {},
@@ -315,6 +383,7 @@ async def capture_depth_image(
     result_type: ImageCaptureResultOption,
     camera_path: CameraPath,
     camera_service: CameraCaptureServiceDep,
+    intrinsics: IntrinsicsHeaders,
     resolution: ImageResolution = Depends(),
     near: float | None = Query(
         None,
@@ -350,11 +419,12 @@ async def capture_depth_image(
                 camera_path, resolution.tuple, unit
             )
 
-        return to_image_response(
+        return to_image_response(  # type: ignore[no-any-return]
             await camera_service.get_distance_image(
                 camera_path, resolution.tuple, near, far
             ),
             result_type,
+            headers=intrinsics,
         )
 
     except Exception as e:
@@ -369,7 +439,10 @@ async def capture_depth_image(
     response_model=PointCloud,
     operation_id="capture_pointcloud",
     responses={
-        200: {"description": "Successfully fetched point cloud data"},
+        200: {
+            "description": "Successfully fetched point cloud data",
+            "headers": INTRINSICS_RESPONSE_HEADER,
+        },
         404: {"description": "Camera not configured"},
         422: {"description": "No semantically labeled objects in the camera view"},
         500: {"description": "Could not fetch point cloud data"},
@@ -378,6 +451,7 @@ async def capture_depth_image(
 async def capture_pointcloud(
     camera_path: CameraPath,
     camera_service: CameraCaptureServiceDep,
+    intrinsics: IntrinsicsHeaders,
     downscale_factor: float = Query(
         1.0,
         description="Downscale factor for the point cloud. "
@@ -415,6 +489,7 @@ async def capture_pointcloud(
     operation_id="capture_boundingbox_2d",
     responses={
         200: {
+            "headers": INTRINSICS_RESPONSE_HEADER,
             "description": "Successfully fetched 2D bounding box data",
             "content": {
                 "application/json": {},
@@ -432,13 +507,14 @@ async def capture_boundingbox_2d(
     result_type: ImageCaptureResultOption,
     camera_path: CameraPath,
     camera_service: CameraCaptureServiceDep,
+    intrinsics: IntrinsicsHeaders,
     object_class: list[str] = Query(
         None,
         description="Classes of objects to include in the 2D bounding box output. "
         "If not specified, returns all labeled instances.",
     ),
     resolution: ImageResolution = Depends(),
-) -> list[BoundingBox2D]:
+) -> BoundingBox2DCaptureResult:
     """
     Retrieves 2D bounding box data for specified object classes from the scene.
     Use the `set_semantic_label` endpoint to assign labels to scene entities.
@@ -446,14 +522,17 @@ async def capture_boundingbox_2d(
     try:
         object_class = object_class or ["all"]
         if result_type == "json":
-            return await camera_service.get_bounding_boxes(
-                camera_path,
-                box_type="2D",
-                labels=object_class,
-                resolution=resolution.tuple,
+            return BoundingBox2DCaptureResult(
+                bounding_boxes=await camera_service.get_bounding_boxes(
+                    camera_path,
+                    box_type="2D",
+                    labels=object_class,
+                    resolution=resolution.tuple,
+                ),
+                camera_intrinsics=intrinsics_matrix(intrinsics),
             )
 
-        return to_image_response(
+        return to_image_response(  # type: ignore[no-any-return]
             await camera_service.get_bounding_boxes_image(
                 camera_path,
                 box_type="2D",
@@ -461,6 +540,7 @@ async def capture_boundingbox_2d(
                 resolution=resolution.tuple,
             ),
             result_type,
+            headers=intrinsics,
         )
 
     except Exception as e:
@@ -473,9 +553,10 @@ async def capture_boundingbox_2d(
 @cameras_router.get(
     path="/capture/bounding-box-3d",
     operation_id="capture_boundingbox_3d",
-    response_model=list[BoundingBox3D],
+    response_model=BoundingBox3DCaptureResult,
     responses={
         200: {
+            "headers": INTRINSICS_RESPONSE_HEADER,
             "description": "Successfully fetched 3D bounding box data",
             "content": {
                 "application/json": {},
@@ -490,13 +571,14 @@ async def capture_boundingbox_2d(
 async def capture_boundingbox_3d(
     camera_path: CameraPath,
     camera_service: CameraCaptureServiceDep,
+    intrinsics: IntrinsicsHeaders,
     object_class: list[str] = Query(
         None,
         description="Classes of objects to include in the 3D bounding box output. If not specified, returns all labeled instances.",
     ),
     resolution: ImageResolution = Depends(),
     result_type: OptionalImageCaptureResultOption = "json",
-) -> list[BoundingBox3D]:
+) -> BoundingBox3DCaptureResult:
     """
     Retrieves 3D bounding box data for specified object classes from the scene.
     Use the `set_semantic_label` endpoint to assign labels to scene entities.
@@ -513,7 +595,7 @@ async def capture_boundingbox_3d(
             resolution=resolution.tuple,
         )
         if result_type != "json":
-            return to_image_response(
+            return to_image_response(  # type: ignore[no-any-return]
                 await camera_service.get_bounding_boxes_image(
                     camera_path,
                     box_type="3D",
@@ -521,8 +603,12 @@ async def capture_boundingbox_3d(
                     resolution=resolution.tuple,
                 ),
                 result_type,
+                headers=intrinsics,
             )
-        return bbox_3ds
+        return BoundingBox3DCaptureResult(
+            bounding_boxes=bbox_3ds,
+            camera_intrinsics=intrinsics_matrix(intrinsics),
+        )
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -535,6 +621,7 @@ async def capture_boundingbox_3d(
     operation_id="capture_instance_segmentation",
     responses={
         200: {
+            "headers": INTRINSICS_RESPONSE_HEADER,
             "description": "Successfully fetched instance segmentation data",
             "content": {
                 "application/json": {},
@@ -550,6 +637,7 @@ async def capture_instance_segmentation(
     result_type: ImageCaptureResultOption,
     camera_path: CameraPath,
     camera_service: CameraCaptureServiceDep,
+    intrinsics: IntrinsicsHeaders,
     object_class: list[str] = Query(
         None,
         description="Classes of objects to include in segmentation. If not specified, returns all labeled instances.",
@@ -570,7 +658,7 @@ async def capture_instance_segmentation(
                 labels=object_class,
             )
 
-        return to_image_response(
+        return to_image_response(  # type: ignore[no-any-return]
             await camera_service.get_segmentation_image(
                 camera_path,
                 resolution.tuple,
@@ -578,6 +666,7 @@ async def capture_instance_segmentation(
                 labels=object_class,
             ),
             result_type,
+            headers=intrinsics,
         )
 
     except Exception as e:
@@ -592,6 +681,7 @@ async def capture_instance_segmentation(
     operation_id="capture_semantic_segmentation",
     responses={
         200: {
+            "headers": INTRINSICS_RESPONSE_HEADER,
             "description": "Successfully fetched semantic segmentation data",
             "content": {
                 "image/png": {"schema": {"type": "string", "format": "binary"}},
@@ -606,6 +696,7 @@ async def capture_semantic_segmentation(
     result_type: ImageCaptureResultOption,
     camera_path: CameraPath,
     camera_service: CameraCaptureServiceDep,
+    intrinsics: IntrinsicsHeaders,
     object_class: list[str] = Query(
         None,
         description="The class of the object for which the data is to be fetched. If no labels are set in the scene, all bounding boxes could be returned.",
@@ -629,7 +720,7 @@ async def capture_semantic_segmentation(
                 labels=object_class,
             )
 
-        return to_image_response(
+        return to_image_response(  # type: ignore[no-any-return]
             await camera_service.get_segmentation_image(
                 camera_path,
                 resolution.tuple,
@@ -637,6 +728,7 @@ async def capture_semantic_segmentation(
                 labels=object_class,
             ),
             result_type,
+            headers=intrinsics,
         )
     except Exception as e:
         raise HTTPException(

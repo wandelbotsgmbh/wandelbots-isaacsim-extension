@@ -7,12 +7,12 @@ import weakref
 import carb
 import omni.ui as ui
 from wandelbots.omni.ui.colors import NOVAColor
-from wandelbots.omni.core.collision.collision_export_service import (
+from wandelbots.omni.core.collision import (
     get_collision_export_service,
-    SphereSweepParameters,
 )
 from wandelbots.omni.ui.tool.collision_setup.widgets.collision_sweep_parameters_input import (
     CollisionSweepParametersInput,
+    EditableSweepParameters,
 )
 from wandelbots.omni.usd.schema_utils import SchemaUtils
 from wandelbots.omni.manipulators import (
@@ -48,7 +48,7 @@ from wandelbots.omni.instances.instances_api import get_instances_api
 from wandelbots.omni.instances.models import NOVAInstance
 import carb.events
 from omni.kit.async_engine import run_coroutine
-import wandelbots.usd as wb_schema  # type: ignore
+import wandelbots.usd as wb_schema
 import wandelbots.omni.ui.overlay as overlay
 import wandelbots.omni.ui.overlay.collision_world.collision_world_overlay as collision_overlay
 
@@ -58,7 +58,7 @@ class CollisionExportForm:
         self._stage: Usd.Stage = omni.usd.get_context().get_stage()
 
         self._stabilization_delay_model = ui.SimpleFloatModel(1.0)
-        self._motion_group_prim: Usd.Prim = None
+        self._motion_group_prim: Usd.Prim | None = None
         self._tool_prim: Usd.Prim | None = None
         self._collision_setup_name = ui.SimpleStringModel("collision_setup")
         self._export_progress_model = ui.SimpleFloatModel(0.0)
@@ -107,8 +107,10 @@ class CollisionExportForm:
 
     def _make_section(self, title: str, default_collapsed: bool) -> CollapsibleSection:
         def _on_collapsed_changed(
-            value: bool, section_title=title, weak_self=weakref.proxy(self)
-        ):
+            value: bool,
+            section_title: str = title,
+            weak_self: CollisionExportForm = weakref.proxy(self),
+        ) -> None:
             weak_self._section_collapsed[section_title] = value
 
         return CollapsibleSection(
@@ -235,7 +237,7 @@ class CollisionExportForm:
 
     def _build_robot_and_tool_rows(
         self, motion_group_configuration: MotionGroupConfiguration | None
-    ):
+    ) -> None:
         with form_row(
             "Motion group prim",
             tooltip=(
@@ -248,7 +250,7 @@ class CollisionExportForm:
             def assign_prim(
                 prim: Usd.Prim,
                 weak_self: CollisionExportForm = weakref.proxy(self),
-            ):
+            ) -> None:
                 weak_self._motion_group_prim = prim
                 # The tool prim and the export ticks belong to the previous
                 # motion group, so a change clears them.
@@ -279,18 +281,26 @@ class CollisionExportForm:
             ):
 
                 def is_tool_of_motion_group(prim: Usd.Prim) -> bool:
-                    if motion_group_configuration is None:
+                    motion_group_prim = self._motion_group_prim
+                    if motion_group_configuration is None or motion_group_prim is None:
                         return False
-                    return (
-                        prim.HasAPI(wb_schema.ToolAPI)
-                        and SchemaUtils.find_tool_linked_motion_group(prim).GetPath()
-                        == self._motion_group_prim.GetPath()
+                    if not prim.HasAPI(wb_schema.ToolAPI):
+                        return False
+                    # A tool prim without a linked body has no motion group.
+                    linked_motion_group = SchemaUtils.find_tool_linked_motion_group(
+                        prim
                     )
+                    if linked_motion_group is None:
+                        return False
+                    is_same_motion_group: bool = (
+                        linked_motion_group.GetPath() == motion_group_prim.GetPath()
+                    )
+                    return is_same_motion_group
 
                 def assign_tool_prim(
                     prim: Usd.Prim,
                     weak_self: CollisionExportForm = weakref.proxy(self),
-                ):
+                ) -> None:
                     weak_self._tool_prim = prim
                     if prim is None:
                         # Without a tool there is nothing to export, so the tick
@@ -411,7 +421,7 @@ class CollisionExportForm:
         return errors
 
     def _cancel_export(self):
-        if self.exporting:
+        if self.exporting and self._export_task is not None:
             self._export_task.cancel()
             self._export_task = None
             self._export_progress_model.set_value(0.0)
@@ -426,7 +436,7 @@ class CollisionExportForm:
         self._export_tool_colliders.set_value(False)
         self._export_link_colliders.set_value(False)
         self._instance_picker.reset_selection()
-        if self.exporting:
+        if self.exporting and self._export_task is not None:
             self._export_task.cancel()
             self._export_task = None
         run_coroutine(self._prefill_form()).add_done_callback(
@@ -444,7 +454,7 @@ class CollisionExportForm:
             if len(tool_prims) == 1:
                 self._tool_prim = tool_prims[0]
 
-    def _on_stage_event(self, event: carb.events.IEvent):
+    def _on_stage_event(self, event: carb.events.IEvent) -> None:
         if event.type == int(omni.usd.StageEventType.OPENED):
             self._stage = omni.usd.get_context().get_stage()
             self.reset()
@@ -464,15 +474,13 @@ class CollisionExportForm:
 
         self._export_task = run_coroutine(self._export_collisions())
         self._deferred_build_ui()
-        self._export_task.add_done_callback(
-            lambda future, a=weakref.proxy(self): a._export_finished(future)
-        )
+        self._export_task.add_done_callback(weak_cb(self, "_export_finished"))
 
     @property
     def exporting(self) -> bool:
         return self._export_task is not None and not self._export_task.done()
 
-    def _export_finished(self, future: asyncio.Future):
+    def _export_finished(self, future: asyncio.Future) -> None:
         try:
             future.result()  # to raise any exceptions that happened during export
         except asyncio.CancelledError:
@@ -494,12 +502,17 @@ class CollisionExportForm:
 
     async def _export_collisions(self):
         instance = self._instance_picker.instance
+        sweep_parameters = self.sweep_parameters
+        # get_input_errors blocks the export button while either is missing,
+        # so this only guards against a caller that skips that check.
+        if instance is None or sweep_parameters is None:
+            raise ValueError("No NOVA instance or no sweep type selected")
 
         carb.log_info("Exporting collisions...")
-        carb.log_info(f"  Instance: {instance.display_name if instance else 'None'}")
+        carb.log_info(f"  Instance: {instance.display_name}")
         carb.log_info(f"  Collision setup name: {self._collision_setup_name.as_string}")
         carb.log_info("  Sweep type: Sphere")
-        carb.log_info(f"  Sweep: {self.sweep_parameters}")
+        carb.log_info(f"  Sweep: {sweep_parameters}")
         carb.log_info("  Static collider frame: stage world")
         carb.log_info(
             "  Motion group prim: "
@@ -521,7 +534,7 @@ class CollisionExportForm:
             instance=instance,
             tool_prim=self._tool_prim,
             collision_setup_id=self._collision_setup_name.as_string,
-            sweep_parameters=self.sweep_parameters,
+            sweep_parameters=sweep_parameters,
             motion_group_prim=self._motion_group_prim,
             export_tool_colliders=self._export_tool_colliders.as_bool,
             export_link_colliders=self._export_link_colliders.as_bool,
@@ -531,21 +544,22 @@ class CollisionExportForm:
         )
 
         nm.post_notification(
-            text=f"Collision export completed.\n{len(collision_setup.colliders.keys())} colliders\n{len(collision_setup.tool.keys()) if collision_setup.tool else 0} tool colliders",
+            text=f"Collision export completed.\n{len(collision_setup.colliders.keys()) if collision_setup.colliders else 0} colliders\n{len(collision_setup.tool.keys()) if collision_setup.tool else 0} tool colliders",
             duration=5.0,
         )
 
         if self._auto_load_collision_setup.as_bool:
             self._request_load_collision_setup(instance, cell_id)
 
-    def _request_load_collision_setup(self, instance: NOVAInstance, cell_id: str):
-        collision_world_overlay: overlay.CollisionWorldOverlay = (
-            overlay.get_overlay_registry().get_overlay(
-                overlay.COLLISION_WORLD_OVERLAY_NAME
-            )
+    def _request_load_collision_setup(
+        self, instance: NOVAInstance, cell_id: str
+    ) -> None:
+        # The registry is keyed by name, so it can only hand back the base type.
+        collision_world_overlay = overlay.get_overlay_registry().get_overlay(
+            overlay.COLLISION_WORLD_OVERLAY_NAME
         )
 
-        if not collision_world_overlay:
+        if not isinstance(collision_world_overlay, overlay.CollisionWorldOverlay):
             nm.post_notification(
                 text="Collision World Overlay is not registered.",
                 status=nm.NotificationStatus.WARNING,
@@ -565,7 +579,7 @@ class CollisionExportForm:
         )
 
     @property
-    def sweep_parameters(self) -> SphereSweepParameters | None:
+    def sweep_parameters(self) -> EditableSweepParameters | None:
         if self._collision_sweep_parameters_input:
             return self._collision_sweep_parameters_input.parameters
         else:

@@ -7,6 +7,7 @@ to the right margin, the convention of the Connect-to-NOVA forms.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Optional
 
@@ -32,7 +33,7 @@ def labeled_row(
     left_inset: int = 15,
     right_inset: int = 10,
     label_alignment: Optional[ui.Alignment] = None,
-):
+) -> Iterator[None]:
     """Lay out a form row as ``[inset] label [content] [inset]``.
 
     The caller builds the content inside the ``with`` block. ``label_alignment``
@@ -55,7 +56,7 @@ def form_row(
     field_width: int = FORM_FIELD_WIDTH,
     height: int = BUTTON_HEIGHT,
     gap: int = 0,
-):
+) -> Iterator[None]:
     """Build one form row; the ``with`` body populates the field column.
 
     The label stretches, pushing the field to a right margin that matches the

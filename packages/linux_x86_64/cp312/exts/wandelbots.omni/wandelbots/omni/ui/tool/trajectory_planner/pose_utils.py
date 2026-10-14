@@ -4,24 +4,25 @@ from __future__ import annotations
 
 import carb
 import omni.usd
-from pxr import Sdf, UsdGeom
+from pxr import Sdf, Usd, UsdGeom
 
 from wandelbots.omni.datatypes import GIZMO_USD_FILE
 
 
-def get_pose_parent_path(stage) -> str:
+def get_pose_parent_path(stage: Usd.Stage) -> str:
     """Determine the parent path for a new pose prim based on the current selection."""
     selected = omni.usd.get_context().get_selection().get_selected_prim_paths()
     if selected:
         prim = stage.GetPrimAtPath(selected[0])
         while prim and prim.IsValid() and prim.GetPath() != Sdf.Path("/"):
             if not UsdGeom.Gprim(prim):
-                return prim.GetPath().pathString
+                parent_path: str = prim.GetPath().pathString
+                return parent_path
             prim = prim.GetParent()
     return "/World"
 
 
-def next_pose_name(stage, parent_path: str) -> str:
+def next_pose_name(stage: Usd.Stage, parent_path: str) -> str:
     """Generate the next available Pose_XX name under the given parent."""
     parent_prim = stage.GetPrimAtPath(parent_path)
     if not parent_prim or not parent_prim.IsValid():
@@ -40,7 +41,7 @@ GIZMO_PROTOTYPE_SCOPE = "/World/WandelbotsPrototypes"
 GIZMO_PROTOTYPE_PATH = f"{GIZMO_PROTOTYPE_SCOPE}/PoseGizmo"
 
 
-def ensure_gizmo_prototype(stage) -> str | None:
+def ensure_gizmo_prototype(stage: Usd.Stage) -> str | None:
     """Copy gizmo.usd into the current edit target once and return the template path.
 
     The template is materialized per layer rather than per stage. Trajectory markers
@@ -72,7 +73,7 @@ def ensure_gizmo_prototype(stage) -> str | None:
     return GIZMO_PROTOTYPE_PATH
 
 
-def embed_gizmo(stage, prim_path: str) -> None:
+def embed_gizmo(stage: Usd.Stage, prim_path: str) -> None:
     """Point *prim_path* at the shared gizmo template as a scene-graph instance.
 
     The reference is internal rather than a reference to gizmo.usd, so a saved stage
@@ -93,7 +94,7 @@ def embed_gizmo(stage, prim_path: str) -> None:
     prim.SetInstanceable(True)
 
 
-def create_pose_prim(stage, parent_path: str | None = None) -> str | None:
+def create_pose_prim(stage: Usd.Stage, parent_path: str | None = None) -> str | None:
     """Create a new trajectory pose prim with embedded gizmo and return its path.
 
     If *parent_path* is ``None`` the parent is derived from the current selection.
@@ -129,7 +130,7 @@ def create_pose_prim(stage, parent_path: str | None = None) -> str | None:
 
 
 def set_pose_motion_metadata(
-    stage,
+    stage: Usd.Stage | None,
     prim_path: str,
     *,
     tcp_name: str | None = None,
@@ -154,7 +155,7 @@ def set_pose_motion_metadata(
     prim.SetCustomDataByKey("wandelbots", custom_data)
 
 
-def get_pose_motion_metadata(prim) -> str | None:
+def get_pose_motion_metadata(prim: Usd.Prim) -> str | None:
     """Read the stored TCP name from a pose prim, or ``None`` when not stored."""
     if not prim or not prim.IsValid():
         return None

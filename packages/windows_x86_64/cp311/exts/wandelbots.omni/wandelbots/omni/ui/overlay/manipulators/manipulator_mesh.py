@@ -1,4 +1,5 @@
-from typing import cast
+from typing import Any
+
 import omni.ui.scene as sc
 import wandelbots_api_client.v2 as wb
 from wandelbots.omni.utils.mesh import MeshUtils
@@ -12,8 +13,8 @@ class ManipulatorMesh(sc.Manipulator):
         vertices: list[tuple[float, float, float]],
         color: color_utils.ColorRGBA = [1.0, 1.0, 1.0, 0.15],
         filled: bool = False,
-        **kwargs,
-    ):
+        **kwargs: Any,
+    ) -> None:
         super().__init__(**kwargs)
         self._angle = 0
         self._transform = transform
@@ -51,7 +52,7 @@ class ManipulatorMesh(sc.Manipulator):
             self.invalidate()
             self._rendered = True
 
-    def set_transform(self, transform: sc.Matrix44):
+    def set_transform(self, transform: sc.Matrix44) -> None:
         self._transform = transform
         self.invalidate()
 
@@ -60,7 +61,7 @@ class ManipulatorMesh(sc.Manipulator):
         return self._color
 
     @color.setter
-    def color(self, value: color_utils.ColorRGBA):
+    def color(self, value: color_utils.ColorRGBA) -> None:
         self._color = value
         self._color_array = self._calculate_color_array()
         self.invalidate()
@@ -70,12 +71,33 @@ class ManipulatorMesh(sc.Manipulator):
         return self._filled
 
     @filled.setter
-    def filled(self, value: bool):
+    def filled(self, value: bool) -> None:
         self._filled = value
         self.invalidate()
 
     def _calculate_color_array(self) -> list[list[color_utils.ColorRGBA]]:
         return [[self._color for _ in face] for face in self._face_boundaries]
+
+
+def collider_pose_values(collider: wb.models.Collider) -> list[float]:
+    """The collider's offset from its reference frame as NOVA sends it:
+    position in millimeters followed by a rotation vector in radians. A
+    collider without a pose sits at the frame's origin."""
+    pose = collider.pose
+    if pose is None:
+        return [0.0] * 6
+    position = pose.position if pose.position else [0.0, 0.0, 0.0]
+    orientation = pose.orientation if pose.orientation else [0.0, 0.0, 0.0]
+    return [float(value) for value in list(position) + list(orientation)]
+
+
+def collider_shape_type(collider: wb.models.Collider) -> str:
+    """The shape discriminator, for log messages. NOVA can send a shape this
+    client version does not know, which leaves no instance to read it from."""
+    shape = collider.shape.actual_instance
+    if shape is None:
+        return "unknown"
+    return shape.shape_type
 
 
 def create_from_collider(
@@ -86,16 +108,17 @@ def create_from_collider(
     visible: bool = True,
 ) -> ManipulatorMesh | None:
     if isinstance(collider.shape.actual_instance, wb.models.ConvexHull):
-        convex_hull = cast(wb.models.ConvexHull, collider.shape.actual_instance)
+        convex_hull = collider.shape.actual_instance
 
         # Triangulate the convex hull vertices
         vertices, faces, _ = MeshUtils.triangulate_convex_hull(convex_hull.vertices)
 
         # Convert indexed faces to flat vertex list for rendering
-        triangulated_vertices = []
+        triangulated_vertices: list[tuple[float, float, float]] = []
         for face in faces:
             for idx in face:
-                triangulated_vertices.append(tuple(vertices[idx]))
+                x, y, z = vertices[idx]
+                triangulated_vertices.append((x, y, z))
 
         return ManipulatorMesh(
             transform=transform,

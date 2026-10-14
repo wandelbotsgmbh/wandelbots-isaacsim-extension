@@ -2,6 +2,7 @@ import asyncio
 import os
 import weakref
 from datetime import datetime
+from typing import Callable
 
 import carb
 import omni.ui as ui
@@ -88,13 +89,15 @@ class DiagnosePackageUIBuilder(BaseUIBuilder):
                 if instance.is_reachable and instance.is_running:
                     instances.append(instance)
 
-        for instance in api.get_custom_instances():
-            if instance.is_reachable and instance.is_running:
-                instances.append(instance)
+        for custom_instance in api.get_custom_instances():
+            if custom_instance.is_reachable and custom_instance.is_running:
+                instances.append(custom_instance)
 
         return instances
 
     def build_ui(self):
+        if self._window is None:
+            raise ValueError("build_ui called before setup created the window")
         with self._window.frame:
             with ui.VStack(spacing=0, style=self._style):
                 with ui.ScrollingFrame(
@@ -127,7 +130,7 @@ class DiagnosePackageUIBuilder(BaseUIBuilder):
             )
             ui.Spacer(width=_GUTTER)
 
-    def _build_section_header(self, title: str, show_refresh: bool = False):
+    def _build_section_header(self, title: str, show_refresh: bool = False) -> None:
         with ui.HStack(height=20, spacing=4):
             ui.Spacer(width=_GUTTER)
             ui.Label(
@@ -232,7 +235,9 @@ class DiagnosePackageUIBuilder(BaseUIBuilder):
                         ui.Spacer(height=4)
                 ui.Spacer(width=_GUTTER)
 
-    def _build_stage_toggle_row(self, label: str, tooltip: str, on_toggle):
+    def _build_stage_toggle_row(
+        self, label: str, tooltip: str, on_toggle: Callable[[bool], None]
+    ) -> None:
         with ui.HStack(height=28, spacing=6, alignment=ui.Alignment.CENTER):
             ui.Spacer(width=10)
             ui.Label(
@@ -253,11 +258,11 @@ class DiagnosePackageUIBuilder(BaseUIBuilder):
                 ui.Spacer()
             ui.Spacer(width=10)
 
-    def _on_stage_tree_toggled(self, value: bool):
+    def _on_stage_tree_toggled(self, value: bool) -> None:
         self._include_stage_tree = value
         self._update_create_button_enabled()
 
-    def _on_motion_groups_toggled(self, value: bool):
+    def _on_motion_groups_toggled(self, value: bool) -> None:
         self._include_motion_groups = value
         self._update_create_button_enabled()
 
@@ -368,7 +373,7 @@ class DiagnosePackageUIBuilder(BaseUIBuilder):
             for instance in self._instances:
                 self._build_instance_row(instance)
 
-    def _build_instance_row(self, instance: NOVAInstance):
+    def _build_instance_row(self, instance: NOVAInstance) -> None:
         host = instance.host
         selected = self._selection.get(host, False)
         with ui.ZStack(height=36):
@@ -424,7 +429,7 @@ class DiagnosePackageUIBuilder(BaseUIBuilder):
                     ui.Spacer(width=10)
                 ui.Spacer()
 
-    def _on_toggle_changed(self, host: str, value: bool):
+    def _on_toggle_changed(self, host: str, value: bool) -> None:
         self._selection[host] = value
         self._update_create_button_enabled()
 
@@ -448,7 +453,7 @@ class DiagnosePackageUIBuilder(BaseUIBuilder):
         if self._create_button is not None:
             self._create_button.enabled = self._has_any_source()
 
-    def _set_status(self, message: str, is_error: bool = False):
+    def _set_status(self, message: str, is_error: bool = False) -> None:
         if self._status_label is None:
             return
         self._status_label.text = message
@@ -462,7 +467,7 @@ class DiagnosePackageUIBuilder(BaseUIBuilder):
             ),
         }
 
-    def _on_progress(self, message: str, fraction: float):
+    def _on_progress(self, message: str, fraction: float) -> None:
         self._set_status(message)
         self._progress_model.set_value(fraction)
         if self._progress_bar is not None:
@@ -486,7 +491,7 @@ class DiagnosePackageUIBuilder(BaseUIBuilder):
         timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         self._task = run_coroutine(self._create_package(selected, timestamp))
 
-        def _on_done(future: asyncio.Future):
+        def _on_done(future: asyncio.Future) -> None:
             try:
                 future.result()
             except asyncio.CancelledError:
@@ -506,7 +511,9 @@ class DiagnosePackageUIBuilder(BaseUIBuilder):
 
         self._task.add_done_callback(_on_done)
 
-    async def _create_package(self, instances: list[NOVAInstance], timestamp: str):
+    async def _create_package(
+        self, instances: list[NOVAInstance], timestamp: str
+    ) -> None:
         result = await create_diagnose_package(
             instances,
             timestamp,

@@ -87,7 +87,7 @@ class PayloadLoadForm:
                 if self._error:
                     message_row(self._error, NOVAColor.ERROR_MAIN.color)
                 if self._loaded_payload is not None:
-                    self._build_loaded_rows()
+                    self._build_loaded_rows(self._loaded_payload)
                 ui.Spacer(height=SPACING_SM)
                 self._build_action_row()
                 ui.Spacer(height=SPACING_SM)
@@ -122,8 +122,7 @@ class PayloadLoadForm:
                 weak_cb(self, "_on_payload_selected")
             )
 
-    def _build_loaded_rows(self):
-        payload = self._loaded_payload
+    def _build_loaded_rows(self, payload: wb_v2_models.Payload) -> None:
         ui.Spacer(height=SPACING_SM)
         with form_row("Name", tooltip="Name stored inside the payload"):
             ui.StringField(
@@ -182,8 +181,9 @@ class PayloadLoadForm:
     def refresh_payload_names(self) -> None:
         self._error = None
         # A refresh started while one is running takes over; the superseded
-        # request must not report into the form later.
-        if self.listing:
+        # request must not report into the form later. Cancelling a finished
+        # task does nothing.
+        if self._list_task is not None:
             self._list_task.cancel()
         instance = self._instance_picker.instance
         if instance is None:
@@ -215,7 +215,9 @@ class PayloadLoadForm:
                 self._loaded_payload = None
             self._deferred_build_ui()
 
-    def _on_payload_selected(self, model: ui.AbstractItemModel, _item) -> None:
+    def _on_payload_selected(
+        self, model: ui.AbstractItemModel, _item: ui.AbstractItem | None
+    ) -> None:
         index = model.get_item_value_model().as_int
         if 0 <= index < len(self._payload_names):
             self.select_payload(self._payload_names[index])
@@ -231,7 +233,7 @@ class PayloadLoadForm:
         self._deferred_build_ui()
 
     def _cancel_load(self) -> None:
-        if self.loading:
+        if self._load_task is not None:
             self._load_task.cancel()
         # The loaded callback drops a future that is no longer the current
         # task, so a late completion cannot show a stale payload.

@@ -25,7 +25,7 @@ MENU_ITEM_NAME = "Preferences"
 @dataclass
 class PreferencesPageSubscription:
     page: Optional[WandelbotsPreferencesPage] = None
-    menu_subscriptions: list = None
+    menu_subscriptions: list | None = None
 
     def __del__(self):
         if self.page is not None:

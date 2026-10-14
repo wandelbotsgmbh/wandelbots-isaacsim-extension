@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Callable, Optional
 
@@ -15,7 +16,7 @@ def group_section(
     *,
     collapsed: bool = False,
     build_header_fn: Optional[Callable[[CollapsibleSection], None]] = None,
-):
+) -> Iterator[CollapsibleSection]:
     """Open a group-level CollapsibleSection and yield its content stack.
 
     Group sections (e.g. "Cloud Instances", "Custom Instances") share the

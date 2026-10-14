@@ -280,7 +280,11 @@ class ConvertPoseWindow:
             idx = min(self._selected_mg_idx, len(names) - 1)
             combo = ui.ComboBox(idx, *names)
 
-            def _on_changed(model: ui.AbstractItemModel, _, ws=weakref.proxy(self)):
+            def _on_changed(
+                model: ui.AbstractItemModel,
+                _: ui.AbstractItem | None,
+                ws: ConvertPoseWindow = weakref.proxy(self),
+            ) -> None:
                 new_idx = model.get_item_value_model().as_int
                 if new_idx == ws._selected_mg_idx:
                     return
@@ -307,7 +311,11 @@ class ConvertPoseWindow:
             idx = min(self._selected_tcp_idx, len(names) - 1)
             combo = ui.ComboBox(idx, *names)
 
-            def _on_changed(model: ui.AbstractItemModel, _, ws=weakref.proxy(self)):
+            def _on_changed(
+                model: ui.AbstractItemModel,
+                _: ui.AbstractItem | None,
+                ws: ConvertPoseWindow = weakref.proxy(self),
+            ) -> None:
                 ws._selected_tcp_idx = model.get_item_value_model().as_int
 
             self._tcp_combo_sub = combo.model.subscribe_item_changed_fn(_on_changed)

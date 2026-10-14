@@ -1,7 +1,7 @@
 import carb
 import isaacsim.core.utils.stage as stage_utils
 import omni.usd
-import wandelbots.usd as wb_schema  # type: ignore
+import wandelbots.usd as wb_schema
 from pxr import Sdf, Tf, UsdPhysics, Usd
 import math
 import wandelbots_api_client.v2 as wb
@@ -37,7 +37,7 @@ _scene_mg_cache_root_layer: Sdf.Layer | None = None
 _scene_mg_stage_event_sub = None
 
 
-def _resync_can_change_prim_set(notice) -> bool:
+def _resync_can_change_prim_set(notice: Usd.Notice.ObjectsChanged) -> bool:
     """Whether a notice can change which prims carry the motion-group APIs.
 
     Only a prim resync can: a prim added or removed, an API schema applied.
@@ -122,7 +122,9 @@ def scene_motion_group_prim_cache_is_warm() -> bool:
     return bool(_scene_mg_prim_cache)
 
 
-def get_scene_motion_group_prim_paths(include_prims_without_api=True) -> list[str]:
+def get_scene_motion_group_prim_paths(
+    include_prims_without_api: bool = True,
+) -> list[str]:
     """Returns all prim paths with articulation root or motion group api.
     Can be used to discover potential robots
 
@@ -191,7 +193,7 @@ def dh_transform_matrix(
 
 
 def kinematic_chain_offset_matrix(
-    kinematic_chain_offset,
+    kinematic_chain_offset: wb.models.Pose | None,
     translation_scale: float = 1.0,
 ) -> np.ndarray | None:
     """4x4 matrix for a NOVA ``Pose``-like kinematic_chain_offset (position in
@@ -225,7 +227,7 @@ def compute_forward_kinematics_chain(
     dh_parameters: list[wb.models.DHParameter],
     joint_values_rad: list[float],
     dh_unit_to_stage_unit_factor: float,
-    kinematic_chain_offset=None,
+    kinematic_chain_offset: wb.models.Pose | None = None,
 ) -> list[np.ndarray]:
     # The DH chain does NOT necessarily start at the motion-group prim: NOVA's
     # kinematic_chain_offset (when present) is the fixed mount->DH-base
@@ -289,7 +291,10 @@ def _get_articulation_group_joints(
     articulation_handle = get_articulation_cache().get_articulation(
         find_physx_articulation_path(articulation_root)
     )
-    return articulation_handle.articulation._articulation_view._dof_paths[0]
+    dof_paths: list[str] = (
+        articulation_handle.articulation._articulation_view._dof_paths[0]
+    )
+    return dof_paths
 
 
 def _apply_isaac_robot_schema(motion_group_prim: Usd.Prim) -> None:
@@ -348,11 +353,18 @@ def get_motion_group_current_joint_positions(
             motion_group_prim
         )
         articulation = handle.articulation
-        if articulation and articulation.is_valid():
-            positions = [float(x) for x in articulation.get_joint_positions()]
-            return joint_positions_in_motion_group_order(
-                positions, motion_group_dof_indices(motion_group_prim)
-            )
+        if not articulation or not articulation.is_valid():
+            return None
+        # Without a live physics handle (timeline stopped, or never played
+        # since the handle was created) get_joint_positions only logs
+        # "Articulation needs to be initialized" and returns None.
+        # SingleArticulation does not expose the check, its view does.
+        if not articulation._articulation_view.is_physics_handle_valid():
+            return None
+        positions = [float(x) for x in articulation.get_joint_positions()]
+        return joint_positions_in_motion_group_order(
+            positions, motion_group_dof_indices(motion_group_prim)
+        )
     except Exception:
         pass
     return None
@@ -380,8 +392,10 @@ def joint_positions_in_motion_group_order(
 def get_articulation_joint_indices(motion_group: MotionGroup) -> list[int]:
     stage = stage_utils.get_current_stage()
     if stage is None:
-        carb.log_warn("No stage available, using sequential indices")
-        return list(range(motion_group.num_dof))
+        # Empty is what joint_positions_in_motion_group_order reads as "use the
+        # whole articulation", which is the sequential order meant here.
+        carb.log_warn("No stage available, using the whole articulation")
+        return []
 
     motion_group_prim = stage.GetPrimAtPath(motion_group.configuration.prim_path)
     return motion_group_dof_indices(motion_group_prim)

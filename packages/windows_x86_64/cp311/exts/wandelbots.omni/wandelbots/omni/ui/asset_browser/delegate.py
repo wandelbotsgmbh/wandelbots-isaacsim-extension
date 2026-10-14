@@ -34,6 +34,7 @@ class WandelbotsAssetDelegate(FolderDetailDelegate):
     def on_drag(self, item: DetailItem) -> str:
         """Handle drag operation - create visual preview and track draggable items"""
         icon_size = 128
+        item_url: str = item.url
         with ui.VStack(width=icon_size):
             ui.Label(
                 item.name,
@@ -46,10 +47,10 @@ class WandelbotsAssetDelegate(FolderDetailDelegate):
 
         # Only allow dragging of USD files
         self._dragging_url = None
-        if item.url.lower().endswith((".usd", ".usda", ".usdc")):
-            self._dragging_url = item.url
+        if item_url.lower().endswith((".usd", ".usda", ".usdc")):
+            self._dragging_url = item_url
 
-        return item.url
+        return item_url
 
     def _on_pick(self):
         """Called when an item is picked for dragging - return URL if draggable"""

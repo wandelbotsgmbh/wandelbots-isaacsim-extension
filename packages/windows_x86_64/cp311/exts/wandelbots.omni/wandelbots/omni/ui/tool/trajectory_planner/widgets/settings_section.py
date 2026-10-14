@@ -6,6 +6,7 @@ import weakref
 from typing import Callable
 
 import omni.ui as ui
+import wandelbots_api_client.v2.models as wb_v2_models
 
 from wandelbots.omni.ui.colors import NOVAColor
 from wandelbots.omni.utils.kinematics import clamp_step_size
@@ -229,7 +230,11 @@ class SettingsSection:
             motion_group_limits=self._motion_group_limits,
         )
 
-    def _on_global_motion_settings_applied(self, blending, limits_override) -> None:
+    def _on_global_motion_settings_applied(
+        self,
+        blending: wb_v2_models.MotionCommandBlending | None,
+        limits_override: wb_v2_models.LimitsOverride | None,
+    ) -> None:
         from wandelbots.omni.ui.tool.trajectory_planner.widgets.motion_settings_dialog import (
             blending_to_dict,
             limits_to_dict,

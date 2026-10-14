@@ -10,11 +10,11 @@ import usdrt.Sdf
 from omni.graph.action_core import get_interface
 from omni.kit.async_engine import run_coroutine
 from wandelbots.omni.io.bus_io_stream_service import (
+    BusIOValue,
     get_bus_io_stream_service,
 )
 from wandelbots_api_client.v2.models.io_value_type import IOValueType
 from wandelbots_api_client.v2.models.io_value import (
-    IOValue,
     IOBooleanValue,
     IOIntegerValue,
     IOFloatValue,
@@ -30,19 +30,20 @@ timeline = omni.timeline.get_timeline_interface()
 
 class OgnWriteBusIOState:
     def __init__(self):
-        self.robot_prim = None
-        self.robot_config: MotionGroupConfiguration = None
-        self.io_id = None
-        self.io_value_type = None
+        self.robot_prim: usdrt.Sdf.Path | None = None
+        self.robot_config: MotionGroupConfiguration | None = None
+        self.io_id: str | None = None
+        self.io_value_type: IOValueType | None = None
 
-    def set_metadata(self, robot_prim: list[usdrt.Sdf.Path], io_id: str):
+    def set_metadata(self, robot_prim: list[usdrt.Sdf.Path], io_id: str) -> None:
         if len(robot_prim) == 0:
             raise ValueError("Robot prim is not set")
         if io_id is None:
             raise ValueError("Bus IO is None")
         self.io_id = io_id
         self.robot_prim = robot_prim[0]
-        self.robot_config = get_motion_group_service().get_motion_group_configuration(
+        motion_group_service = get_motion_group_service()
+        self.robot_config = motion_group_service.get_motion_group_configuration(
             self.robot_prim.pathString
         )
         if self.robot_config is None:
@@ -77,7 +78,7 @@ class OgnWriteBusIOState:
         return self.robot_config is not None and self.robot_config.enabled
 
 
-def get_input_value(db: OgnWriteBusIODatabase, value_type: IOValueType) -> IOValue:
+def get_input_value(db: OgnWriteBusIODatabase, value_type: IOValueType) -> BusIOValue:
     if value_type == IOValueType.IO_VALUE_BOOLEAN:
         return IOBooleanValue(
             io=db.inputs.io_id, value=db.inputs.value_bool, value_type="boolean"
@@ -93,7 +94,7 @@ def get_input_value(db: OgnWriteBusIODatabase, value_type: IOValueType) -> IOVal
     raise ValueError(f"{value_type} Bus IO value type is not supported")
 
 
-def set_output_value(db: OgnWriteBusIODatabase, value: IOValue):
+def set_output_value(db: OgnWriteBusIODatabase, value: BusIOValue) -> None:
     if isinstance(value, IOBooleanValue):
         db.outputs.value_bool = value.value
         return
@@ -123,7 +124,7 @@ class OgnWriteBusIO:
 
         if not timeline.is_playing():
             state.reset()
-            return
+            return False
 
         if len(db.inputs.robot) == 0:
             db.log_error("Robot root prim not defined")
@@ -134,17 +135,22 @@ class OgnWriteBusIO:
                 state.set_metadata(db.inputs.robot, db.inputs.io_id)
 
             if not get_interface().get_execution_enabled("inputs:exec_in"):
-                return
+                return False
 
             if not state.enabled:
-                return
+                return False
 
-            if state.io_value_type is None:
-                return
+            # set_metadata fills all three in before it enables the motion group.
+            if (
+                state.io_value_type is None
+                or state.io_id is None
+                or state.robot_config is None
+            ):
+                return False
 
             input_value = get_input_value(db, state.io_value_type)
             if input_value is None:
-                return
+                return False
 
             # Fire-and-forget: awaiting the HTTP round trip here blocked the
             # render/sim thread every graph tick. The outputs are set from
@@ -157,7 +163,10 @@ class OgnWriteBusIO:
             async def _write_io_value():
                 try:
                     await get_bus_io_stream_service().set_io_value(
-                        api_configuration, cell, io_id, input_value
+                        api_configuration,
+                        cell,
+                        io_id,
+                        input_value,
                     )
                 except Exception as error:
                     carb.log_error(f"Failed to write bus IO value for {io_id}: {error}")

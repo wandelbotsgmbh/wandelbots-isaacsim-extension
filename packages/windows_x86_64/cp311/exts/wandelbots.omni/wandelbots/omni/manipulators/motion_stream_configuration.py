@@ -2,6 +2,7 @@ from functools import cached_property
 from typing import Literal
 import urllib.parse
 import carb
+import wandelbots_api_client.v2 as wb_v2
 from wandelbots.omni.utils.api import ApiConfiguration
 from pydantic import BaseModel, Field, model_validator
 from wandelbots.omni.utils.api import get_api_client_from_config
@@ -11,7 +12,7 @@ from wandelbots.omni.utils.hosts import strip_host_scheme
 
 class MotionStreamConfiguration(BaseModel):
     host: str = Field(
-        example="https://xyz.instance.wandelbots.io",
+        json_schema_extra={"example": "https://xyz.instance.wandelbots.io"},
         description="NOVA instance origin. May include protocol (http:// or https://).",
     )
     secure_connection: bool = Field(
@@ -32,11 +33,15 @@ class MotionStreamConfiguration(BaseModel):
         self.host = strip_host_scheme(self.host)
         return self
 
-    cell: str = Field(example="cell")
-    motion_group: str = Field(example="0@ur10e")
+    cell: str = Field(json_schema_extra={"example": "cell"})
+    motion_group: str = Field(json_schema_extra={"example": "0@ur10e"})
+    # Unset reads as the empty string, the same marker is_connectable and the
+    # rest of the code already treat as "not configured". It used to default to
+    # None, which every reader of this field would have passed straight into a
+    # request URL or into Usd.Attribute.Set, where it raises.
     controller: str = Field(
-        default=None,
-        example="ur10e",
+        default="",
+        json_schema_extra={"example": "ur10e"},
         description="Id of controller. A of <A>@<B> is used if motion group has this format",
     )
     response_rate: int = Field(default=32, description="Response rate of motion stream")
@@ -69,5 +74,5 @@ class MotionStreamConfiguration(BaseModel):
             version=version,
         )
 
-    def get_api_client(self):
+    def get_api_client(self) -> wb_v2.ApiClient:
         return get_api_client_from_config(self.get_api_configuration())

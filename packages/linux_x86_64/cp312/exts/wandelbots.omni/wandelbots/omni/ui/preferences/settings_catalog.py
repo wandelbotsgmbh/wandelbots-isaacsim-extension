@@ -10,6 +10,7 @@ imports carb or omni.ui, which is what makes the rules testable.
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 
 # Settings the extension owns live under a node named after it. The trailing dot
@@ -97,7 +98,7 @@ FOREIGN_SETTINGS = (
 )
 
 
-def collect_settings(tree_of: callable) -> list[Setting]:
+def collect_settings(tree_of: Callable[[str], object]) -> list[Setting]:
     """Every setting under a `wandelbots.` node, sorted by path.
 
     `tree_of` returns the raw value carb holds at a path (``settings.get``), so
@@ -135,7 +136,7 @@ def collect_settings(tree_of: callable) -> list[Setting]:
     return sorted(settings, key=lambda setting: setting.path)
 
 
-def collect_foreign_settings(value_of: callable) -> list[Setting]:
+def collect_foreign_settings(value_of: Callable[[str], object]) -> list[Setting]:
     """The declared FOREIGN_SETTINGS that carb holds, in declaration order.
 
     `value_of` returns the value carb holds at a path (``settings.get``). A

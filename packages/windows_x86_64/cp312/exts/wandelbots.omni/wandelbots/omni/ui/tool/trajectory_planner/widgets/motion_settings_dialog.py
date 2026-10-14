@@ -39,7 +39,10 @@ def blending_to_dict(b: wb_v2_models.MotionCommandBlending | None) -> dict | Non
     """Serialize a MotionCommandBlending to a dict for storage."""
     if not b:
         return None
-    return b.to_dict()
+    # The oneOf wrapper hands back the wrapped model itself for a primitive
+    # variant; only a dict can be stored.
+    serialized = b.to_dict()
+    return serialized if isinstance(serialized, dict) else None
 
 
 def limits_to_dict(lo: wb_v2_models.LimitsOverride | None) -> dict | None:
@@ -95,18 +98,13 @@ class MotionSettingsDialog:
         self._blending_stack: ui.VStack | None = None
         # Editable state for auto blending
         self._auto_min_vel: int = 50
-        if (
-            self._blending_type == "auto"
-            and self._blending
-            and self._blending.actual_instance
-        ):
-            self._auto_min_vel = (
-                self._blending.actual_instance.min_velocity_in_percent or 50
-            )
+        blending_instance = self._blending.actual_instance if self._blending else None
+        if isinstance(blending_instance, wb_v2_models.BlendingAuto):
+            self._auto_min_vel = blending_instance.min_velocity_in_percent or 50
         # Editable state for position blending
         self._position_blending = (
-            copy.deepcopy(self._blending.actual_instance)
-            if self._blending_type == "position" and self._blending
+            copy.deepcopy(blending_instance)
+            if isinstance(blending_instance, wb_v2_models.BlendingPosition)
             else wb_v2_models.BlendingPosition(blending_name="BlendingPosition")
         )
         self._show(title)

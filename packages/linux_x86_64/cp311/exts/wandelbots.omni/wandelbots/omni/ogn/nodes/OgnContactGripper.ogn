@@ -43,7 +43,7 @@
             },
             "candidatePrimPaths": {
                 "type": "token[]",
-                "description": "Optional list of prim paths or wildcard filters that may be attached. A filter matches the whole path with shell wildcards, and * also crosses /, so /World/Boxes/* matches everything below /World/Boxes. A filter without a leading / matches at any depth, for example pallet-with-boxes/*. A matching group prim is attached as a whole, so let the filter name the part prims. If empty, the whole stage is scanned.",
+                "description": "Optional list of prim paths or wildcard filters that may be attached. A filter matches the whole path with shell wildcards, and * also crosses /, so /World/Boxes/* matches everything below /World/Boxes. A filter without a leading / matches at any depth, for example pallet-with-boxes/*. A matching group prim is attached as a whole, and a group comes before the prims below it: /World/Boxes/* matches the groups below /World/Boxes too, so name the parts, for example /World/Boxes/Group/*. If empty, the whole stage is scanned and the outermost group touching the sensor is attached, which is rarely a single part.",
                 "metadata": {
                     "uiName": "Candidate Prim Paths"
                 },
@@ -51,7 +51,7 @@
             },
             "excludePrimPaths": {
                 "type": "token[]",
-                "description": "Optional list of prim paths or wildcard filters that must never be attached, for example /World/Robot or gripper/*. An excluded prim excludes everything below it. Exclusions win over candidate filters.",
+                "description": "Optional list of prim paths or wildcard filters that must never be attached, for example /World/Robot or gripper/*. An excluded prim excludes everything below it. Exclusions win over candidate filters. A prim with an excluded prim below it is not attached either, because holding it would carry the excluded prim along; its other children stay candidates. Articulations, the robot the sensor sits on included, are never attached, and neither is a prim holding one.",
                 "metadata": {
                     "uiName": "Exclude Prim Paths"
                 },

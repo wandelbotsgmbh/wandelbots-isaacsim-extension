@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Optional
+from typing import Any, Optional
 
 import carb
 import omni.ui as ui
@@ -30,7 +30,9 @@ class TypeIcon(ui.VStack):
     collapsed by default and the message inside it is easy to miss.
     """
 
-    def __init__(self, instance: NOVAInstance, model_name: str, **kwargs):
+    def __init__(
+        self, instance: Optional[NOVAInstance], model_name: str, **kwargs: Any
+    ):
         kwargs.setdefault("width", _ICON_SIZE)
         super().__init__(**kwargs)
 
@@ -45,7 +47,7 @@ class TypeIcon(ui.VStack):
             self._task.cancel()
             self._task = None
 
-    def show_warning(self, message: str):
+    def show_warning(self, message: str) -> None:
         """Replace the glyph with a warning carrying *message* as its tooltip."""
         self._warning = message
         self._render()
@@ -75,6 +77,11 @@ class TypeIcon(ui.VStack):
             ui.Spacer()
 
     async def _resolve(self):
+        # No reachable instance can answer the kinematics lookup, so the glyph
+        # stays empty instead of firing a request that cannot succeed.
+        if self._instance is None:
+            return
+
         # Imported lazily to avoid a circular import: this widget lives in the
         # shared widgets package, but the resolver lives in the instances package
         # which imports back into widgets at module load.

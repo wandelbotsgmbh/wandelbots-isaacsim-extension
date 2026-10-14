@@ -95,9 +95,10 @@ def _set_mesh_approximation(prim: Usd.Prim, approximation: str) -> None:
 def _get_current_approximation(prim: Usd.Prim) -> str | None:
     """Get the current physics:approximation value, or None if not set."""
     attr = prim.GetAttribute("physics:approximation")
-    if attr and attr.HasValue():
-        return attr.Get(Usd.TimeCode.Default())
-    return None
+    if not attr or not attr.HasValue():
+        return None
+    approximation: str | None = attr.Get(Usd.TimeCode.Default())
+    return approximation
 
 
 # ---------------------------------------------------------------------------
@@ -115,7 +116,7 @@ def _collect_candidates(
     candidates: list[_Candidate] = []
     skipped = 0
 
-    def _visit(prim: Usd.Prim):
+    def _visit(prim: Usd.Prim) -> None:
         nonlocal skipped
 
         if not _is_prim_active_and_visible(prim):
@@ -258,7 +259,7 @@ class _ProgressModal:
                     ui.Spacer()
                 ui.Spacer(height=8)
 
-    def update(self, current: int, label: str | None = None):
+    def update(self, current: int, label: str | None = None) -> None:
         self._current = current
         progress = current / self._total if self._total > 0 else 1.0
         self._progress_bar.model.set_value(progress)

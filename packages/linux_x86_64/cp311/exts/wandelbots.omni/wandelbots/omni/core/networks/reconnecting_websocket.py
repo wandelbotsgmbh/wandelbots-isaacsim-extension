@@ -1,6 +1,6 @@
 import asyncio
 import weakref
-from typing import Awaitable, Callable
+from typing import Any, Awaitable, Callable
 import inspect
 
 import carb
@@ -9,9 +9,11 @@ from tenacity import RetryCallState, retry, wait_exponential
 from wandelbots.omni.utils.api import get_base_headers
 
 
-def _log_retry_state(state: RetryCallState):
+def _log_retry_state(state: RetryCallState) -> None:
+    outcome = state.outcome
+    error = outcome.exception() if outcome else None
     carb.log_error(
-        f"Connection error #{state.attempt_number} ({state.outcome.exception()}) {state.outcome}. Reconnecting in {state.upcoming_sleep}s"
+        f"Connection error #{state.attempt_number} ({error}) {outcome}. Reconnecting in {state.upcoming_sleep}s"
     )
 
 
@@ -30,16 +32,16 @@ class ReconnectingWebsocket:
     def __init__(
         self,
         uri: str,
-        on_receive: Callable[[str], Awaitable[any]],
-        token: str = None,
+        on_receive: Callable[[str], Awaitable[Any]],
+        token: str | None = None,
     ):
         self._stream_lifecycle_lock = asyncio.Lock()
         self.websocket_uri = uri
         self.websocket_additional_headers = get_base_headers(token)
         self.on_receive = on_receive
-        self._streaming_task: asyncio.Task = None
-        self._send_task: asyncio.Task = None
-        self._send_queue = asyncio.Queue()
+        self._streaming_task: asyncio.Task | None = None
+        self._send_task: asyncio.Task | None = None
+        self._send_queue: asyncio.Queue[websockets.Data] = asyncio.Queue()
 
     @property
     def streaming(self):
@@ -56,17 +58,18 @@ class ReconnectingWebsocket:
 
     async def close(self):
         async with self._stream_lifecycle_lock:
-            if not self.streaming:
+            streaming_task = self._streaming_task
+            if streaming_task is None:
                 carb.log_warn(f"{self.websocket_uri} is already closed")
                 return
             carb.log_verbose(f"Closing ws {self.websocket_uri}")
-            self._streaming_task.cancel()
+            streaming_task.cancel()
             self._streaming_task = None
 
             if self._send_task:
                 self._send_task.cancel()
                 self._send_task = None
-            self._send_queue: asyncio.Queue[websockets.Data] = asyncio.Queue()
+            self._send_queue = asyncio.Queue()
 
     @retry(
         before_sleep=_log_retry_state,
@@ -83,20 +86,23 @@ class ReconnectingWebsocket:
             )
             while True:
                 data = await websocket.recv()
-                await self.on_receive(data)
+                await self.on_receive(
+                    data.decode("utf-8") if isinstance(data, bytes) else data
+                )
 
-    async def _start_send_loop(
-        self, websocket: weakref.ReferenceType[websockets.WebSocketClientProtocol]
-    ):
-        while websocket:
+    # The connection class is named differently in the websockets generations
+    # this extension has to run on, so the reference stays unparameterized.
+    async def _start_send_loop(self, websocket: weakref.ReferenceType) -> None:
+        while True:
             message = await self._send_queue.get()
-            if not websocket:
-                carb.log_info(f"Websocket closed. {message} will be discarded")
+            connection = websocket()
+            if connection is None:
+                carb.log_info(f"Websocket closed. {message!r} will be discarded")
                 return
             try:
-                await websocket().send(message)
+                await connection.send(message)
             except Exception as ex:
                 carb.log_error(f"Failed to send message. {ex}")
 
-    async def send(self, message: websockets.Data):
+    async def send(self, message: websockets.Data) -> None:
         await self._send_queue.put(message)

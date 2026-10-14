@@ -49,7 +49,7 @@ class TcpUtils:
 
     @staticmethod
     def is_tcp(prim: Usd.Prim) -> bool:
-        return (
+        return bool(
             prim.GetPath().pathString.split("/")[-1].lower().startswith("tcp_")
             or prim.GetTypeName() == "ToolCenterPoint"
         )

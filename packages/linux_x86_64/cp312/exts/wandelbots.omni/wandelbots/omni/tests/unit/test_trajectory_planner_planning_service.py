@@ -704,7 +704,7 @@ class TestPlanTrajectorySegments(omni.kit.test.AsyncTestCase):
 
         # First segment returns a non-JointTrajectory instance -> PlanFailure.
         # error_feedback must be a real None: an auto-created child mock would
-        # leak a MagicMock into _format_error_feedback's string assembly.
+        # leak a MagicMock into format_error_feedback's string assembly.
         fail_resp = MagicMock()
         fail_resp.response.actual_instance = MagicMock(error_feedback=None)
         mock_plan_api = AsyncMock()
@@ -1072,7 +1072,7 @@ class TestPlanCollisionFree(omni.kit.test.AsyncTestCase):
         mock_fetch_ctx.return_value = self._ctx()
 
         # error_feedback must be a real None: an auto-created child mock would
-        # leak a MagicMock into _format_error_feedback's string assembly.
+        # leak a MagicMock into format_error_feedback's string assembly.
         fail_resp = MagicMock()
         fail_resp.response.actual_instance = MagicMock(error_feedback=None)
         mock_plan_api = AsyncMock()

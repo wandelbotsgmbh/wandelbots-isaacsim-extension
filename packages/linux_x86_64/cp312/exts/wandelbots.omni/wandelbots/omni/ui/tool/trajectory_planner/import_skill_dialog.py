@@ -16,7 +16,7 @@ relinked; all poses are listed up front in a "Poses to import" section.
 from __future__ import annotations
 
 import weakref
-from typing import Callable
+from typing import Any, Callable
 
 import carb
 import omni.kit.notification_manager as nm
@@ -76,7 +76,7 @@ def _spawn(coro):
     return task
 
 
-async def _close_client(api_client) -> None:
+async def _close_client(api_client: wb_v2.ApiClient | None) -> None:
     if api_client is None:
         return
     try:
@@ -212,7 +212,7 @@ class ImportSkillDialog:
         items: list[str],
         handler: Callable[[int], None],
         selected: int = 0,
-    ):
+    ) -> ui.ComboBox | None:
         """(Re)render a combobox with a leading placeholder inside ``frame``.
 
         Disabled when there are no real items. Index 0 is the placeholder; real
@@ -380,11 +380,13 @@ class ImportSkillDialog:
 
     def _refresh_instances(self) -> None:
         api = get_instances_api()
-        self._instances = [
+        all_instances: list[NOVAInstance] = [
             inst
             for instances in api.get_cloud_instances().values()
             for inst in instances
-        ] + api.get_custom_instances()
+        ]
+        all_instances.extend(api.get_custom_instances())
+        self._instances = all_instances
 
     def _default_instance_combo_idx(self) -> int:
         if not self._instances:
@@ -503,7 +505,7 @@ class ImportSkillDialog:
         cell = self._selected_cell()
         client = self._make_api_client()
         skill_dict = config = None
-        if client is not None and cell:
+        if client is not None and cell and self._selected_plan:
             try:
                 skill_dict, config = await load_nova_plan(
                     client, cell, self._selected_plan
@@ -576,7 +578,9 @@ class ImportSkillDialog:
                     style={"color": NOVAColor.TEXT_SECONDARY.color, "font_size": 13},
                 )
 
-    def _build_warning(self, skill_dict, config) -> None:
+    def _build_warning(
+        self, skill_dict: dict | None, config: TrajectoryPlannerConfig | None
+    ) -> None:
         """Show every pose of the plan; highlight the ones that can't be imported.
 
         A pose can be imported (relinked) only when its prim exists in the current
@@ -655,7 +659,9 @@ class ImportSkillDialog:
                         ui.Spacer(height=4)
 
     @staticmethod
-    def _build_pose_row(prim_path, tcp, joints, importable, sec) -> None:
+    def _build_pose_row(
+        prim_path: str, tcp: str, joints: str, importable: bool, sec: dict[str, Any]
+    ) -> None:
         # Red translucent background (0xAABBGGRR) for non-importable poses.
         with ui.ZStack(height=22):
             if not importable:

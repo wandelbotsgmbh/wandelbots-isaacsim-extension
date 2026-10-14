@@ -13,6 +13,7 @@ import omni.ui as ui
 
 from wandelbots.omni.constants import EXTENSION_ID, EXTENSION_WINDOW_MENU_ROOT
 from wandelbots.omni.ui.colors import NOVAColor
+from wandelbots.omni.ui.utils import weak_cb
 from wandelbots.omni.ui.wb_theme import SECTION_GAP, SPACING_MD, SPACING_SM
 from wandelbots.omni.ui.widgets.segmented_tab_bar import SegmentedTabBar
 
@@ -51,10 +52,12 @@ class TabbedToolWindow:
         self._build_ui()
 
     def select_tab(self, index: int) -> None:
+        if self._tab_bar is None:
+            return
         self._tab_bar.select(index)
 
     def is_page_visible(self, index: int) -> bool:
-        return self._page_stacks[index].visible
+        return bool(self._page_stacks[index].visible)
 
     def _build_ui(self):
         self.window.frame.clear()
@@ -81,9 +84,7 @@ class TabbedToolWindow:
                         with ui.HStack(height=0):
                             self._tab_bar = SegmentedTabBar(
                                 labels=[page.label for page in self._pages],
-                                on_changed_fn=lambda index, weak_self=weakref.proxy(self): (
-                                    weak_self._show_page(index)
-                                ),
+                                on_changed_fn=weak_cb(self, "_show_page"),
                                 selected=0,
                             )
                         ui.Spacer(height=SPACING_MD)
@@ -115,8 +116,8 @@ class TabbedToolWindow:
 
 @dataclass
 class ToolWindowSubscription:
-    tool_window: TabbedToolWindow = None
-    menu_subscriptions: list = None
+    tool_window: TabbedToolWindow | None = None
+    menu_subscriptions: list | None = None
 
     def __del__(self):
         # Hide the window explicitly, the docking causes issues on deletion.
@@ -139,8 +140,9 @@ def register_tool_window(
 
     def _is_visible(
         window_ref: Callable[[], TabbedToolWindow | None] = weakref.ref(tool_window),
-    ):
-        return window_ref().window.visible if window_ref() else False
+    ) -> bool:
+        current_window = window_ref()
+        return current_window.window.visible if current_window else False
 
     action_unique = f"{EXTENSION_ID}_{name}_{action_name}"
     action_registry = omni.kit.actions.core.get_action_registry()

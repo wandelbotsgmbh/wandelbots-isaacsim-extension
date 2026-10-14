@@ -4,7 +4,8 @@ import weakref
 import wandelbots_api_client.v2 as wb
 import asyncio
 import omni.ui as ui
-from wandelbots.omni.utils.api import get_api_client_from_config
+from wandelbots.omni.ui.utils import weak_cb
+from wandelbots.omni.utils.api import ApiConfiguration, get_api_client_from_config
 from omni.kit.async_engine import run_coroutine
 import carb
 
@@ -41,16 +42,19 @@ class TcpModel(ui.AbstractItemModel):
     def get_item_children(self, item):
         return self._items
 
-    def get_item_value_model(self, item: TcpItem, column_id):
+    def get_item_value_model(
+        self, item: TcpItem | None, column_id: int
+    ) -> ui.AbstractValueModel:
         if not item:
             return self._current_index
         return item.model
 
     @property
     def selected_tcp(self) -> str | None:
-        if self._current_index.as_int == -1:
+        selected_index: int = self._current_index.as_int
+        if selected_index == -1:
             return None
-        return self._items[self._current_index.as_int].tcp
+        return self._items[selected_index].tcp
 
     @property
     def tcp_names(self) -> list[str]:
@@ -60,13 +64,13 @@ class TcpModel(ui.AbstractItemModel):
 class TcpSelector:
     def __init__(
         self,
-        api_configuration,
+        api_configuration: ApiConfiguration,
         cell: str,
         controller: str,
         motion_group: str,
         tcp_changed_fn: Callable[[str], None] | None = None,
-        selected_tcp: str = None,
-        select_first_tcp_fallback=True,
+        selected_tcp: str | None = None,
+        select_first_tcp_fallback: bool = True,
         fallback_tcp: str | None = None,
         tcp_matcher: Callable[[dict], str | None] | None = None,
     ):
@@ -75,7 +79,7 @@ class TcpSelector:
         self._controller = controller
         self._motion_group = motion_group
         self._tcp_changed_fn = tcp_changed_fn
-        self._tcp_names_model = None
+        self._tcp_names_model: TcpModel | None = None
         self._initial_selected_tcp = selected_tcp
         self._select_first_tcp_fallback = select_first_tcp_fallback
         self._fallback_tcp = fallback_tcp
@@ -89,9 +93,7 @@ class TcpSelector:
             cell,
             controller,
             motion_group,
-            tcps_changed_fn=lambda weak_self=weakref.proxy(self): (
-                weak_self._refresh_tcp_names_with_ui_update()
-            ),
+            tcps_changed_fn=weak_cb(self, "_refresh_tcp_names_with_ui_update"),
         )
 
     async def refresh_tcp_names(self):
@@ -102,6 +104,11 @@ class TcpSelector:
                 motion_group=self._motion_group,
             )
             tcps_dict = description.tcps
+            if tcps_dict is None:
+                raise ValueError(
+                    f"Motion group {self._motion_group} reports no TCPs; "
+                    "its description is incomplete."
+                )
             self._nova_tcps = tcps_dict
             tcp_ids = list(tcps_dict.keys())
             if self._tcp_names_model is None:
@@ -130,8 +137,10 @@ class TcpSelector:
             def assign_tcp(
                 model: TcpModel,
                 item: TcpItem,
-                weak_self=weakref.proxy(self),
-            ):
+                weak_self: TcpSelector = weakref.proxy(self),
+            ) -> None:
+                if weak_self._tcp_changed_fn is None:
+                    return
                 weak_self._tcp_changed_fn(item.tcp)
 
             self._tcp_names_model_sub = self._tcp_names_model.subscribe_item_changed_fn(
@@ -144,7 +153,7 @@ class TcpSelector:
     def _refresh_tcp_names_with_ui_update(self):
         task = run_coroutine(self.refresh_tcp_names())
 
-        def task_done_callback(future: asyncio.Future):
+        def task_done_callback(future: asyncio.Future) -> None:
             try:
                 future.result()
             except Exception as e:
@@ -183,7 +192,7 @@ class TcpSubscription:
 
 
 def subscribe_tcp_list_changed(
-    api_configuration,
+    api_configuration: ApiConfiguration,
     cell: str,
     controller: str,
     motion_group: str,
@@ -207,6 +216,8 @@ def subscribe_tcp_list_changed(
                         )
                     )
                     warned = False
+                    if motion_group_description.tcps is None:
+                        raise ValueError("Motion group description has no TCPs")
                     return set(motion_group_description.tcps.keys())
                 except Exception as e:
                     # The description can be temporarily invalid/incomplete while

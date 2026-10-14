@@ -1,11 +1,12 @@
 """Unit tests for the Nucleus server API flow.
 
 Regression coverage for POST /nucleus/server: writing a plain omni.client
-bookmark is not enough on Isaac Sim 6.0, because the filepicker 3.x omniverse
+bookmark is not enough on Isaac Sim 6.1, because the filepicker 3.x omniverse
 collection is fed by omni.kit.widget.connection_manager instead of client
 bookmarks. add_nucleus_server() therefore has to go through the connection
-manager (6.0) or the filepicker global event (5.1) so that the server shows
-up in list_nucleus_servers() and the token endpoints can resolve its name.
+manager (6.1) or the filepicker global event (5.1 and 6.0) so that the server
+shows up in list_nucleus_servers() and the token endpoints can resolve its
+name.
 """
 
 import asyncio
@@ -63,6 +64,93 @@ class TestAddNucleusServerWiring(omni.kit.test.AsyncTestCase):
         )
 
 
+class TestRegistryServerSet(omni.kit.test.AsyncTestCase):
+    """The filepicker lists manual servers, resolved discovery addresses and
+    bookmarks. Reading fewer of them, or listing two under one name, drops
+    servers the token endpoints still resolve by name."""
+
+    class _Registry:
+        def __init__(self):
+            self.manual = []
+            self.discovery = []
+            self.bookmarks = {}
+
+        def get_manual_servers(self):
+            return self.manual
+
+        def get_discovery_servers(self):
+            return self.discovery
+
+        def get_bookmarks(self):
+            return self.bookmarks
+
+    def _list(self, registry) -> dict[str, str]:
+        connection_manager = mock.Mock(registry=registry)
+        with (
+            mock.patch.object(nucleus_service, "_HAS_CONNECTION_MANAGER", True),
+            mock.patch.object(
+                nucleus_service,
+                "get_connection_manager",
+                return_value=connection_manager,
+                create=True,
+            ),
+        ):
+            servers = NucleusService().list_nucleus_servers()
+        return {name: server.url for name, server in servers.items()}
+
+    @staticmethod
+    def _manual(name: str, url: str) -> mock.Mock:
+        server = mock.Mock(url=url)
+        server.name = name
+        return server
+
+    async def test_every_address_of_a_discovery_server_is_listed(self):
+        registry = self._Registry()
+        registry.manual = [self._manual("manual", "omniverse://manual.invalid")]
+        discovered = mock.Mock(
+            cached_addresses=[
+                "omniverse://nucleus-a.invalid",
+                # Also reachable as a bookmark below; it must not be listed twice.
+                "omniverse://nucleus-b.invalid",
+            ]
+        )
+        discovered.name = "discovered"
+        registry.discovery = [discovered]
+        registry.bookmarks = {"bookmarked": "omniverse://nucleus-b.invalid"}
+
+        listed = self._list(registry)
+
+        name_a = nucleus_service.discovered_address_name(
+            "omniverse://nucleus-a.invalid"
+        )
+        name_b = nucleus_service.discovered_address_name(
+            "omniverse://nucleus-b.invalid"
+        )
+        self.assertEqual(
+            {
+                "manual": "omniverse://manual.invalid",
+                name_a: "omniverse://nucleus-a.invalid",
+                name_b: "omniverse://nucleus-b.invalid",
+            },
+            listed,
+        )
+
+    async def test_a_taken_name_falls_back_to_the_url(self):
+        registry = self._Registry()
+        registry.manual = [self._manual("shared", "omniverse://first.invalid")]
+        registry.bookmarks = {"shared": "omniverse://second.invalid"}
+
+        listed = self._list(registry)
+
+        self.assertEqual(
+            {
+                "shared": "omniverse://first.invalid",
+                "omniverse://second.invalid": "omniverse://second.invalid",
+            },
+            listed,
+        )
+
+
 class TestNucleusServerRoundTrip(omni.kit.test.AsyncTestCase):
     """Add + list round-trip through the real filepicker collections.
 
@@ -72,17 +160,17 @@ class TestNucleusServerRoundTrip(omni.kit.test.AsyncTestCase):
     """
 
     async def test_added_server_is_listed(self):
-        if not self._content_browser_view_available():
-            self.skipTest("content browser view is not available")
+        if not self._server_source_available():
+            self.skipTest("neither the connection manager nor the content browser ran")
 
         service = NucleusService()
         service.add_nucleus_server(_TEST_SERVER)
         try:
             app = omni.kit.app.get_app()
-            # The server lands in the content browser view asynchronously: via
-            # a queued event on 6.0, via the omni.client bookmark-changed
-            # callback on 5.1. Poll with a wall-clock bound, frames alone pass
-            # too quickly in headless test runs.
+            # Where the registry answers, the server is there at once; on
+            # filepicker 2.x it reaches the content browser asynchronously.
+            # Poll with a wall-clock bound, frames alone pass too quickly in
+            # headless test runs.
             for _ in range(100):
                 if _TEST_SERVER.name in service.list_nucleus_servers():
                     break
@@ -93,6 +181,12 @@ class TestNucleusServerRoundTrip(omni.kit.test.AsyncTestCase):
             self._remove_test_server()
             for _ in range(5):
                 await omni.kit.app.get_app().next_update_async()
+
+    @classmethod
+    def _server_source_available(cls) -> bool:
+        if nucleus_service._HAS_CONNECTION_MANAGER:
+            return nucleus_service.get_connection_manager() is not None
+        return cls._content_browser_view_available()
 
     @staticmethod
     def _content_browser_view_available() -> bool:

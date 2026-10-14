@@ -1,4 +1,4 @@
-from typing import Callable, cast
+from typing import Callable, Literal, cast, overload
 import weakref
 import carb.events
 import numpy as np
@@ -38,6 +38,7 @@ class PrimUtils:
     # view through SimulationManager callbacks), so reuse one per prim path
     # instead of rebuilding per pose access.
     _rigid_prim_cache: dict[str, RigidPrim] = {}
+    _rigid_prim_cache_stop_subscription = None
 
     @staticmethod
     def _get_rigid_prim(prim_path: str) -> RigidPrim:
@@ -56,7 +57,28 @@ class PrimUtils:
         ):
             view = RigidPrim(prim_path)
             PrimUtils._rigid_prim_cache[prim_path] = view
+            PrimUtils._clear_rigid_prim_cache_on_stop()
         return view
+
+    @staticmethod
+    def _clear_rigid_prim_cache_on_stop() -> None:
+        """Drop the cached views when the timeline stops.
+
+        A cached view re-attaches to the physics scene on every Play, so its
+        tensor view over the prim outlives the pose read that created it.
+        physics.tensors invalidates the whole stage's simulation view when a
+        shape one of its views references is rebuilt, so a view left over from
+        an earlier cycle can take the robot's articulation view down later.
+        """
+        if PrimUtils._rigid_prim_cache_stop_subscription is not None:
+            return
+        timeline = omni.timeline.get_timeline_interface()
+        PrimUtils._rigid_prim_cache_stop_subscription = (
+            timeline.get_timeline_event_stream().create_subscription_to_pop_by_type(
+                int(omni.timeline.TimelineEventType.STOP),
+                lambda _event: PrimUtils._rigid_prim_cache.clear(),
+            )
+        )
 
     @staticmethod
     def get_prim(prim_path: str, stage: Usd.Stage = None) -> Usd.Prim:
@@ -66,17 +88,21 @@ class PrimUtils:
 
     @staticmethod
     def is_prim_valid(prim_path: str) -> bool:
-        return prims_utils.is_prim_path_valid(prim_path)
+        is_valid: bool = prims_utils.is_prim_path_valid(prim_path)
+        return is_valid
 
+    @staticmethod
     def prim_has_transform(prim: Usd.Prim) -> bool:
         if prim.HasAPI(UsdPhysics.RigidBodyAPI):
             return True
         if prim.GetTypeName() == "Camera":
             return True
-        return prim.HasAttribute("xformOp:translate") and (
+        has_transform: bool = prim.HasAttribute("xformOp:translate") and (
             prim.HasAttribute("xformOp:orient") or prim.HasAttribute("xformOp:rotate")
         )
+        return has_transform
 
+    @staticmethod
     def _get_xformable_prim_pose(
         prim: Usd.Prim,
         coordinate_system: COORDINATE_SYSTEM = "local",
@@ -118,6 +144,25 @@ class PrimUtils:
             WSPose(pose=pose) if rotation_type == "cartesian" else QuatPose(pose=pose)
         )
 
+    @overload
+    @staticmethod
+    def get_prim_pose(
+        prim_path: str,
+        coordinate_system: COORDINATE_SYSTEM = ...,
+        rotation_type: Literal["cartesian"] = ...,
+        stage: Usd.Stage = ...,
+    ) -> WSPose: ...
+
+    @overload
+    @staticmethod
+    def get_prim_pose(
+        prim_path: str,
+        coordinate_system: COORDINATE_SYSTEM = ...,
+        rotation_type: Literal["quaternions"] = ...,
+        stage: Usd.Stage = ...,
+    ) -> QuatPose: ...
+
+    @staticmethod
     def get_prim_pose(
         prim_path: str,
         coordinate_system: COORDINATE_SYSTEM = "local",
@@ -203,6 +248,7 @@ class PrimUtils:
             WSPose(pose=pose) if rotation_type == "cartesian" else QuatPose(pose=pose)
         )
 
+    @staticmethod
     def set_prim_pose(
         prim_path: str, input_pose: WSPose, stage: Usd.Stage = None
     ) -> None:
@@ -280,6 +326,25 @@ class PrimUtils:
             base_prim.GetPath().pathString, coordinate_system="world"
         )
 
+    @overload
+    @staticmethod
+    def get_relative_prim_pose(
+        prim_path_a: str,
+        prim_path_b: str,
+        mode: RelativePoseMode = ...,
+        rotation_type: Literal["cartesian"] = ...,
+    ) -> WSPose: ...
+
+    @overload
+    @staticmethod
+    def get_relative_prim_pose(
+        prim_path_a: str,
+        prim_path_b: str,
+        mode: RelativePoseMode = ...,
+        rotation_type: Literal["quaternions"] = ...,
+    ) -> QuatPose: ...
+
+    @staticmethod
     def get_relative_prim_pose(
         prim_path_a: str,
         prim_path_b: str,
@@ -294,6 +359,25 @@ class PrimUtils:
         )
         return PrimUtils.get_relative_pose(pose_a, pose_b, mode, rotation_type)
 
+    @overload
+    @staticmethod
+    def get_relative_pose(
+        pose_a: Pose,
+        pose_b: Pose,
+        mode: RelativePoseMode = ...,
+        rotation_type: Literal["cartesian"] = ...,
+    ) -> WSPose: ...
+
+    @overload
+    @staticmethod
+    def get_relative_pose(
+        pose_a: Pose,
+        pose_b: Pose,
+        mode: RelativePoseMode = ...,
+        rotation_type: Literal["quaternions"] = ...,
+    ) -> QuatPose: ...
+
+    @staticmethod
     def get_relative_pose(
         pose_a: Pose,
         pose_b: Pose,
@@ -321,6 +405,7 @@ class PrimUtils:
             quat = rotvec_to_quat(*result_pose[3:])
             return QuatPose(pose=result_pose[:3].tolist() + quat)
 
+    @staticmethod
     def set_relative_pose(
         prim_path: str,
         relative_pose: WSPose,
@@ -346,6 +431,7 @@ class PrimUtils:
         new_pose = PrimUtils.matrix_to_pose(T_new).tolist()
         PrimUtils.set_prim_pose(prim_path, WSPose(pose=new_pose), stage)
 
+    @staticmethod
     def reset_objects(prim_path: str) -> None:
         children_prims = prims_utils.get_all_matching_child_prims(
             prim_path, lambda _: True
@@ -362,6 +448,7 @@ class PrimUtils:
             else:
                 carb.log_warn(f"Default pose not set for prim: {child_prim_path}")
 
+    @staticmethod
     def get_world_transform_xform(
         prim: Usd.Prim,
     ) -> tuple[Gf.Vec3d, Gf.Rotation, Gf.Vec3d]:
@@ -398,7 +485,8 @@ def is_pose_xform_op(path: Sdf.Path) -> bool:
     """
     if path is None or not path.IsPropertyPath():
         return False
-    return path.name.startswith("xformOp:") or path.name == "xformOpOrder"
+    is_xform_op: bool = path.name.startswith("xformOp:") or path.name == "xformOpOrder"
+    return is_xform_op
 
 
 def xform_op_carries_rotation(path: Sdf.Path) -> bool:
@@ -422,7 +510,7 @@ class PrimPoseWatcher:
     def __init__(
         self,
         prim: Usd.Prim,
-        pose_changed_fn: Callable[[Pose], None],
+        pose_changed_fn: Callable[[WSPose], None],
         relative_prim: Usd.Prim = None,
         max_rotation_dif_rad: float = 0.01,  # radians
         max_translation_dif_m: float = 0.001,  # meters
@@ -445,7 +533,7 @@ class PrimPoseWatcher:
         carb.log_verbose(f"{self} listening to timeline events")
         weak_self = weakref.ref(self)
 
-        def _on_stage_events(event: carb.events.IEvent):
+        def _on_stage_events(event: carb.events.IEvent) -> None:
             instance = weak_self()
             if not instance:
                 return
@@ -462,13 +550,13 @@ class PrimPoseWatcher:
             .create_subscription_to_pop(_on_stage_events)
         )
 
-        def _on_timeline_events(event: carb.events.IEvent):
+        def _on_timeline_events(event: carb.events.IEvent) -> None:
             instance = weak_self()
             if not instance:
                 return
 
             # Check if prims are still valid, cleanup if not
-            if not instance._has_valid_prims():
+            if not instance.is_valid:
                 carb.log_verbose(
                     f"PrimPoseWatcher: Prims for {instance._prim.GetPath()} are no longer valid, cleaning up"
                 )
@@ -507,7 +595,7 @@ class PrimPoseWatcher:
 
         carb.log_verbose(f"Subscribing to {prim} prim changes.")
 
-        def _on_prim_changed(path: Sdf.Path = None):
+        def _on_prim_changed(path: Sdf.Path = None) -> None:
             if not is_pose_xform_op(path):
                 return
 
@@ -520,7 +608,7 @@ class PrimPoseWatcher:
             # inside the USD watcher callback would spam an asyncio task
             # exception on every later stage change; the timeline and stage
             # handlers do the teardown.
-            if not instance._has_valid_prims():
+            if not instance.is_valid:
                 return
 
             current_pose = instance.current_pose
@@ -567,9 +655,12 @@ class PrimPoseWatcher:
                 )
             )
 
-    def _has_valid_prims(self) -> bool:
+    @property
+    def is_valid(self) -> bool:
+        # An expired prim is falsy, so a truthiness test would pass a deleted
+        # relative prim as "not set".
         return self._prim.IsValid() and (
-            not self._relative_prim or self._relative_prim.IsValid()
+            self._relative_prim is None or self._relative_prim.IsValid()
         )
 
     def _cleanup(self):
@@ -592,9 +683,9 @@ class PrimPoseWatcher:
             self._stage_event_sub = None
 
     @property
-    def current_pose(self) -> Pose:
+    def current_pose(self) -> WSPose:
         # Check if prims are still valid, cleanup if not
-        if not self._has_valid_prims():
+        if not self.is_valid:
             self._cleanup()
             raise RuntimeError(
                 f"Cannot get pose: prims for {self._prim.GetPath()} are no longer valid"

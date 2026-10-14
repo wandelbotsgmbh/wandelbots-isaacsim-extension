@@ -2,20 +2,48 @@ import asyncio
 import math
 from dataclasses import dataclass, field
 
+import aiohttp
 import carb
+import numpy as np
+import pydantic
 import wandelbots_api_client.v2 as wb
 import wandelbots_api_client.v2.models as wb_models
+from wandelbots_api_client.v2.exceptions import OpenApiException
 
 from wandelbots.omni.datatypes import WSPose
 from wandelbots.omni.manipulators import MotionStreamConfiguration
 from wandelbots.omni.utils.api import get_api_client_from_config
 from wandelbots.omni.utils.math import matrix_to_pose, pose_to_matrix
 
+API_ERRORS = (OpenApiException, aiohttp.ClientError, asyncio.TimeoutError)
+REQUEST_ERRORS = (*API_ERRORS, pydantic.ValidationError)
+
+FULL_TURN = 2.0 * math.pi
+AXIS_RANGE_EXCEEDED = "FeedbackAxisRangeExceeded"
+
+BRANCH_WORDS = {
+    "FRONT": "Front",
+    "BACK": "Back",
+    "UP": "Up",
+    "DOWN": "Down",
+    "FLIP": "Flip",
+    "NO_FLIP": "NoFlip",
+}
+
 
 @dataclass
 class InverseKinematicsResult:
     joint_configs: list[list[float]] = field(default_factory=list)
     joint_limits: list[tuple[float, float]] = field(default_factory=list)
+    kinematic_configurations: list[wb.models.KinematicConfiguration | None] = field(
+        default_factory=list
+    )
+
+
+@dataclass
+class ConfiguredJointPositionResult:
+    joint_position: list[float] | None = None
+    failure: str | None = None
 
 
 # Last tcp pose (world-of-discourse: base-frame [x, y, z, rx, ry, rz]) for which IK
@@ -28,7 +56,16 @@ _last_successful_pose: dict[tuple[str, str, str], list[float]] = {}
 _solver_self_check_done: set[tuple[str, str, str]] = set()
 
 
-def base_pose_to_world(pose: list[float], mounting) -> list[float]:
+def mounting_matrix(mounting: wb_models.Pose) -> np.ndarray:
+    """The 4x4 matrix of a NOVA mounting ``Pose`` (mm, rotation vector)."""
+    if mounting.position is None or mounting.orientation is None:
+        raise ValueError("NOVA returned a mounting without position or orientation")
+    return pose_to_matrix([*mounting.position, *mounting.orientation])
+
+
+def base_pose_to_world(
+    pose: list[float], mounting: wb_models.Pose | None
+) -> list[float]:
     """*pose*, given in the robot's base frame, in the frame NOVA solves in.
 
     Poses in the scene are read relative to link_0, and link_0 is where the
@@ -40,7 +77,7 @@ def base_pose_to_world(pose: list[float], mounting) -> list[float]:
     """
     if mounting is None:
         return [float(v) for v in pose]
-    mount = pose_to_matrix(list(mounting.position) + list(mounting.orientation))
+    mount = mounting_matrix(mounting)
     return [float(v) for v in matrix_to_pose(mount @ pose_to_matrix(list(pose)))]
 
 
@@ -61,8 +98,9 @@ def joint_config_signs(
 ) -> str:
     """Signs of joints 1, 3, 5 (indices 0, 2, 4) as a compact string, e.g. '++-'.
 
-    When joint_limits are supplied, comparison is made against the range midpoint
-    (lower + upper) / 2 rather than 0, so asymmetric joint ranges are handled correctly.
+    Fallback label for models without kinematic branch calculation. When
+    joint_limits are supplied, comparison is made against the range midpoint
+    (lower + upper) / 2 rather than 0.
     """
 
     def _midpoint(joint_idx: int) -> float:
@@ -76,6 +114,99 @@ def joint_config_signs(
         for joint_idx in [0, 2, 4]
         if joint_idx < len(config)
     )
+
+
+def _enum_value(value: object) -> str:
+    return str(getattr(value, "value", value))
+
+
+def _branch_key(branch: wb.models.KinematicBranch) -> tuple[str, str, str]:
+    return (
+        _enum_value(branch.shoulder_branch),
+        _enum_value(branch.elbow_branch),
+        _enum_value(branch.wrist_branch),
+    )
+
+
+def axis_turns(
+    configuration: wb.models.KinematicConfiguration | None,
+) -> dict[int, int]:
+    """Whole revolutions each axis window is offset from [-pi, pi], keyed by axis index."""
+    if configuration is None or not configuration.axis_ranges:
+        return {}
+    turns: dict[int, int] = {}
+    for axis_range in configuration.axis_ranges:
+        lower = axis_range.range.lower_limit if axis_range.range else None
+        if lower is None:
+            continue
+        turns[axis_range.axis] = round((lower + math.pi) / FULL_TURN)
+    return turns
+
+
+def kinematic_configuration_label(
+    configuration: wb.models.KinematicConfiguration | None,
+    fallback: str,
+) -> str:
+    """Human readable branch, e.g. 'Front Down NoFlip' or 'Front Down Flip J4 +1'."""
+    if configuration is None or configuration.kinematic_branch is None:
+        return fallback
+    words = [
+        BRANCH_WORDS.get(value, value.title())
+        for value in _branch_key(configuration.kinematic_branch)
+    ]
+    words.extend(
+        f"J{axis + 1} {turn:+d}"
+        for axis, turn in sorted(axis_turns(configuration).items())
+        if turn != 0
+    )
+    return " ".join(words)
+
+
+def kinematic_configurations_match(
+    first: wb.models.KinematicConfiguration | None,
+    second: wb.models.KinematicConfiguration | None,
+    include_turns: bool,
+) -> bool:
+    if first is None or second is None:
+        return False
+    if first.kinematic_branch is None or second.kinematic_branch is None:
+        return False
+    if _branch_key(first.kinematic_branch) != _branch_key(second.kinematic_branch):
+        return False
+    return not include_turns or axis_turns(first) == axis_turns(second)
+
+
+def find_joint_values_index(
+    joint_configs: list[list[float]],
+    joint_values: list[float],
+    tolerance: float = 1e-4,
+) -> int | None:
+    """Index of the solution equal to *joint_values* within a per-joint tolerance."""
+    for index, config in enumerate(joint_configs):
+        if len(config) == len(joint_values) and all(
+            abs(a - b) < tolerance for a, b in zip(config, joint_values)
+        ):
+            return index
+    return None
+
+
+def find_preferred_configuration_index(
+    joint_configs: list[list[float]],
+    kinematic_configurations: list[wb.models.KinematicConfiguration | None],
+    preferred_joint_values: list[float] | None,
+    preferred_configuration: wb.models.KinematicConfiguration | None,
+) -> int | None:
+    """Same branch and turns first, then same branch, then the exact joint vector."""
+    if preferred_configuration is not None:
+        for include_turns in (True, False):
+            for index, configuration in enumerate(kinematic_configurations):
+                if kinematic_configurations_match(
+                    configuration, preferred_configuration, include_turns
+                ):
+                    return index
+    if preferred_joint_values is None:
+        return None
+    return find_joint_values_index(joint_configs, preferred_joint_values)
 
 
 def weighted_joint_distance(joints_a: list[float], joints_b: list[float]) -> float:
@@ -106,10 +237,167 @@ def sort_joint_configs_by_proximity(
     )
 
 
+def padded_kinematic_configurations(
+    kinematic_configurations: list[wb.models.KinematicConfiguration | None] | None,
+    count: int,
+) -> list[wb.models.KinematicConfiguration | None]:
+    """Configurations aligned to *count* solutions; missing entries become None."""
+    configurations = list(kinematic_configurations or [])[:count]
+    configurations.extend([None] * (count - len(configurations)))
+    return configurations
+
+
+def solution_label(
+    index: int,
+    joint_configs: list[list[float]],
+    kinematic_configurations: list[wb.models.KinematicConfiguration | None],
+    joint_limits: list[tuple[float, float]] | None = None,
+) -> str:
+    """Numbered label of one IK solution, e.g. '2 Front Down NoFlip'."""
+    fallback = joint_config_signs(joint_configs[index], joint_limits)
+    label = kinematic_configuration_label(kinematic_configurations[index], fallback)
+    return f"{index + 1} {label}"
+
+
+def kinematic_configurations_to_dicts(
+    configurations: list[wb.models.KinematicConfiguration | None],
+) -> list[dict | None]:
+    return [
+        configuration.to_dict() if configuration is not None else None
+        for configuration in configurations
+    ]
+
+
+def kinematic_configurations_from_dicts(
+    serialized: list[dict | None] | None,
+) -> list[wb.models.KinematicConfiguration | None]:
+    return [
+        wb.models.KinematicConfiguration.from_dict(entry) if entry else None
+        for entry in serialized or []
+    ]
+
+
+def sort_solutions_by_proximity(
+    joint_configs: list[list[float]],
+    kinematic_configurations: list[wb.models.KinematicConfiguration | None] | None,
+    reference: list[float] | None,
+) -> tuple[list[list[float]], list[wb.models.KinematicConfiguration | None]]:
+    """Lockstep variant of sort_joint_configs_by_proximity keeping configurations aligned."""
+    configurations = padded_kinematic_configurations(
+        kinematic_configurations, len(joint_configs)
+    )
+    if not reference or not joint_configs:
+        return list(joint_configs), configurations
+    order = sorted(
+        range(len(joint_configs)),
+        key=lambda index: weighted_joint_distance(joint_configs[index], reference),
+    )
+    return [joint_configs[i] for i in order], [configurations[i] for i in order]
+
+
+def format_error_feedback(result_inner: object) -> str:
+    if result_inner is None:
+        return (
+            "Planning response did not match any known result schema "
+            "(JointTrajectory or PlanTrajectoryFailedResponse). This may indicate a "
+            "version mismatch between the installed wandelbots-api-client and the "
+            "NOVA server."
+        )
+    feedback = getattr(result_inner, "error_feedback", None)
+    if feedback is None:
+        return f"{type(result_inner).__name__} response contained no error feedback: {result_inner!r}"
+
+    actual = getattr(feedback, "actual_instance", feedback)
+    name = getattr(actual, "error_feedback_name", None) or type(actual).__name__
+    parts = [name]
+
+    if hasattr(actual, "invalid_tcp_pose") and actual.invalid_tcp_pose:
+        pose = actual.invalid_tcp_pose
+        pos = list(pose.position) if pose.position else None
+        parts.append(f"pose.position={pos}")
+    if hasattr(actual, "joint_index") and actual.joint_index is not None:
+        parts.append(f"joint_index={actual.joint_index}")
+
+    return " | ".join(parts)
+
+
+async def fetch_kinematic_configurations(
+    kinematics_api: wb.KinematicsApi,
+    cell: str,
+    motion_group_model: str,
+    joint_configs: list[list[float]],
+) -> list[wb.models.KinematicConfiguration | None]:
+    """Branch and turn per solution; None entries when the model has no branch calculation."""
+    if not joint_configs:
+        return []
+    try:
+        response = await kinematics_api.get_kinematic_configuration(
+            cell=cell,
+            get_kinematic_configuration_request=wb.models.GetKinematicConfigurationRequest(
+                motion_group_model=motion_group_model,
+                joint_positions=joint_configs,
+            ),
+        )
+    except REQUEST_ERRORS as error:
+        carb.log_verbose(
+            f"Kinematic configurations unavailable for {motion_group_model}: {error}"
+        )
+        return [None] * len(joint_configs)
+    configurations: list[wb.models.KinematicConfiguration | None] = list(
+        response.kinematic_configurations or []
+    )
+    if len(configurations) != len(joint_configs):
+        carb.log_warn(
+            f"Kinematic configuration count {len(configurations)} does not match "
+            f"{len(joint_configs)} IK solutions for {motion_group_model}"
+        )
+        return [None] * len(joint_configs)
+    return configurations
+
+
+async def _resolve_description(
+    api_client: wb.ApiClient,
+    stream_config: MotionStreamConfiguration,
+    description: wb.models.MotionGroupDescription | None,
+) -> wb.models.MotionGroupDescription:
+    if description is not None:
+        return description
+    return await wb.MotionGroupApi(api_client).get_motion_group_description(
+        cell=stream_config.cell,
+        controller=stream_config.controller,
+        motion_group=stream_config.motion_group,
+    )
+
+
+def _joint_position_limits(
+    description: wb.models.MotionGroupDescription,
+) -> list | None:
+    operation_limits = getattr(description, "operation_limits", None)
+    joint_limits = operation_limits.auto_limits if operation_limits else None
+    return [joint.position for joint in joint_limits.joints] if joint_limits else None
+
+
+def _limit_pairs(joint_position_limits: list | None) -> list[tuple[float, float]]:
+    if not joint_position_limits:
+        return []
+    return [
+        (
+            limit.lower_limit if limit and limit.lower_limit is not None else 0.0,
+            limit.upper_limit if limit and limit.upper_limit is not None else 0.0,
+        )
+        for limit in joint_position_limits
+    ]
+
+
+def _nova_tcp_offset(tcp_offset: WSPose | None) -> wb.models.Pose | None:
+    # None means flange in the request; never call to_nova_pose() on a missing offset.
+    return tcp_offset.to_nova_pose() if tcp_offset is not None else None
+
+
 async def fetch_joint_configs_for_pose(
     stream_config: MotionStreamConfiguration,
     pose: WSPose,
-    tcp_offset: WSPose,
+    tcp_offset: WSPose | None,
     preferred_joint_values: list[float] | None = None,
     collision_setups: dict | None = None,
     description: wb.models.MotionGroupDescription | None = None,
@@ -127,18 +415,11 @@ async def fetch_joint_configs_for_pose(
 
     async with get_api_client_from_config(api_config) as api_client:
         try:
-            if description is None:
-                description = await wb.MotionGroupApi(
-                    api_client
-                ).get_motion_group_description(
-                    cell=stream_config.cell,
-                    controller=stream_config.controller,
-                    motion_group=stream_config.motion_group,
-                )
-
+            description = await _resolve_description(
+                api_client, stream_config, description
+            )
             # The description can be incomplete while the motion group is still
-            # being configured (e.g. motion_group_model is None) — IK can't run
-            # then. Fail clearly instead of crashing.
+            # being configured (motion_group_model is None); IK cannot run then.
             if not getattr(description, "motion_group_model", None):
                 carb.log_warn(
                     "IK skipped: motion group description not ready "
@@ -146,28 +427,16 @@ async def fetch_joint_configs_for_pose(
                 )
                 return InverseKinematicsResult()
 
-            operation_limits = getattr(description, "operation_limits", None)
-            joint_limits = operation_limits.auto_limits if operation_limits else None
-            joint_position_limits = (
-                [joint.position for joint in joint_limits.joints]
-                if joint_limits
-                else None
-            )
+            joint_position_limits = _joint_position_limits(description)
             effective_mounting = (
                 mounting_override
                 if mounting_override is not None
                 else description.mounting
             )
 
-            nova_pose = WSPose(
-                pose=base_pose_to_world(pose.pose, effective_mounting)
-            ).to_nova_pose()
-
-            # tcp_offset is optional in the request (None == flange); never call
-            # .to_nova_pose() on a missing offset.
-            nova_tcp_offset = (
-                tcp_offset.to_nova_pose() if tcp_offset is not None else None
-            )
+            world_pose = base_pose_to_world(pose.pose, effective_mounting)
+            nova_pose = WSPose(pose=world_pose).to_nova_pose()
+            nova_tcp_offset = _nova_tcp_offset(tcp_offset)
 
             # Without an explicit preference (e.g. no joint config picked yet for
             # this ghost pose), bias the IK solution toward the robot's current
@@ -183,7 +452,7 @@ async def fetch_joint_configs_for_pose(
                         motion_group=stream_config.motion_group,
                     )
                     reference_joint_position = list(current_state.joint_position)
-                except Exception as state_error:
+                except API_ERRORS as state_error:
                     carb.log_verbose(
                         f"Could not fetch current motion group state for IK "
                         f"reference: {state_error}"
@@ -202,7 +471,8 @@ async def fetch_joint_configs_for_pose(
                 f"IK request (cell={stream_config.cell}): {ik_request.to_dict()}"
             )
 
-            response = await wb.KinematicsApi(api_client).inverse_kinematics(
+            kinematics_api = wb.KinematicsApi(api_client)
+            response = await kinematics_api.inverse_kinematics(
                 cell=stream_config.cell,
                 inverse_kinematics_request=ik_request,
             )
@@ -235,7 +505,9 @@ async def fetch_joint_configs_for_pose(
                     seed[0] = base_angle
                     fallback_seeds.append(seed)
 
-                async def _retry_with_seed(seed: list[float]):
+                async def _retry_with_seed(
+                    seed: list[float],
+                ) -> wb_models.InverseKinematicsResponse:
                     return await wb.KinematicsApi(api_client).inverse_kinematics(
                         cell=stream_config.cell,
                         inverse_kinematics_request=wb.models.InverseKinematicsRequest(
@@ -276,10 +548,7 @@ async def fetch_joint_configs_for_pose(
                 stream_config.controller,
                 stream_config.motion_group,
             )
-            requested_pose = [
-                *ik_request.tcp_poses[0].position,
-                *ik_request.tcp_poses[0].orientation,
-            ]
+            requested_pose = list(world_pose)
             if joints:
                 _last_successful_pose[mg_key] = requested_pose
             elif diagnostics:
@@ -383,28 +652,23 @@ async def fetch_joint_configs_for_pose(
                             f"IK diagnostic (self-consistency check) failed: {self_check_error}"
                         )
 
-            per_joint_limits: list[tuple[float, float]] = (
-                [
-                    (
-                        limit.lower_limit
-                        if limit and limit.lower_limit is not None
-                        else 0.0,
-                        limit.upper_limit
-                        if limit and limit.upper_limit is not None
-                        else 0.0,
-                    )
-                    for limit in joint_position_limits
-                ]
-                if joint_position_limits
-                else []
+            configurations = await fetch_kinematic_configurations(
+                kinematics_api,
+                stream_config.cell,
+                description.motion_group_model,
+                joints,
             )
-        except Exception as error:
+        except REQUEST_ERRORS as error:
             carb.log_warn(f"IK fetch failed: {error}")
             return InverseKinematicsResult()
 
+    joints, configurations = sort_solutions_by_proximity(
+        joints, configurations, reference_joint_position
+    )
     return InverseKinematicsResult(
-        joint_configs=sort_joint_configs_by_proximity(joints, reference_joint_position),
-        joint_limits=per_joint_limits,
+        joint_configs=joints,
+        joint_limits=_limit_pairs(joint_position_limits),
+        kinematic_configurations=configurations,
     )
 
 
@@ -457,3 +721,110 @@ def build_collision_free_algorithm(
             max_step_size=step_size,
         )
     )
+
+
+def _feedback_names(failed_response: object) -> set[str]:
+    names: set[str] = set()
+    for feedback in getattr(failed_response, "feedbacks", None) or []:
+        error_feedback = getattr(feedback, "error_feedback", None)
+        actual = getattr(error_feedback, "actual_instance", error_feedback)
+        name = getattr(actual, "error_feedback_name", None)
+        if name:
+            names.add(_enum_value(name))
+    return names
+
+
+def _unwrap_configured_pose_inverse(
+    response: wb.models.ConfiguredPoseInverseResponse,
+) -> ConfiguredJointPositionResult:
+    actual = getattr(response.response, "actual_instance", response.response)
+    if isinstance(actual, list):
+        if actual and actual[0]:
+            return ConfiguredJointPositionResult(joint_position=list(actual[0]))
+        return ConfiguredJointPositionResult(failure="no joint position returned")
+    feedbacks = getattr(actual, "feedbacks", None) or []
+    failure = " | ".join(format_error_feedback(feedback) for feedback in feedbacks)
+    return ConfiguredJointPositionResult(failure=failure or "no solution")
+
+
+async def _configured_pose_inverse(
+    kinematics_api: wb.KinematicsApi,
+    cell: str,
+    request: wb.models.ConfiguredPoseInverseRequest,
+) -> tuple[ConfiguredJointPositionResult, set[str]]:
+    response = await kinematics_api.configured_pose_inverse(
+        cell=cell, configured_pose_inverse_request=request
+    )
+    actual = getattr(response.response, "actual_instance", response.response)
+    return _unwrap_configured_pose_inverse(response), _feedback_names(actual)
+
+
+async def resolve_configured_joint_position(
+    stream_config: MotionStreamConfiguration,
+    pose: WSPose,
+    tcp_offset: WSPose | None,
+    configuration: wb.models.KinematicConfiguration,
+    collision_setups: dict | None = None,
+    description: wb.models.MotionGroupDescription | None = None,
+    mounting_override: wb.models.Pose | None = None,
+) -> ConfiguredJointPositionResult:
+    """Joint position of *pose* in the requested kinematic configuration.
+
+    *pose* is relative to link_0 like every taught pose and is sent the way
+    ``fetch_joint_configs_for_pose`` sends it: moved into the frame the
+    mounting starts from, paired with that mounting. The stored turn windows
+    are tried first; when they cannot be met at this pose the branch alone is
+    requested so the robot still ends up in the chosen arm shape.
+    """
+    api_config = stream_config.get_api_configuration()
+
+    async with get_api_client_from_config(api_config) as api_client:
+        try:
+            description = await _resolve_description(
+                api_client, stream_config, description
+            )
+            if not getattr(description, "motion_group_model", None):
+                return ConfiguredJointPositionResult(
+                    failure="motion group description not ready"
+                )
+            kinematics_api = wb.KinematicsApi(api_client)
+            effective_mounting = (
+                mounting_override
+                if mounting_override is not None
+                else description.mounting
+            )
+            nova_pose = WSPose(
+                pose=base_pose_to_world(pose.pose, effective_mounting)
+            ).to_nova_pose()
+
+            def _request(
+                requested: wb.models.KinematicConfiguration,
+            ) -> wb.models.ConfiguredPoseInverseRequest:
+                return wb.models.ConfiguredPoseInverseRequest(
+                    motion_group_model=description.motion_group_model,
+                    tcp_poses=[
+                        wb.models.ConfiguredPose(
+                            pose=nova_pose,
+                            kinematic_configuration=requested,
+                        )
+                    ],
+                    tcp_offset=_nova_tcp_offset(tcp_offset),
+                    mounting=effective_mounting,
+                    joint_position_limits=_joint_position_limits(description),
+                    collision_setups=collision_setups,
+                )
+
+            result, feedback_names = await _configured_pose_inverse(
+                kinematics_api, stream_config.cell, _request(configuration)
+            )
+            if AXIS_RANGE_EXCEEDED in feedback_names and configuration.axis_ranges:
+                branch_only = wb.models.KinematicConfiguration(
+                    kinematic_branch=configuration.kinematic_branch
+                )
+                result, _ = await _configured_pose_inverse(
+                    kinematics_api, stream_config.cell, _request(branch_only)
+                )
+        except REQUEST_ERRORS as error:
+            carb.log_warn(f"Configured pose inverse failed: {error}")
+            return ConfiguredJointPositionResult(failure=str(error))
+    return result

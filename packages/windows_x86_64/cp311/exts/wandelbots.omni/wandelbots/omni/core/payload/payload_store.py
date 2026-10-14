@@ -66,7 +66,10 @@ async def load_payload(
     store_api: wb_v2.StoreObjectApi, cell: str, name: str
 ) -> wb_v2_models.Payload:
     raw = await store_api.get_object(cell=cell, key=payload_key(name))
-    return wb_v2_models.Payload.from_json(bytes(raw).decode("utf-8"))
+    payload = wb_v2_models.Payload.from_json(bytes(raw).decode("utf-8"))
+    if payload is None:
+        raise ValueError(f"The stored payload '{name}' is empty.")
+    return payload
 
 
 async def _resolve_cell(instance: NOVAInstance) -> str:

@@ -19,8 +19,8 @@ _WINDOW_MENU_ROOT = "Tools"
 
 @dataclass
 class MountingAssistantWindowSubscription:
-    mounting_assistant_window: MountingAssistantWindow = None
-    menu_subscriptions: list = None
+    mounting_assistant_window: MountingAssistantWindow | None = None
+    menu_subscriptions: list | None = None
 
     def __del__(self):
         if self.mounting_assistant_window:
@@ -40,8 +40,9 @@ def register_mounting_assistant_window() -> MountingAssistantWindowSubscription:
 
     def _is_visible(
         window_ref: Callable[[], MountingAssistantWindow | None] = weakref.ref(window),
-    ):
-        return window_ref().window.visible if window_ref() else False
+    ) -> bool:
+        current_window = window_ref()
+        return current_window.window.visible if current_window else False
 
     name = "Mounting Assistant"
     action_unique = f"{EXTENSION_ID}_Mounting Assistant_toggle"

@@ -11,7 +11,7 @@ from omni.kit.async_engine import run_coroutine
 from pxr import Sdf, Usd, UsdPhysics
 from wandelbots_api_client.v2.models.virtual_controller import VirtualController
 
-import wandelbots.usd as wb_schema  # type: ignore
+import wandelbots.usd as wb_schema
 from wandelbots.omni.manipulators import (
     MotionGroupConfiguration,
     get_motion_group_configuration_from_prim,
@@ -58,7 +58,8 @@ class ToolApiSchema(SchemaComponent):
         prim_path = prim.GetPath()
 
         def is_rigid_body_candidate(candidate: Usd.Prim) -> bool:
-            return candidate.HasAPI(UsdPhysics.RigidBodyAPI) and (
+            has_rigid_body_api: bool = candidate.HasAPI(UsdPhysics.RigidBodyAPI)
+            return has_rigid_body_api and (
                 candidate.GetPath() == prim_path
                 or candidate.GetPath().HasPrefix(prim_path)
             )
@@ -173,8 +174,10 @@ class GhostObjectApiSchema(SchemaComponent):
 
     @staticmethod
     async def _create_tcp_on_nova(
-        tcp_name: str, tcp_pose, motion_group_config: MotionGroupConfiguration
-    ):
+        tcp_name: str,
+        tcp_pose: list[float],
+        motion_group_config: MotionGroupConfiguration,
+    ) -> None:
         """Create TCP on NOVA controller"""
         # First, check if TCP name already exists
         existing_tcps = await GhostObjectApiSchema._get_existing_tcps(
@@ -211,7 +214,7 @@ class GhostObjectApiSchema(SchemaComponent):
             # if it is virtual, create VirtualControllerApi instance
             virtual_controller_api = wb_v2.VirtualControllerApi(api_client)
             # Call the add_virtual_controller_tcp method with all required arguments
-            result = await virtual_controller_api.add_virtual_controller_tcp(
+            await virtual_controller_api.add_virtual_controller_tcp(
                 cell=motion_group_config.motion_stream_configuration.cell,
                 controller=motion_group_config.motion_stream_configuration.controller,
                 motion_group=motion_group_config.motion_stream_configuration.motion_group,
@@ -220,20 +223,22 @@ class GhostObjectApiSchema(SchemaComponent):
                     name=tcp_name,
                     position=tcp_pose[:3],
                     orientation=tcp_pose[3:],
-                    orientation_type="ROTATION_VECTOR",
+                    orientation_type=wb_models.OrientationType.ROTATION_VECTOR,
                 ),
             )
             nm.post_notification(
                 f"TCP '{tcp_name}' was successfully created in NOVA.", duration=5.0
             )
-            return result
 
+    @staticmethod
     def can_create_ghost_object(payload: dict) -> bool:
         prim_list: list[Usd.Prim] = payload.get("prim_list", [])
         if len(prim_list) == 0 or len(prim_list) > 1:
             return False
-        return prim_list[0].HasAPI(wb_schema.ToolAPI)
+        has_tool_api: bool = prim_list[0].HasAPI(wb_schema.ToolAPI)
+        return has_tool_api
 
+    @staticmethod
     def can_create_tcp_prim_from_nova(payload: dict) -> bool:
         """Check if a Isaac Sim TCP Prim can be created from NOVA."""
         # selected prim must be a tool prim with ToolAPI
@@ -243,6 +248,7 @@ class GhostObjectApiSchema(SchemaComponent):
         tool_prim = SchemaUtils.find_parent_tool(prim_list[0])
         return tool_prim is not None and tool_prim.HasAPI(wb_schema.ToolAPI)
 
+    @staticmethod
     def can_create_nova_tcp_object(payload: dict) -> bool:
         """Check if a NOVA TCP can be created from the given payload."""
         prim_list: list[Usd.Prim] = payload.get("prim_list", [])
@@ -255,12 +261,15 @@ class GhostObjectApiSchema(SchemaComponent):
             return tool_prim is not None and tool_prim.HasAPI(wb_schema.ToolAPI)
         return GhostObjectUtils.is_ghost_object(prim_list[0])
 
+    @staticmethod
     def create_ghost_object_from_payload(payload: dict) -> bool:
         prim_list: list[Usd.Prim] = payload.get("prim_list", [])
         if len(prim_list) == 0 or len(prim_list) > 1:
             carb.log_warn("Cannot create a ghost object for multiple prims")
             return False
 
+        # The coroutine reports its own failures through the done callback, so
+        # this only says the request was started.
         run_coroutine(
             GhostObjectApiSchema.create_ghost_object_from_prim(prim_list[0])
         ).add_done_callback(
@@ -270,7 +279,9 @@ class GhostObjectApiSchema(SchemaComponent):
                 else None
             )
         )
+        return True
 
+    @staticmethod
     async def create_ghost_object_from_prim(tool_prim: Usd.Prim) -> bool:
         tcp_sources: list[TCPSource] = GhostObjectUtils.get_all_tcp_sources(tool_prim)
         if len(tcp_sources) == 0:
@@ -325,6 +336,7 @@ class GhostObjectApiSchema(SchemaComponent):
         )
         return True
 
+    @staticmethod
     async def create_nova_tcp_from_payload(payload: dict) -> bool:
         prim_list: list[Usd.Prim] = payload.get("prim_list", [])
         if len(prim_list) == 0:
@@ -337,9 +349,15 @@ class GhostObjectApiSchema(SchemaComponent):
         prim = prim_list[0]
         if TcpUtils.is_tcp(prim):
             return await GhostObjectApiSchema.create_nova_tcp_from_tcp_prim(prim)
-        elif GhostObjectUtils.is_ghost_object(prim):
+        if GhostObjectUtils.is_ghost_object(prim):
             return await GhostObjectApiSchema.create_tcp_from_ghost_object(prim)
+        nm.post_notification(
+            "Selected prim is neither a TCP nor a ghost object",
+            status=nm.NotificationStatus.WARNING,
+        )
+        return False
 
+    @staticmethod
     async def create_tcp_prim_from_nova(payload: dict) -> bool:
         """Create an Isaac Sim TCP prim from NOVA virtual controller TCPs."""
         prim_list: list[Usd.Prim] = payload.get("prim_list", [])
@@ -349,13 +367,21 @@ class GhostObjectApiSchema(SchemaComponent):
         motion_group_prim = SchemaUtils.find_tool_linked_motion_group(tool_prim)
         if motion_group_prim is None:
             nm.post_notification(
-                "Could not find linked motion group", nm.NotificationStatus.WARNING
+                "Could not find linked motion group",
+                status=nm.NotificationStatus.WARNING,
             )
             return False
 
         motion_group_config = get_motion_group_configuration_from_prim(
             motion_group_prim
         )
+        if motion_group_config is None:
+            nm.post_notification(
+                "Linked motion group has no NOVA configuration",
+                status=nm.NotificationStatus.WARNING,
+            )
+            return False
+
         # Fetch motion group description to get TCP objects
         async with get_api_client_from_config(
             motion_group_config.motion_stream_configuration.get_api_configuration()
@@ -370,13 +396,14 @@ class GhostObjectApiSchema(SchemaComponent):
             except Exception:
                 nm.post_notification(
                     "Failed to fetch motion group description. Check if you are connected to NOVA.",
-                    nm.NotificationStatus.WARNING,
+                    status=nm.NotificationStatus.WARNING,
                 )
                 return False
 
             if not motion_group_desc.tcps:
                 nm.post_notification(
-                    "No TCPs found in motion group", nm.NotificationStatus.INFO
+                    "No TCPs found in motion group",
+                    status=nm.NotificationStatus.INFO,
                 )
                 return False
 
@@ -391,14 +418,14 @@ class GhostObjectApiSchema(SchemaComponent):
 
     @staticmethod
     def _show_tcp_selection_dialog(
-        tcps: dict[str, wb_models.RobotTcpData], tool_prim: Usd.Prim
-    ):
+        tcps: dict[str, wb_models.TcpOffset], tool_prim: Usd.Prim
+    ) -> None:
         """Show dialog to let user select a TCP from the list using TcpSelector pattern."""
 
         # Create the model using imported TcpModel
-        tcp_model = TcpModel(tcps, select_first_tcp_fallback=True)
+        tcp_model = TcpModel(list(tcps), select_first_tcp_fallback=True)
 
-        def _on_tcp_selected(dialog: omni.kit.window.popup_dialog.FormDialog):
+        def _on_tcp_selected(dialog: omni.kit.window.popup_dialog.FormDialog) -> None:
             selected_tcp_id = tcp_model.selected_tcp
             if selected_tcp_id:
                 carb.log_info(f"Selected TCP ID: {selected_tcp_id}")
@@ -411,13 +438,13 @@ class GhostObjectApiSchema(SchemaComponent):
                 else:
                     nm.post_notification(
                         f"Selected TCP '{selected_tcp_id}' not found",
-                        nm.NotificationStatus.WARNING,
+                        status=nm.NotificationStatus.WARNING,
                     )
             else:
                 carb.log_warn("No TCP selected")
             dialog.destroy()
 
-        def _on_cancel(dialog: omni.kit.window.popup_dialog.FormDialog):
+        def _on_cancel(dialog: omni.kit.window.popup_dialog.FormDialog) -> None:
             carb.log_info("TCP selection cancelled by user")
             dialog.destroy()
 
@@ -443,21 +470,27 @@ class GhostObjectApiSchema(SchemaComponent):
 
     @staticmethod
     def _create_tcp_prim_from_nova_tcp(
-        selected_tcp: wb_models.RobotTcpData, tool_prim: Usd.Prim
-    ):
+        selected_tcp: wb_models.TcpOffset, tool_prim: Usd.Prim
+    ) -> None:
         """Create an Isaac Sim TCP prim from NOVA TCP data."""
-        carb.log_info(
-            f"TCP details - Position: {selected_tcp.pose.position}, Orientation: {selected_tcp.pose.orientation}"
-        )
+        position = selected_tcp.pose.position
+        orientation = selected_tcp.pose.orientation
+        carb.log_info(f"TCP details - Position: {position}, Orientation: {orientation}")
+
+        if position is None or orientation is None:
+            nm.post_notification(
+                f"TCP '{selected_tcp.name}' from NOVA has an incomplete pose",
+                duration=5.0,
+                status=nm.NotificationStatus.WARNING,
+            )
+            return
 
         # Create TCP prim as child of tool_prim (sanitize name for USD compatibility)
         sanitized_name = re.sub(r"[^0-9A-Za-z]+", "_", selected_tcp.name)
         tcp_prim = TcpUtils.create_tcp_prim(tool_prim, name=f"tcp_{sanitized_name}")
         # Set the pose using the TCP data from NOVA
         # Position and orientation are already in the correct format
-        tcp_pose = WSPose(
-            pose=selected_tcp.pose.position + selected_tcp.pose.orientation
-        )
+        tcp_pose = WSPose(pose=position + orientation)
         PrimUtils.set_prim_pose(tcp_prim.GetPrim().GetPath().pathString, tcp_pose)
 
         carb.log_info(f"Created TCP prim at {tcp_prim.GetPrim().GetPath()}")
@@ -467,14 +500,16 @@ class GhostObjectApiSchema(SchemaComponent):
             status=nm.NotificationStatus.INFO,
         )
 
+    @staticmethod
     async def create_nova_tcp_from_tcp_prim(tcp_prim: Usd.Prim) -> bool:
         """Create a NOVA TCP from the given payload."""
         flange_prim = SchemaUtils.get_flange_tcp_from_tool_tcp(tcp_prim)
         if flange_prim is None:
             nm.post_notification(
                 f"Could not find motion group flange tcp for tool tcp '{tcp_prim.GetPath().pathString}'",
-                nm.NotificationStatus.WARNING,
+                status=nm.NotificationStatus.WARNING,
             )
+            return False
 
         tcp_pose = PrimUtils.get_relative_prim_pose(  # Get relative pose between flange and tool TCP
             flange_prim.GetPath().pathString, tcp_prim.GetPath().pathString
@@ -487,12 +522,18 @@ class GhostObjectApiSchema(SchemaComponent):
         motion_group_config = get_motion_group_configuration_from_prim(
             motion_group_prim
         )  # Extract motion group properties
+        if motion_group_config is None:
+            nm.post_notification(
+                f"Could not find a NOVA configuration for tool tcp '{tcp_prim.GetPath().pathString}'",
+                status=nm.NotificationStatus.WARNING,
+            )
+            return False
 
         def _on_ok_clicked(
             dialog: omni.kit.window.popup_dialog.FormDialog,
-            tcp_pose,
-            motion_group_config,
-        ):
+            tcp_pose: list[float],
+            motion_group_config: MotionGroupConfiguration,
+        ) -> None:
             """Handler function to process the form data when user clicks OK"""
             tcp_name = dialog.get_value("name")
             carb.log_info(f"Creating NOVA TCP with name: {tcp_name}")
@@ -505,7 +546,9 @@ class GhostObjectApiSchema(SchemaComponent):
             )
             dialog.destroy()
 
-        def _on_cancel_clicked(dialog: omni.kit.window.popup_dialog.FormDialog):
+        def _on_cancel_clicked(
+            dialog: omni.kit.window.popup_dialog.FormDialog,
+        ) -> None:
             """Handler function when user cancels"""
             carb.log_warn("TCP creation cancelled by user")
             dialog.destroy()
@@ -535,6 +578,7 @@ class GhostObjectApiSchema(SchemaComponent):
 
         return True
 
+    @staticmethod
     async def create_tcp_from_ghost_object(ghost_object_prim: Usd.Prim) -> bool:
         """Create a NOVA TCP from the given payload."""
 
@@ -582,7 +626,7 @@ class GhostObjectApiSchema(SchemaComponent):
                 f"'{ghost_object_prim.GetPath().pathString}' has multiple source TCPs, using '{tcp_prim_paths[0]}'"
             )
 
-        await GhostObjectApiSchema.create_nova_tcp_from_tcp_prim(
+        return await GhostObjectApiSchema.create_nova_tcp_from_tcp_prim(
             ghost_object_prim.GetStage().GetPrimAtPath(tcp_prim_paths[0])
         )
 

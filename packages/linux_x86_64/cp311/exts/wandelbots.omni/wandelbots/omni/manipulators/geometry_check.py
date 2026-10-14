@@ -39,6 +39,7 @@ from wandelbots.omni.utils.math import (
     matrix_to_rotvec,
     quat_to_rotvec,
     rotvec_to_matrix,
+    to_vector3,
 )
 from wandelbots.omni.utils.prims import PrimUtils
 from wandelbots.omni.utils.scene import SceneUtils
@@ -56,10 +57,11 @@ FLANGE_ROTATION_TOLERANCE_DEGREES = 0.5
 _CONSEQUENCE = "Poses taught in the scene will not match the robot."
 
 #: Model summaries are a few numbers but cost a multi-megabyte download, and a
-#: model's geometry does not change while Isaac Sim runs. Keyed by (host, model)
-#: because the asset comes from the connected instance, so two hosts can serve
-#: different revisions under the same model name.
-_model_geometries: dict[tuple[str, str], "ModelGeometry | None"] = {}
+#: model's geometry does not change while Isaac Sim runs. Keyed by host and
+#: model because the asset comes from the connected instance, so two hosts can
+#: serve different revisions under the same model name, and by the scene's
+#: metres per unit, which the model's lengths are read in.
+_model_geometries: dict[tuple[str, str, float], "ModelGeometry | None"] = {}
 
 
 @dataclass(frozen=True)
@@ -97,13 +99,20 @@ class ModelGeometry:
     flange_frame: FlangeFrame | None
 
 
-def read_chain(stage: Usd.Stage, root_path: str) -> Chain | None:
+def read_chain(
+    stage: Usd.Stage, root_path: str, units_stage: Usd.Stage | None = None
+) -> Chain | None:
     """Summarise the arm rooted at *root_path*, or ``None`` if it has no joints.
 
-    Lengths are converted with the stage's own units, because the scene and the
-    downloaded model are separate stages that need not be authored at the same
-    scale, and the two chains are compared against each other.
+    Lengths are converted with the units of *units_stage*, which defaults to
+    *stage*. A downloaded model is read in the units of the scene it lands in:
+    the scene takes it in as a payload, and neither USD nor Kit rescales a
+    payload whose metersPerUnit differs, so the model's own value never takes
+    effect there. Some NOVA assets are authored in metres but do not author
+    metersPerUnit at all, so USD falls back to centimetres for them (RB-4307);
+    read in their own units they come out 100x short.
     """
+    units_stage = units_stage or stage
     root = stage.GetPrimAtPath(root_path)
     if not root or not root.IsValid():
         return None
@@ -114,8 +123,8 @@ def read_chain(stage: Usd.Stage, root_path: str) -> Chain | None:
         if prim.GetName() == "tcp_flange":
             for op in UsdGeom.Xformable(prim).GetOrderedXformOps():
                 if op.GetOpName() == "xformOp:translate":
-                    flange = tuple(
-                        SceneUtils.value_to_millimeters(float(value), stage)
+                    flange = to_vector3(
+                        SceneUtils.value_to_millimeters(float(value), units_stage)
                         for value in op.Get()
                     )
         if not (
@@ -130,8 +139,8 @@ def read_chain(stage: Usd.Stage, root_path: str) -> Chain | None:
             continue
         position = UsdPhysics.Joint(prim).GetLocalPos0Attr().Get()
         if position is not None:
-            pivots[int(suffix)] = tuple(
-                SceneUtils.value_to_millimeters(float(value), stage)
+            pivots[int(suffix)] = to_vector3(
+                SceneUtils.value_to_millimeters(float(value), units_stage)
                 for value in position
             )
 
@@ -140,13 +149,17 @@ def read_chain(stage: Usd.Stage, root_path: str) -> Chain | None:
     return Chain(pivots=tuple(pivots[index] for index in sorted(pivots)), flange=flange)
 
 
-def read_flange_frame(stage: Usd.Stage, root_path: str) -> FlangeFrame | None:
+def read_flange_frame(
+    stage: Usd.Stage, root_path: str, units_stage: Usd.Stage | None = None
+) -> FlangeFrame | None:
     """The flange frame authored under *root_path*, relative to that root.
 
     Read straight from the authored transforms rather than through
     ``PrimUtils``, so it also works on a model stage that is not the one Isaac
-    Sim has open, and so physics can never answer instead of USD.
+    Sim has open, and so physics can never answer instead of USD. Lengths are
+    in the units of *units_stage*, for the reason read_chain gives.
     """
+    units_stage = units_stage or stage
     root = stage.GetPrimAtPath(root_path)
     if not root or not root.IsValid():
         return None
@@ -169,11 +182,11 @@ def read_flange_frame(stage: Usd.Stage, root_path: str) -> FlangeFrame | None:
     quaternion = relative.ExtractRotation().GetQuaternion()
     real, (x, y, z) = quaternion.GetReal(), quaternion.GetImaginary()
     return FlangeFrame(
-        position_millimeters=tuple(
-            SceneUtils.value_to_millimeters(value, stage)
+        position_millimeters=to_vector3(
+            SceneUtils.value_to_millimeters(value, units_stage)
             for value in relative.ExtractTranslation()
         ),
-        rotation=tuple(quat_to_rotvec(x, y, z, real)),
+        rotation=to_vector3(quat_to_rotvec(x, y, z, real)),
     )
 
 
@@ -181,7 +194,7 @@ def flange_offset_millimeters(
     asset: FlangeFrame, kinematics: FlangeFrame
 ) -> tuple[float, float, float]:
     """Where the kinematics put the flange relative to where the asset does."""
-    return tuple(
+    return to_vector3(
         k - a
         for a, k in zip(asset.position_millimeters, kinematics.position_millimeters)
     )
@@ -202,7 +215,7 @@ def chain_offset_millimeters(scene: Chain, nova: Chain) -> tuple[float, float, f
     the last link is already its position from the base. That is the number a
     wrong variant moves, and it is what every pose downstream inherits.
     """
-    return tuple(n - s for s, n in zip(scene.flange, nova.flange))
+    return to_vector3(n - s for s, n in zip(scene.flange, nova.flange))
 
 
 def pivots_differ(scene: Chain, nova: Chain) -> bool:
@@ -288,10 +301,11 @@ class GeometryCheck:
 
 
 async def _nova_model_geometry(
-    api_client, host: str, model_name: str
+    api_client: wb_v2.ApiClient, host: str, model_name: str, scene_stage: Usd.Stage
 ) -> ModelGeometry | None:
-    """The model's authored geometry, downloaded once per host and model."""
-    cache_key = (host, model_name)
+    """The model's authored geometry in the scene's units, downloaded once per
+    host, model and scene unit."""
+    cache_key = (host, model_name, SceneUtils.get_stage_units(scene_stage))
     if cache_key in _model_geometries:
         return _model_geometries[cache_key]
 
@@ -308,10 +322,13 @@ async def _nova_model_geometry(
         stage = Usd.Stage.Open(path)
         if stage and stage.GetDefaultPrim():
             root_path = stage.GetDefaultPrim().GetPath().pathString
-            chain = read_chain(stage, root_path)
+            chain = read_chain(stage, root_path, units_stage=scene_stage)
             if chain is not None:
                 geometry = ModelGeometry(
-                    chain=chain, flange_frame=read_flange_frame(stage, root_path)
+                    chain=chain,
+                    flange_frame=read_flange_frame(
+                        stage, root_path, units_stage=scene_stage
+                    ),
                 )
     finally:
         os.unlink(path)
@@ -321,7 +338,7 @@ async def _nova_model_geometry(
 
 
 async def _nova_flange_frame(
-    api_client, cell: str, model_name: str, joint_count: int
+    api_client: wb_v2.ApiClient, cell: str, model_name: str, joint_count: int
 ) -> FlangeFrame | None:
     """Where NOVA's kinematics put the flange with every joint at zero.
 
@@ -343,9 +360,12 @@ async def _nova_flange_frame(
     poses = response.tcp_poses or []
     if not poses:
         return None
+    pose = poses[0]
+    if pose.position is None or pose.orientation is None:
+        return None
     return FlangeFrame(
-        position_millimeters=tuple(float(value) for value in poses[0].position),
-        rotation=tuple(float(value) for value in poses[0].orientation),
+        position_millimeters=to_vector3(float(value) for value in pose.position),
+        rotation=to_vector3(float(value) for value in pose.orientation),
     )
 
 
@@ -384,7 +404,9 @@ async def check_motion_group_geometry(
             model_name = description.motion_group_model
             if not model_name:
                 return None
-            model = await _nova_model_geometry(api_client, stream.host, model_name)
+            model = await _nova_model_geometry(
+                api_client, stream.host, model_name, prim.GetStage()
+            )
             if model is None:
                 return None
             kinematics_frame = await _nova_flange_frame(

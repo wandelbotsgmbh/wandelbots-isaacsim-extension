@@ -1,4 +1,4 @@
-import wandelbots.usd as wb_schema  # type: ignore
+import wandelbots.usd as wb_schema
 import carb
 from pxr import Sdf, Usd, UsdPhysics
 from .tcp_utils import TcpUtils
@@ -15,7 +15,7 @@ class SchemaUtils:
             return False
         if not prim.HasAPI(wb_schema.MotionGroupAPI):
             prim.ApplyAPI(wb_schema.MotionGroupAPI)
-        return prim.HasAPI(wb_schema.MotionGroupAPI)
+        return bool(prim.HasAPI(wb_schema.MotionGroupAPI))
 
     @staticmethod
     def find_motion_group_tcp(motion_group: Usd.Prim) -> Usd.Prim | None:

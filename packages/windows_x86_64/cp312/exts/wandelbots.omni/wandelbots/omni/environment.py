@@ -19,7 +19,7 @@ def find_env_file(start_path):
     return None
 
 
-def load_env() -> Config:
+def load_env() -> Config | None:
     start_path = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
     env_path = find_env_file(start_path)
 
@@ -30,7 +30,7 @@ def load_env() -> Config:
     return config
 
 
-def load_config(filename: str = None) -> dict:
+def load_config(filename: str | None = None) -> dict:
     if filename is None:
         return {}
 

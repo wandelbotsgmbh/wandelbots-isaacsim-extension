@@ -1,5 +1,5 @@
 import weakref
-from typing import Optional
+from typing import Any, Optional
 
 import carb
 import omni.ui as ui
@@ -25,7 +25,7 @@ class MotionGroupBoolModel(ui.SimpleBoolModel):
     control for an unbacked model, since writes are no-ops.
     """
 
-    def __init__(self, motion_group_prim_path: str, **kwargs):
+    def __init__(self, motion_group_prim_path: str, **kwargs: Any) -> None:
         self._stage = stage_utils.get_current_stage()
         self._motion_group_prim_path = motion_group_prim_path
         self._change_subscription = None
@@ -35,7 +35,7 @@ class MotionGroupBoolModel(ui.SimpleBoolModel):
         # such strings — from inside the USD watcher callback that would spam an
         # asyncio task exception on every stage change — so never subscribe to
         # or convert an invalid path.
-        self._is_backed = Sdf.Path.IsValidPathString(motion_group_prim_path)
+        self._is_backed: bool = Sdf.Path.IsValidPathString(motion_group_prim_path)
         if self._is_backed:
 
             def _on_motion_group_changed(path=None, weak_self=weakref.ref(self)):
@@ -55,8 +55,9 @@ class MotionGroupBoolModel(ui.SimpleBoolModel):
         super().__init__(self._get_prim_value(), **kwargs)
 
         def _value_changed_wrapper(
-            model: ui.AbstractValueModel, weak_self=weakref.ref(self)
-        ):
+            model: ui.AbstractValueModel,
+            weak_self: "weakref.ref[MotionGroupBoolModel]" = weakref.ref(self),
+        ) -> None:
             weak_self_instance = weak_self()
             if weak_self_instance:
                 weak_self_instance._set_prim_value(model.get_value_as_bool())
@@ -126,7 +127,7 @@ class MotionGroupBoolModel(ui.SimpleBoolModel):
         config = self.motion_group_configuration
         return self._read_value(config) if config else False
 
-    def _set_prim_value(self, value: bool):
+    def _set_prim_value(self, value: bool) -> None:
         config = self.motion_group_configuration
         if config is None:
             carb.log_warn(

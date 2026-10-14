@@ -7,6 +7,7 @@ import weakref
 from typing import Callable
 
 import carb
+import carb.events
 import omni.kit.notification_manager as nm
 import omni.ui as ui
 import omni.usd
@@ -17,7 +18,11 @@ from pxr import Sdf
 import wandelbots_api_client.v2 as wb_v2
 import wandelbots_api_client.v2.models as wb_v2_models
 
-from wandelbots.omni.manipulators import get_motion_group_service
+from wandelbots.omni.datatypes import WSPose
+from wandelbots.omni.manipulators import (
+    MotionGroupConfiguration,
+    get_motion_group_service,
+)
 from wandelbots.omni.ui.tool.planner_utils import PlanFailure
 from wandelbots.omni.ui.tool.trajectory_planner.cells import is_joint_config_editable
 from wandelbots.omni.ui.tool.trajectory_planner.events import TrajectoryPlannerEvents
@@ -88,7 +93,7 @@ class TrajectoryPlannerController:
         on_selection_changed: Callable[[PoseItem | None], None],
         rebuild_fn: Callable[[], None],
         update_poses_title_fn: Callable[[], None],
-        get_planning_pose: Callable[..., object],
+        get_planning_pose: Callable[..., WSPose],
     ) -> None:
         self._events = events
         self._pose_model = pose_model
@@ -269,7 +274,7 @@ class TrajectoryPlannerController:
         self.teardown_watchers()
         self._events.clear_all()
 
-    def _on_motion_group_changed(self, config) -> None:
+    def _on_motion_group_changed(self, config: MotionGroupConfiguration | None) -> None:
         self._recalculate_all_poses()
         self.refresh_tree_view()
         # Only discard cached IK / joint configs when the motion group actually
@@ -280,8 +285,7 @@ class TrajectoryPlannerController:
         self._last_motion_group_id = mg_id
         if identity_changed:
             for item in self._pose_model.items:
-                item.joint_configs = []
-                item.selected_config_idx = 0
+                item.clear_ik_solutions()
             # Switching to a different robot invalidates the old plan entirely.
             self._planner.invalidate(remove_visualization=True)
         self._preview.hide()
@@ -297,7 +301,7 @@ class TrajectoryPlannerController:
                 self._ik_manager.refresh_all_ik()
 
     @staticmethod
-    def _motion_group_identity(config) -> tuple | None:
+    def _motion_group_identity(config: MotionGroupConfiguration | None) -> tuple | None:
         """Stable identity for a motion group config (cell, controller, group)."""
         if not config:
             return None
@@ -427,7 +431,7 @@ class TrajectoryPlannerController:
         self._planner.invalidate()
         defer_call(self._rebuild_fn)
 
-    def _on_setting_changed(self, key: str, value) -> None:
+    def _on_setting_changed(self, key: str, value: object) -> None:
         if key == "live_update" and value:
             self._trigger_live_update()
         elif key == "overlay_color":
@@ -501,7 +505,9 @@ class TrajectoryPlannerController:
             if stage and item.selected_joint_config:
                 prim = stage.GetPrimAtPath(item.prim_path)
                 GhostObjectUtils.set_preferred_joint_values(
-                    prim, item.selected_joint_config
+                    prim,
+                    item.selected_joint_config,
+                    item.selected_kinematic_configuration,
                 )
         finally:
             self._persisting_metadata_paths.discard(item.prim_path)
@@ -541,8 +547,7 @@ class TrajectoryPlannerController:
         the visualization forces a real replan first.
         """
         for item in items:
-            item.joint_configs = []
-            item.selected_config_idx = 0
+            item.clear_ik_solutions()
             item.reachable = None
         self._planner.invalidate(remove_visualization=True)
         defer_call(self.refresh_tree_view)
@@ -593,7 +598,7 @@ class TrajectoryPlannerController:
             if self._settings.live_update:
                 self._trigger_live_update()
 
-        def _on_tcp_changed(tcp_name: str | None):
+        def _on_tcp_changed(tcp_name: str | None) -> None:
             item.tcp_name = tcp_name
             self._persist_pose_metadata(item)
             self._pose_model.notify_item_changed(item)
@@ -838,10 +843,12 @@ class TrajectoryPlannerController:
                     )
                 ):
                     planned = positions[indices[0]]
+                    # min() runs the key here, so the loop variables are still
+                    # the ones this iteration binds.
                     item.selected_config_idx = min(
                         range(len(item.joint_configs)),
-                        key=lambda k, p=planned, it=item: weighted_joint_distance(
-                            p, it.joint_configs[k]
+                        key=lambda k: weighted_joint_distance(
+                            planned, item.joint_configs[k]
                         ),
                     )
         else:
@@ -1066,7 +1073,11 @@ class TrajectoryPlannerController:
         # Refresh the previously and newly selected rows so the button moves.
         # Deferred so the rebuild happens after the TreeView has applied its own
         # selection highlight (rebuilding mid-selection-event drops the highlight).
-        def _refresh(ws=weakref.ref(self), prev=prev, current=current) -> None:
+        def _refresh(
+            ws: Callable[[], TrajectoryPlannerController | None] = weakref.ref(self),
+            prev: PoseItem | None = prev,
+            current: PoseItem | None = current,
+        ) -> None:
             self = ws()
             if self is None:
                 return
@@ -1076,7 +1087,7 @@ class TrajectoryPlannerController:
 
         defer_call(_refresh)
 
-    def _on_stage_event(self, event) -> None:
+    def _on_stage_event(self, event: carb.events.IEvent) -> None:
         if event.type != int(omni.usd.StageEventType.HIERARCHY_CHANGED):
             return
         self._check_deleted_prims()
@@ -1116,7 +1127,7 @@ class TrajectoryPlannerController:
             self._trigger_live_update()
 
     @staticmethod
-    def _pose_unchanged(old_pose, new_pose, tol: float = 1e-6) -> bool:
+    def _pose_unchanged(old_pose: WSPose, new_pose: WSPose, tol: float = 1e-6) -> bool:
         """True when *new_pose* is numerically the same as *old_pose*.
 
         Used to tell a genuine transform edit (must reset the joint-config
@@ -1157,8 +1168,7 @@ class TrajectoryPlannerController:
                     continue
                 item.update_pose(pose)
                 item.reachable = None
-                item.joint_configs = []
-                item.selected_config_idx = 0
+                item.clear_ik_solutions()
                 if item is self._selected_pose_item:
                     self._preview.hide()
                 self._pose_model.notify_item_changed(item)
@@ -1207,8 +1217,7 @@ class TrajectoryPlannerController:
                     # preference (like _refresh_pose()) so a Calculate IKs
                     # click before the debounced watcher runs can't read the
                     # stale attribute back off the prim and re-select it.
-                    item.joint_configs = []
-                    item.selected_config_idx = 0
+                    item.clear_ik_solutions()
                     self._clear_persisted_joint_config(item)
                     if item is self._selected_pose_item:
                         self._preview.hide()

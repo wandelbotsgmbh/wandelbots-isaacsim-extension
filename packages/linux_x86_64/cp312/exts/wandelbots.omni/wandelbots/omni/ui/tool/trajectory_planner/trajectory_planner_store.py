@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import overload
+
 import carb
 from pydantic import BaseModel, Field, field_validator
 
@@ -22,6 +24,14 @@ _BLENDING_POSITION_KEYS = {
     "joints_zone_percentage",
     "space",
 }
+
+
+@overload
+def migrate_blending_dict(d: dict) -> dict: ...
+
+
+@overload
+def migrate_blending_dict(d: None) -> None: ...
 
 
 def migrate_blending_dict(d: dict | None) -> dict | None:
@@ -45,6 +55,9 @@ class PoseConfig(BaseModel):
     selected_joint_config: list[float] | None = None
     joint_configs: list[list[float]] = Field(default_factory=list)
     selected_config_idx: int = 0
+    # Serialized NOVA KinematicConfiguration per entry of joint_configs (None = unknown).
+    kinematic_configurations: list[dict | None] = Field(default_factory=list)
+    selected_kinematic_configuration: dict | None = None
     is_ghost_object: bool = False
     tcp_name: str | None = None  # per-pose TCP override; falls back to skill tcp_name
     blending: dict | None = None  # serialized MotionCommandBlending.to_dict()

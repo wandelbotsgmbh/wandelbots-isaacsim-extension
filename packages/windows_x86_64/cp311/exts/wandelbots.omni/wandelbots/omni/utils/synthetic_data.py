@@ -34,16 +34,16 @@ class SyntheticDataUtils:
     def colorize_segmented_data(segmented_data: list) -> np.ndarray:
         color_dict = {}
         np.random.seed(33)
-        segmented_data = np.array(segmented_data)
-        for each in np.unique(segmented_data):
+        segmented_array = np.array(segmented_data)
+        for each in np.unique(segmented_array):
             color = list(np.random.choice(range(256), size=3))
             color_dict.update({each: color})
 
         out_image = np.zeros(
-            (segmented_data.shape[0], segmented_data.shape[1], 3), dtype=np.uint8
+            (segmented_array.shape[0], segmented_array.shape[1], 3), dtype=np.uint8
         )
         for key, value in color_dict.items():
-            out_image[np.where(segmented_data == key)] = value
+            out_image[np.where(segmented_array == key)] = value
 
         return out_image
 
@@ -97,10 +97,11 @@ class SyntheticDataUtils:
             local_to_world[3, :3] = [
                 SceneUtils.millimeters_to_stage_value(v) for v in local_to_world[3, :3]
             ]
+            x_min, y_min, z_min, x_max, y_max, z_max = (
+                SceneUtils.millimeters_to_stage_value(v) for v in bbox_data.bbox
+            )
             corners = project_box_corners(
-                bbox=tuple(
-                    SceneUtils.millimeters_to_stage_value(v) for v in bbox_data.bbox
-                ),
+                bbox=(x_min, y_min, z_min, x_max, y_max, z_max),
                 local_to_world=local_to_world,
                 view=view,
                 projection=projection,
@@ -113,7 +114,9 @@ class SyntheticDataUtils:
         return image
 
     @staticmethod
-    def colorize_2d_bounding_boxes(image: Image, bbox_2ds: BoundingBox2D) -> Image:
+    def colorize_2d_bounding_boxes(
+        image: Image, bbox_2ds: list[BoundingBox2D]
+    ) -> Image:
         draw = ImageDraw.Draw(image)
         for each in bbox_2ds:
             xmin, ymin, xmax, ymax = map(int, each.bbox)
@@ -151,7 +154,9 @@ class SyntheticDataUtils:
     CLASS_INSTANCE_NAME = "class"
 
     @staticmethod
-    def _deprecated_class_semantics(prim: Usd.Prim) -> list[tuple[str, object]]:
+    def _deprecated_class_semantics(
+        prim: Usd.Prim,
+    ) -> list[tuple[str, "Semantics.SemanticsAPI"]]:
         """(instance name, SemanticsAPI) of the prim's deprecated class tags.
 
         The deprecated schema stores the namespace in `semanticType`, so only
@@ -275,11 +280,12 @@ class SyntheticDataUtils:
         return np.linalg.inv(pose_to_matrix(pose.pose))
 
     @staticmethod
-    def transform_points(points3d, tfm) -> np.ndarray:
+    def transform_points(points3d: np.ndarray, tfm: np.ndarray) -> np.ndarray:
         points4d = np.hstack([points3d, np.ones((points3d.shape[0], 1))])
-        points4d = np.dot(points4d, tfm.T)
-        return points4d[:, :3]
+        transformed_points: np.ndarray = np.dot(points4d, tfm.T)
+        return transformed_points[:, :3]
 
     @staticmethod
-    def transform_normals(normals3d, tfm) -> np.ndarray:
-        return np.dot(normals3d, tfm[:3, :3].T)
+    def transform_normals(normals3d: np.ndarray, tfm: np.ndarray) -> np.ndarray:
+        transformed_normals: np.ndarray = np.dot(normals3d, tfm[:3, :3].T)
+        return transformed_normals

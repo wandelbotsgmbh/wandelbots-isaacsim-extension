@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import threading
-from typing import Callable
+from typing import Any, Callable
 
 
 class Signal:
@@ -27,7 +27,7 @@ class Signal:
         with self._lock:
             self._listeners.remove(fn)
 
-    def emit(self, *args, **kwargs) -> None:
+    def emit(self, *args: Any, **kwargs: Any) -> None:
         with self._lock:
             listeners = list(self._listeners)
         for fn in listeners:

@@ -8,10 +8,6 @@ import weakref
 from omni.kit.viewport.window import ViewportWindow
 import omni.ui as ui
 import omni.ui_scene as ui_scene
-from wandelbots.omni.core.collision.collision_export_service import (
-    get_collision_export_service,
-    get_motion_group_configuration_from_prim,
-)
 from wandelbots.omni.utils.api import (
     ApiConfiguration,
     describe_api_error,
@@ -22,11 +18,17 @@ from wandelbots.omni.ui.overlay.collision_world.utils import (
     get_overlay_color,
     set_overlay_color,
 )
-from wandelbots.omni.core.collision.utils import validate_setup_matches_motion_group
+from wandelbots.omni.core.collision import (
+    get_collision_export_service,
+    validate_setup_matches_motion_group,
+)
 from wandelbots.omni.usd.schema_utils import SchemaUtils
 from wandelbots.omni.utils.prims import PrimUtils, PrimPoseWatcher
 from wandelbots.omni.ui.overlay.overlay import ViewportOverlay
-from wandelbots.omni.manipulators import MotionStreamConfiguration
+from wandelbots.omni.manipulators import (
+    MotionStreamConfiguration,
+    get_motion_group_configuration_from_prim,
+)
 from wandelbots.omni.ui.overlay.manipulators import MotionGroupMesh
 from omni.kit.async_engine import run_coroutine
 from pxr import Usd
@@ -39,6 +41,8 @@ from wandelbots.omni.utils.math import nova_pose_to_scene_matrix
 from wandelbots.omni.utils.scene import SceneUtils
 import omni.ui.scene as sc
 from wandelbots.omni.ui.overlay.manipulators import (
+    collider_pose_values,
+    collider_shape_type,
     create_from_collider,
     ManipulatorMesh,
 )
@@ -62,7 +66,7 @@ def collider_transform(
     """Place one collider in the anchor's frame. Collider poses and vertices are
     in millimeters, so they are scaled to stage units."""
     unit_factor = 0.001 / stage_meters_per_unit
-    collider_pose = collider.pose.position + collider.pose.orientation
+    collider_pose = collider_pose_values(collider)
     return (
         anchor_transform
         * nova_pose_to_scene_matrix(collider_pose, stage_meters_per_unit)
@@ -88,7 +92,7 @@ def _build_collider_manipulators(
             # the overlay has no mesh for it.
             carb.log_verbose(
                 f"Collider {collider_id} of shape "
-                f"'{collider.shape.actual_instance.shape_type}' is not drawn"
+                f"'{collider_shape_type(collider)}' is not drawn"
             )
             continue
         manipulators[collider_id] = mesh_manipulator
@@ -183,8 +187,8 @@ class CollisionWorldOverlay(ViewportOverlay):
         def on_color_changed(
             value: carb.dictionary.Item,
             change_type: carb.settings.ChangeEventType,
-            weak_self=weakref.ref(self),
-        ):
+            weak_self: weakref.ref[CollisionWorldOverlay] = weakref.ref(self),
+        ) -> None:
             self_instance = weak_self()
             if not self_instance:
                 return
@@ -206,7 +210,7 @@ class CollisionWorldOverlay(ViewportOverlay):
             on_color_changed,
         )
 
-    def attach_to_viewport(self, viewport: ViewportWindow):
+    def attach_to_viewport(self, viewport: ViewportWindow) -> None:
         self._viewport = viewport
         if not self._viewport:
             carb.log_warn(
@@ -215,20 +219,26 @@ class CollisionWorldOverlay(ViewportOverlay):
             return
         carb.log_info(f"Overlay '{self.name}' attached to viewport.")
 
-        self._initialize_scene()
+        self._initialize_scene(viewport)
         run_coroutine(self.load_scene_models())
 
-    def _initialize_scene(self):
-        with self._viewport.get_frame(self.name):
+    def _initialize_scene(self, viewport: ViewportWindow) -> None:
+        with viewport.get_frame(self.name):
             self._view_frame = ui.Frame(content_clipping=False)
             with self._view_frame:
                 self._scene_view = ui_scene.SceneView()
                 with self._scene_view.scene:
                     pass
-        self._viewport.viewport_api.add_scene_view(self._scene_view)
+        viewport.viewport_api.add_scene_view(self._scene_view)
 
     async def load_scene_models(self):
         if self._selection is None:
+            return
+
+        # A selection can be set before the overlay is attached to a viewport,
+        # and there is nothing to draw into until then.
+        if self._scene_view is None:
+            carb.log_warn(f"Overlay '{self.name}' is not attached to a viewport yet.")
             return
 
         if not self._selection.base_prim:
@@ -273,14 +283,26 @@ class CollisionWorldOverlay(ViewportOverlay):
         # The prim's own MotionGroupAPI attributes may carry a stale host, so
         # only the robot's identity is taken from it and the calls go to the
         # instance the user selected.
-        motion_stream_configuration = get_motion_group_configuration_from_prim(
+        motion_group_configuration = get_motion_group_configuration_from_prim(
             self._selection.motion_group_prim
-        ).motion_stream_configuration
+        )
+        if motion_group_configuration is None:
+            carb.log_warn(
+                f"Motion group at {self._selection.motion_group_prim.GetPath()} has no "
+                "configuration, so the tool and link chain are not tracked."
+            )
+            return
+        motion_stream_configuration = (
+            motion_group_configuration.motion_stream_configuration
+        )
 
         api_client_config = self._selection.api_configuration
         cell = self._selection.cell
 
-        async def _pose_changed_fn(pose: Pose, weak_self=weakref.ref(self)):
+        async def _pose_changed_fn(
+            pose: Pose,
+            weak_self: weakref.ref[CollisionWorldOverlay] = weakref.ref(self),
+        ) -> None:
             if weak_self() is None:
                 return
 
@@ -310,7 +332,7 @@ class CollisionWorldOverlay(ViewportOverlay):
 
             _position_collider_manipulators(
                 tool_manipulators,
-                collision_setup.tool,
+                collision_setup.tool or {},
                 anchor_transform,
                 stage_meters_per_unit,
             )
@@ -334,7 +356,7 @@ class CollisionWorldOverlay(ViewportOverlay):
         collision_setup_name: str,
         base_prim: Usd.Prim,
         motion_group_prim: Usd.Prim | None,
-    ):
+    ) -> None:
         if collision_setup_name in self._collision_setups:
             carb.log_info(f"Refreshing collision setup '{collision_setup_name}'")
 
@@ -342,9 +364,8 @@ class CollisionWorldOverlay(ViewportOverlay):
         if collision_setup is None:
             return
 
-        carb.log_info(
-            f"Loaded collision setup with: {len(collision_setup.colliders.keys())} colliders"
-        )
+        colliders = collision_setup.colliders or {}
+        carb.log_info(f"Loaded collision setup with: {len(colliders)} colliders")
 
         if motion_group_prim is not None and motion_group_prim.IsValid():
             self._warn_on_motion_group_mismatch(
@@ -361,7 +382,7 @@ class CollisionWorldOverlay(ViewportOverlay):
             stage_meters_per_unit,
         )
         collider_manipulators = _build_collider_manipulators(
-            collision_setup.colliders,
+            colliders,
             base_prim_transform,
             stage_meters_per_unit,
             color_utils.hex_to_float_array(self.overlay_color),
@@ -392,6 +413,10 @@ class CollisionWorldOverlay(ViewportOverlay):
     ) -> wb.models.CollisionSetup | None:
         """Read the setup from NOVA, bypassing the cache: an explicit load must
         reflect what is stored right now, not a copy from an earlier session."""
+        # The selection names the instance and cell to read from; clearing it
+        # while a load is in flight leaves nothing to fetch.
+        if self._selection is None:
+            return None
         collision_setup = (
             await get_collision_export_service().get_collision_setup_by_cell(
                 cell=self._selection.cell,
@@ -475,6 +500,9 @@ class CollisionWorldOverlay(ViewportOverlay):
         """Build the robot's link chain. Non-fatal: it is an enhancement on top
         of the static colliders, so a robot that cannot be reached must not keep
         the rest of the setup from rendering."""
+        # The selection names the instance and cell the chain is fetched from.
+        if self._selection is None:
+            return None
         configuration = get_motion_group_configuration_from_prim(motion_group_prim)
         stream = configuration.motion_stream_configuration if configuration else None
         if stream is None or not (stream.controller and stream.motion_group):
@@ -542,7 +570,7 @@ class CollisionWorldOverlay(ViewportOverlay):
             if collision_setups.link_chain_manipulator:
                 collision_setups.link_chain_manipulator.visible = False
 
-    def _on_stage_event(self, event: carb.events.IEvent):
+    def _on_stage_event(self, event: carb.events.IEvent) -> None:
         if event.type in (
             int(omni.usd.StageEventType.CLOSED),
             int(omni.usd.StageEventType.OPENED),
@@ -554,7 +582,7 @@ class CollisionWorldOverlay(ViewportOverlay):
         return get_overlay_color()
 
     @overlay_color.setter
-    def overlay_color(self, value: str):
+    def overlay_color(self, value: str) -> None:
         set_overlay_color(value)
 
     @property
@@ -562,7 +590,7 @@ class CollisionWorldOverlay(ViewportOverlay):
         return self._selection
 
     @selection.setter
-    def selection(self, value: CollisionSetupSelection | None):
+    def selection(self, value: CollisionSetupSelection | None) -> None:
         self._selection = value
         if value is None:
             self._collision_setups.clear()

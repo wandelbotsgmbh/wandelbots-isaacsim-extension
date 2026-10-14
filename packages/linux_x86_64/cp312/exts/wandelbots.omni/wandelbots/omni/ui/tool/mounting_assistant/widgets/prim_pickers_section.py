@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Callable
 
 import omni.ui as ui
 
@@ -26,8 +26,8 @@ class PrimPickersSection:
         on_motion_group_picked: Callable[["Usd.Prim | None"], None],
         on_center_picked: Callable[["Usd.Prim | None"], None],
         on_targets_picked: Callable[[list["Usd.Prim"]], None],
-        motion_group_filter_fn: Optional[Callable[["Usd.Prim"], bool]] = None,
-        pose_filter_fn: Optional[Callable[["Usd.Prim"], bool]] = None,
+        motion_group_filter_fn: Callable[["Usd.Prim"], bool] = lambda _: True,
+        pose_filter_fn: Callable[["Usd.Prim"], bool] = lambda _: True,
     ) -> None:
         self._target_prim_list_row: ui.HStack | None = None
         self._target_prim_list_frame: ui.Frame | None = None

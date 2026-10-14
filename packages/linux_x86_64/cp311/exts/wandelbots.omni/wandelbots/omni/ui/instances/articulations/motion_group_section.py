@@ -1,5 +1,5 @@
 import weakref
-from typing import Callable, Optional
+from typing import Any, Callable, Mapping, Optional
 
 import carb
 import omni.kit.notification_manager as nm
@@ -34,6 +34,7 @@ from wandelbots.omni.ui.instances.articulations.virtual_controller_service impor
     notify_warning,
     resolve_robot_configuration,
 )
+from wandelbots.omni.ui.utils import weak_cb
 from wandelbots.omni.ui.widgets import CollapsibleSection
 from wandelbots.omni.ui.widgets.progress_status_bar import ProgressStatusBar
 from wandelbots.omni.ui.wb_theme import (
@@ -45,6 +46,29 @@ from wandelbots.omni.ui.wb_theme import (
 from wandelbots.omni.ui.widgets.switch import Switch, WARNING_SWITCH_STYLE
 from wandelbots.omni.ui.widgets.type_icon import TypeIcon
 from wandelbots.omni.utils.locations import join_location, parent_location
+
+
+def event_targets_motion_group(
+    payload: Mapping[str, object],
+    host: str,
+    cell: str,
+    controller: str,
+    motion_group: str,
+) -> bool:
+    """Whether a MOTION_GROUP_CONNECTION_CHANGED payload is about this motion group.
+
+    Identity is cell + controller + motion group, the key
+    find_connected_motion_group_by looks a connection up by. The motion-group
+    name alone repeats across cells - NOVA numbers them per controller - so
+    matching on it refreshes every same-named row on the instance, which is the
+    opposite of keeping the list standing while one row connects.
+    """
+    return (
+        payload.get("host", "") == host
+        and payload.get("cell", "") == cell
+        and payload.get("controller", "") == controller
+        and payload.get("motion_group", "") == motion_group
+    )
 
 
 class MotionGroupSection(ui.VStack):
@@ -62,8 +86,9 @@ class MotionGroupSection(ui.VStack):
         controller: NOVAControllerData,
         motion_group: NOVAMotionGroupData,
         on_connection_changed: Optional[Callable] = None,
-        **kwargs,
-    ):
+        on_row_changed: Optional[Callable] = None,
+        **kwargs: Any,
+    ) -> None:
         kwargs.setdefault("height", 0)
         super().__init__(**kwargs)
 
@@ -72,6 +97,9 @@ class MotionGroupSection(ui.VStack):
         self._controller = controller
         self._motion_group = motion_group
         self._on_connection_changed = on_connection_changed
+        # Raised instead of _on_connection_changed when only this row's state
+        # changed, so the list around it is left standing.
+        self._on_row_changed = on_row_changed
         self._connect_btn_container: Optional[ui.VStack] = None
         self._download_btn_container: Optional[ui.VStack] = None
         self._switch_container: Optional[ui.VStack] = None
@@ -146,18 +174,22 @@ class MotionGroupSection(ui.VStack):
         self._progress_container = None
         self._progress = None
 
+        def build_leading(section: CollapsibleSection) -> None:
+            self._build_type_icon()
+
+        def build_header(section: CollapsibleSection) -> None:
+            self._build_header(
+                prim_path, connect_fn, matched, foreign_host, controller_missing
+            )
+
         with self:
             self._section = CollapsibleSection(
                 title=title,
                 collapsed=True,
                 title_color=NOVAColor.TEXT_PRIMARY_CONTRAST,
-                build_leading_fn=lambda sec, _self=self: _self._build_type_icon(),
-                build_header_fn=lambda sec, _prim=prim_path, _fn=connect_fn, _matched=matched, _foreign=foreign_host, _missing=controller_missing, _self=self: (
-                    _self._build_header(_prim, _fn, _matched, _foreign, _missing)
-                ),
-                on_collapsed_changed=lambda collapsed, _self=self: (
-                    _self._on_collapsed_changed(collapsed)
-                ),
+                build_leading_fn=build_leading,
+                build_header_fn=build_header,
+                on_collapsed_changed=weak_cb(self, "_on_collapsed_changed"),
             )
             with self._section.body:
                 # Breathing room between the section header and the first
@@ -180,7 +212,7 @@ class MotionGroupSection(ui.VStack):
             self._instance, self._motion_group.motion_group_model_name
         )
 
-    def _on_geometry_mismatch(self, message: str):
+    def _on_geometry_mismatch(self, message: str) -> None:
         """Mark the section itself, which is collapsed until someone opens it."""
         if self._type_icon is not None:
             self._type_icon.show_warning(message)
@@ -192,7 +224,7 @@ class MotionGroupSection(ui.VStack):
         matched_prim: Optional[str] = None,
         foreign_host: str = "",
         controller_missing: bool = False,
-    ):
+    ) -> None:
         if connect_fn:
             self._connect_btn_container = ui.VStack(width=0)
             with self._connect_btn_container:
@@ -328,7 +360,7 @@ class MotionGroupSection(ui.VStack):
                 ui.Spacer(width=10)
         ui.Spacer(height=8)
 
-    def _set_creating(self, creating: bool):
+    def _set_creating(self, creating: bool) -> None:
         if self._create_button is not None:
             self._create_button.enabled = not creating
             self._create_button.text = (
@@ -344,7 +376,7 @@ class MotionGroupSection(ui.VStack):
         else:
             self._progress.hide()
 
-    def _on_create_progress(self, value: float, text: str):
+    def _on_create_progress(self, value: float, text: str) -> None:
         if self._progress is None:
             return
         self._progress.update(value)
@@ -410,7 +442,7 @@ class MotionGroupSection(ui.VStack):
             return self._controller.cell_name
         return cell_names[0] if cell_names else None
 
-    def _on_collapsed_changed(self, collapsed: bool):
+    def _on_collapsed_changed(self, collapsed: bool) -> None:
         if self._connect_btn_container:
             self._connect_btn_container.visible = collapsed
         if self._download_btn_container:
@@ -423,12 +455,24 @@ class MotionGroupSection(ui.VStack):
     def _on_download_robot(self):
         model_name = self._motion_group.motion_group_model_name
 
-        def _on_apply(filename: str, path: str, weak_self=weakref.proxy(self)) -> None:
+        def _on_apply(
+            filename: str,
+            path: str,
+            weak_self: "weakref.CallableProxyType[MotionGroupSection]" = weakref.proxy(
+                self
+            ),
+        ) -> None:
             weak_self._file_picker.hide()
             download_path = join_location(path, filename) if filename else path
             run_coroutine(weak_self._download_robot_async(download_path))
 
-        def _on_cancel(filename: str, path: str, weak_self=weakref.proxy(self)) -> None:
+        def _on_cancel(
+            filename: str,
+            path: str,
+            weak_self: "weakref.CallableProxyType[MotionGroupSection]" = weakref.proxy(
+                self
+            ),
+        ) -> None:
             weak_self._file_picker.hide()
 
         # URL-aware; a plain "://" check mishandles ``file:`` urls.
@@ -446,7 +490,7 @@ class MotionGroupSection(ui.VStack):
         CollapsibleSection.clear_hover_state()
         self._file_picker.show(default_dir)
 
-    async def _download_robot_async(self, download_path: str):
+    async def _download_robot_async(self, download_path: str) -> None:
         prim_path = await download_and_add_robot(
             self._instance,
             self._motion_group.motion_group_model_name,
@@ -463,12 +507,14 @@ class MotionGroupSection(ui.VStack):
 
     def _on_global_connection_changed(self, payload):
         """Rebuild this section when the event affects it."""
-        event_host = payload.get("host", "")
         event_prim = payload.get("prim_path", "")
-        event_mg = payload.get("motion_group", "")
 
-        is_this_section = (
-            event_host == self._instance.host and event_mg == self._motion_group.name
+        is_this_section = event_targets_motion_group(
+            payload,
+            host=self._instance.host,
+            cell=self._controller.cell_name,
+            controller=self._controller.name,
+            motion_group=self._motion_group.name,
         )
         prim_was_stolen = (
             self._referenced_prim_path
@@ -542,7 +588,15 @@ class MotionGroupSection(ui.VStack):
                     )
                     self_ref.rebuild()
                     return
-                if self_ref._on_connection_changed:
+                # Connecting an existing motion group does not add or remove a
+                # section, so nothing above this row has to be rebuilt. This row
+                # redraws itself from the MOTION_GROUP_CONNECTION_CHANGED event
+                # the service publishes before this callback runs; rebuilding the
+                # instance on top of that replaced the row mid-click and left the
+                # list flickering while the next Connect was being aimed at.
+                if self_ref._on_row_changed:
+                    self_ref._on_row_changed()
+                elif self_ref._on_connection_changed:
                     self_ref._on_connection_changed()
 
             # No use_external_joint_stream: a prim that is already configured,

@@ -1,6 +1,6 @@
 import asyncio
 import weakref
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import carb
 import omni.kit.notification_manager as nm
@@ -25,7 +25,7 @@ class ExternalJointStreamCheckbox(ui.HStack):
     def __init__(
         self,
         motion_group_config: MotionGroupConfiguration,
-        **kwargs,
+        **kwargs: Any,
     ):
         kwargs.setdefault("height", 26)
         super().__init__(**kwargs)
@@ -79,8 +79,11 @@ class ExternalJointStreamCheckbox(ui.HStack):
 
             # weakref: the model outlives this widget when the row is rebuilt.
             def _on_changed(
-                model: "ExternalJointStreamModel", weak_self=weakref.ref(self)
-            ):
+                model: "ExternalJointStreamModel",
+                weak_self: "weakref.ref[ExternalJointStreamCheckbox]" = weakref.ref(
+                    self
+                ),
+            ) -> None:
                 widget = weak_self()
                 if widget is None or widget._reverting:
                     return
@@ -94,16 +97,21 @@ class ExternalJointStreamCheckbox(ui.HStack):
 
     async def _apply_change(
         self, prim_path: str, model: "ExternalJointStreamModel", requested: bool
-    ):
+    ) -> None:
         """Push the new flag to the motion group service, reverting on failure.
 
         The service raises when its connection revalidation fails; without this
         the checkbox kept showing a state that was never applied.
         """
         try:
+            stream_configuration = model.motion_stream_configuration
+            if stream_configuration is None:
+                raise ValueError(
+                    f"{prim_path} carries no motion group configuration to update"
+                )
             await get_motion_group_service().update_motion_group_stream_configuration(
                 motion_group_prim_path=prim_path,
-                motion_stream_configuration=model.motion_stream_configuration,
+                motion_stream_configuration=stream_configuration,
             )
         except asyncio.CancelledError:
             raise
@@ -125,4 +133,5 @@ class ExternalJointStreamCheckbox(ui.HStack):
 
     @property
     def use_external_joint_stream(self) -> bool:
-        return self._model.get_value_as_bool()
+        value: bool = self._model.get_value_as_bool()
+        return value

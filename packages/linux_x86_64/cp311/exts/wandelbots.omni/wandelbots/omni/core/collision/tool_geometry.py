@@ -78,9 +78,10 @@ def resolve_meters_per_unit(tool_stage: Usd.Stage) -> float:
     centimeters when a stage authors nothing, which is essentially never what
     a hand-authored gripper asset means, so only an authored value is honored.
     """
-    if UsdGeom.StageHasAuthoredMetersPerUnit(tool_stage):
-        return UsdGeom.GetStageMetersPerUnit(tool_stage)
-    return 1.0
+    if not UsdGeom.StageHasAuthoredMetersPerUnit(tool_stage):
+        return 1.0
+    meters_per_unit: float = UsdGeom.GetStageMetersPerUnit(tool_stage)
+    return meters_per_unit
 
 
 def _relative_to_root(

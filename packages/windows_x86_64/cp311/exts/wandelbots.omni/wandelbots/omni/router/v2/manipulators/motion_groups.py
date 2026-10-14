@@ -142,13 +142,12 @@ async def list_motion_groups(
     """
     Fetches all the motion_groups configured in the scene
     """
-    return dict(
-        (
-            prim_path,
-            motion_group_service.get_motion_group_configuration(prim_path),
-        )
-        for prim_path in motion_group_service.get_all_motion_group_prim_paths()
-    )
+    configurations: dict[str, MotionGroupConfiguration] = {}
+    for prim_path in motion_group_service.get_all_motion_group_prim_paths():
+        configuration = motion_group_service.get_motion_group_configuration(prim_path)
+        if configuration is not None:
+            configurations[prim_path] = configuration
+    return configurations
 
 
 @motion_groups_router.get(
@@ -163,7 +162,13 @@ async def get_motion_group(
     """
     Get the configuration of a motion_group
     """
-    return motion_group_service.get_motion_group_configuration(prim_path)
+    configuration = motion_group_service.get_motion_group_configuration(prim_path)
+    if configuration is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Motion-Group for prim_path='{prim_path}' not found",
+        )
+    return configuration
 
 
 @motion_groups_router.delete(

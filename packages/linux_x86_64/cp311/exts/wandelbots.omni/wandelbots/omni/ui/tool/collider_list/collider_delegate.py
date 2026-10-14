@@ -103,7 +103,7 @@ class ColliderDelegate(ui.AbstractItemDelegate):
     # Cell builders
     # ------------------------------------------------------------------
 
-    def _build_checkbox_cell(self, item: ColliderItem):
+    def _build_checkbox_cell(self, item: ColliderItem) -> None:
         """Column 0 — enable/disable checkbox."""
         with ui.VStack(width=30):
             ui.Spacer()
@@ -130,7 +130,7 @@ class ColliderDelegate(ui.AbstractItemDelegate):
                 ui.Spacer(width=6)
             ui.Spacer()
 
-    def _build_path_cell(self, item: ColliderItem):
+    def _build_path_cell(self, item: ColliderItem) -> None:
         """Column 1 — full prim path."""
         ui.Spacer(width=4)
         ui.Label(
@@ -147,7 +147,7 @@ class ColliderDelegate(ui.AbstractItemDelegate):
         )
         ui.Spacer(width=4)
 
-    def _build_type_cell(self, item: ColliderItem):
+    def _build_type_cell(self, item: ColliderItem) -> None:
         """Column 2 — collider type dropdown (mesh) or static label (native shape)."""
         ui.Spacer(width=4)
         if item.is_native_shape:
@@ -194,7 +194,7 @@ class ColliderDelegate(ui.AbstractItemDelegate):
             self._widgets.append(combo)
         ui.Spacer(width=4)
 
-    def _build_info_cell(self, item: ColliderItem):
+    def _build_info_cell(self, item: ColliderItem) -> None:
         """Column 3 — collider vertex count."""
         ui.Spacer(width=4)
         ui.Label(
@@ -207,7 +207,7 @@ class ColliderDelegate(ui.AbstractItemDelegate):
         )
         ui.Spacer(width=4)
 
-    def _build_delete_cell(self, item: ColliderItem):
+    def _build_delete_cell(self, item: ColliderItem) -> None:
         """Column 4 — remove collider button."""
         ui.Spacer(width=2)
         ui.Button(

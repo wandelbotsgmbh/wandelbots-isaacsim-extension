@@ -5,7 +5,7 @@ import pydantic
 from isaacsim.core.prims import SingleArticulation
 from pxr import Sdf, Usd
 
-import wandelbots.usd as wb_schema  # type: ignore
+import wandelbots.usd as wb_schema
 from wandelbots.omni.manipulators.motion_stream_configuration import (
     MotionStreamConfiguration,
 )
@@ -32,7 +32,7 @@ class MotionGroupConfiguration(pydantic.BaseModel):
         deprecated=True,
     )
     prim_path: str = pydantic.Field(
-        example="/World/universalrobots_ur10e",
+        json_schema_extra={"example": "/World/universalrobots_ur10e"},
         description="Path to motion-group prim with ArticulationRootApi",
     )
     enabled: bool = pydantic.Field(
@@ -169,7 +169,7 @@ class MotionGroup:
             self._stage.GetPrimAtPath(Sdf.Path(self._configuration.prim_path))
         )
 
-    def _validate(self, stage: Usd.Stage):
+    def _validate(self, stage: Usd.Stage) -> None:
         if not stage.GetPrimAtPath(Sdf.Path(self._configuration.prim_path)).IsValid():
             raise ValueError(
                 f"Given {self._configuration.prim_path} is not a valid prim path in the stage"
@@ -181,6 +181,8 @@ async def get_motion_group_dhparameters_from_prim(
 ) -> list[DHParameter]:
     try:
         motion_group_configuration = get_motion_group_configuration_from_prim(prim)
+        if motion_group_configuration is None:
+            raise ValueError(f"{prim.GetPath()} carries no motion group configuration")
         stream_config = motion_group_configuration.motion_stream_configuration
 
         async with get_api_client_from_config(
@@ -200,7 +202,9 @@ async def get_motion_group_dhparameters_from_prim(
                 motion_group_model=motion_group_description.motion_group_model,
             )
 
-            return motion_group_kinematics.dh_parameters
+            # A kinematic model may come back without them, and every caller
+            # here iterates the result.
+            return motion_group_kinematics.dh_parameters or []
     except Exception as ex:
         carb.log_error(f"Failed to get motion group kinetmatics: {ex}")
         return []
@@ -241,4 +245,4 @@ def get_motion_group_configuration_from_prim(
 
 def is_prim_motion_group(prim: Usd.Prim) -> bool:
     """Check if the given prim is a motion group."""
-    return prim.HasAPI(wb_schema.MotionGroupAPI)
+    return bool(prim.HasAPI(wb_schema.MotionGroupAPI))

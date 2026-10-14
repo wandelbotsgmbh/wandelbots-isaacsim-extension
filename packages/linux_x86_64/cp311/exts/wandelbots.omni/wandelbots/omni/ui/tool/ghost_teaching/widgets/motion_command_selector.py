@@ -2,12 +2,10 @@ import omni.ui as ui
 
 
 class MotionCommandItem(ui.AbstractItem):
-    def __init__(self, motion_command: str, display_name: str = None):
+    def __init__(self, motion_command: str, display_name: str | None = None):
         super().__init__()
         self.motion_command = motion_command
-        self.display_name = display_name
-        if self.display_name is None:
-            self.display_name = motion_command
+        self.display_name = display_name if display_name is not None else motion_command
         self.model = ui.SimpleStringModel(self.display_name)
 
 
@@ -15,7 +13,7 @@ class MotionCommandsModel(ui.AbstractItemModel):
     def __init__(
         self,
         selected_motion_command: str | None,
-        motion_commands: list[(str, str)],
+        motion_commands: list[tuple[str, str]],
     ):
         super().__init__()
 
@@ -41,12 +39,14 @@ class MotionCommandsModel(ui.AbstractItemModel):
     def get_item_children(self, item):
         return self._items
 
-    def get_item_value_model(self, item: MotionCommandItem, column_id):
+    def get_item_value_model(
+        self, item: MotionCommandItem | None, column_id: int
+    ) -> ui.AbstractValueModel:
         if not item:
             return self._current_index
         return item.model
 
-    def select_motion_command(self, motion_command: str):
+    def select_motion_command(self, motion_command: str) -> None:
         for index, item in enumerate(self._items):
             if item.motion_command == motion_command:
                 self._current_index.set_value(index)
@@ -54,8 +54,7 @@ class MotionCommandsModel(ui.AbstractItemModel):
 
     @property
     def selected_motion_command(self) -> str | None:
-        if self._current_index.as_int < 0 or self._current_index.as_int >= len(
-            self._items
-        ):
+        selected_index: int = self._current_index.as_int
+        if selected_index < 0 or selected_index >= len(self._items):
             return None
-        return self._items[self._current_index.as_int].motion_command
+        return self._items[selected_index].motion_command

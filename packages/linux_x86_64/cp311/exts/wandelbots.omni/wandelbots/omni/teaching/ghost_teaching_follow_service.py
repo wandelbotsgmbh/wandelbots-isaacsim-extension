@@ -39,7 +39,7 @@ class GhostTeachingFollowService:
         self._pending_follow = False
         self._usd_watcher = None
         self._update_subscription = None
-        self._follow_task = None
+        self._follow_task: asyncio.Task | None = None
         self._stop_event = asyncio.Event()
 
     @property
@@ -127,7 +127,7 @@ class GhostTeachingFollowService:
 
         self._pending_follow = True
 
-    def _on_update(self, event: carb.events.IEvent):
+    def _on_update(self, event: carb.events.IEvent) -> None:
         if not self._is_running or not self._pending_follow:
             return
 
@@ -165,7 +165,7 @@ class GhostTeachingFollowService:
         self._is_executing = True
         self._follow_task = run_coroutine(self._execute_follow_async(configuration))
 
-        def on_done(future: asyncio.Future):
+        def on_done(future: asyncio.Future) -> None:
             try:
                 future.result()
             except asyncio.CancelledError:
@@ -178,13 +178,13 @@ class GhostTeachingFollowService:
 
         self._follow_task.add_done_callback(on_done)
 
-    async def _execute_follow_async(self, configuration: MoveToExecuteSettings):
+    async def _execute_follow_async(self, configuration: MoveToExecuteSettings) -> None:
         """Execute the move to the ghost object target asynchronously."""
 
         def on_stopped():
             carb.log_info("Follow motion stopped")
 
-        def on_state_change(state: MoveToState):
+        def on_state_change(state: MoveToState) -> None:
             carb.log_info(f"Follow state changed to: {state.name}")
 
         def on_motion_start():

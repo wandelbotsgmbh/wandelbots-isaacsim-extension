@@ -1,5 +1,6 @@
 import contextlib
-from typing import Annotated, Union, TypeVar
+from collections.abc import Iterator
+from typing import Annotated, TypeVar, Union, overload
 import carb
 import omni.usd
 from pxr import Tf, Usd, UsdGeom, Gf, Sdf
@@ -8,6 +9,7 @@ from wandelbots.omni.utils.prims import PrimUtils
 from wandelbots.omni.utils.scene import SceneUtils
 from wandelbots.omni.datatypes import WSPose
 from wandelbots.omni.visualization.models import (
+    ColorInput,
     SpherePrim,
     TrajectoryData,
     TrajectoryObject,
@@ -18,7 +20,7 @@ from wandelbots.omni.visualization.models import (
 
 
 @contextlib.contextmanager
-def _session_edit_target(stage: Usd.Stage):
+def _session_edit_target(stage: Usd.Stage) -> Iterator[None]:
     """Temporarily redirect USD writes to the session layer.
 
     The session layer is not persisted to disk, so anything written here
@@ -44,7 +46,7 @@ class TrajectoryBuilder:
         waypoints: list[tuple[float, float, float]],
         width: Union[float, list[float]],
         color: Union[Gf.Vec3f, list[Gf.Vec3f]],
-    ):
+    ) -> None:
         # Remove any existing curves at this path first (including segments)
         if stage.GetPrimAtPath(curve_path):
             stage.RemovePrim(curve_path)
@@ -93,15 +95,12 @@ class TrajectoryBuilder:
         waypoints: list[tuple[float, float, float]],
         width: Union[float, list[float]],
         color: Union[Gf.Vec3f, list[Gf.Vec3f]],
-    ):
+    ) -> None:
         stage = omni.usd.get_context().get_stage()
 
         # If at least one properties provides a list of values which are applied along the curve,
         # set the curve structure to one property per vertex instead of on property for the whole curve.
-        has_per_segment_color = isinstance(color, list)
-        has_per_segment_width = isinstance(width, list)
-
-        if has_per_segment_color or has_per_segment_width:
+        if isinstance(color, list) or isinstance(width, list):
             self._draw_per_vertex_data_curve(stage, curve_path, waypoints, width, color)
         else:
             # Single curve with uniform color (original behavior)
@@ -162,6 +161,16 @@ class TrajectoryBuilder:
                 # Middle vertices use the data of the segment they start
                 vertex_data.append(segment_data[min(i - 1, len(segment_data) - 1)])
         return vertex_data
+
+    @overload
+    def _normalize_segment_list(
+        self, data: list[DataT], target_length: int, default_value: DataT
+    ) -> list[DataT]: ...
+
+    @overload
+    def _normalize_segment_list(
+        self, data: DataT, target_length: int, default_value: DataT
+    ) -> DataT: ...
 
     def _normalize_segment_list(
         self,
@@ -230,7 +239,7 @@ class TrajectoryBuilder:
         trajectory_path: str,
         poses: list[Annotated[list[float], conlist(float, min_length=6, max_length=6)]],
         trajectory_options: TrajectoryOptions,
-    ):
+    ) -> None:
         stage = omni.usd.get_context().get_stage()
         trajectory_prim = stage.GetPrimAtPath(trajectory_path)
 
@@ -288,7 +297,9 @@ class TrajectoryBuilder:
             ).Set(False)
 
     @staticmethod
-    def _apply_container_pose(stage, trajectory_path: str, container_pose) -> None:
+    def _apply_container_pose(
+        stage: Usd.Stage, trajectory_path: str, container_pose: list[float] | None
+    ) -> None:
         """Author a visualization-only local transform on the trajectory container.
 
         The curve waypoints are in the robot link_0 frame, so the container is given
@@ -309,7 +320,7 @@ class TrajectoryBuilder:
             trajectory_path, WSPose(pose=list(container_pose)), stage=stage
         )
 
-    def create_trajectory(self, trajectory_data: TrajectoryData):
+    def create_trajectory(self, trajectory_data: TrajectoryData) -> None:
         stage = omni.usd.get_context().get_stage()
         parent_prim_path = trajectory_data.parent_prim_path
 
@@ -351,7 +362,7 @@ class TrajectoryBuilder:
                 trajectory_options=trajectory_data.options,
             )
 
-    async def create_trajectory_async(self, trajectory_data: TrajectoryData):
+    async def create_trajectory_async(self, trajectory_data: TrajectoryData) -> None:
         """Build a trajectory curve without blocking the main thread.
 
         Same result as ``create_trajectory`` but yields to the Kit update loop
@@ -413,7 +424,9 @@ class TrajectoryBuilder:
                 trajectory_options=trajectory_data.options,
             )
 
-    def update_trajectory(self, name: str, trajectory_data: PatchTrajectoryData):
+    def update_trajectory(
+        self, name: str, trajectory_data: PatchTrajectoryData
+    ) -> None:
         is_valid, error_msg = self.is_trajectory_valid(name)
         if not is_valid:
             raise KeyError(error_msg or f"Trajectory '{name}' not created yet")
@@ -492,7 +505,11 @@ class TrajectoryBuilder:
 
             poses_attr = trajectory_prim.GetAttribute("trajectory:poses")
             raw_vals = poses_attr.Get() if poses_attr.IsValid() else []
-            poses = list(zip(*[iter(raw_vals)] * 6)) if raw_vals else []
+            # TrajectoryObject.poses is a list of 6-value lists; zip yields
+            # tuples, which pydantic was quietly converting.
+            poses = (
+                [list(pose) for pose in zip(*[iter(raw_vals)] * 6)] if raw_vals else []
+            )
 
             # Read color data - handle both single and per-segment formats
             color_per_segment_attr = trajectory_prim.GetAttribute(
@@ -504,6 +521,7 @@ class TrajectoryBuilder:
                 else False
             )
 
+            color: ColorInput
             if color_per_segment:
                 # Read per-segment colors as Vec3f array and convert back to RGB tuples
                 color_attr = trajectory_prim.GetAttribute("trajectory:color")
@@ -560,7 +578,7 @@ class TrajectoryBuilder:
             )
         return trajectories
 
-    def remove_trajectory(self, name: str):
+    def remove_trajectory(self, name: str) -> None:
         is_valid, error_msg = self.is_trajectory_valid(name)
         if not is_valid:
             raise KeyError(error_msg or f"Trajectory '{name}' not created yet")
@@ -576,7 +594,7 @@ class TrajectoryBuilder:
             raise KeyError(f"Trajectory '{name}' not found")
         return trajectory
 
-    def create_marker(self, name: str, marker_data: TrajectoryMarker):
+    def create_marker(self, name: str, marker_data: TrajectoryMarker) -> None:
         is_valid, error_msg = self.is_trajectory_valid(name)
         if not is_valid:
             raise KeyError(error_msg or f"Trajectory '{name}' not created yet")
@@ -629,7 +647,7 @@ class TrajectoryBuilder:
         sphere.CreateExtentAttr([(-radius, -radius, -radius), (radius, radius, radius)])
         sphere.CreateDisplayColorAttr([self.rgb_to_vec3f(sphere_prim.color)])
 
-    def remove_markers(self, name: str):
+    def remove_markers(self, name: str) -> None:
         is_valid, error_msg = self.is_trajectory_valid(name)
         if not is_valid:
             raise KeyError(error_msg or f"Trajectory '{name}' not created yet")

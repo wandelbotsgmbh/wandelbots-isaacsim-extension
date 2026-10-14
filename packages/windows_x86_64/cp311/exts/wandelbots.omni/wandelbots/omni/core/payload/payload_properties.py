@@ -24,6 +24,7 @@ from wandelbots.omni.core.payload.rigid_body_mass import (
     find_rigid_bodies,
     query_rigid_body_mass,
 )
+from wandelbots.omni.utils.math import to_vector3
 from wandelbots.omni.utils.scene import SceneUtils
 
 
@@ -65,7 +66,7 @@ class PayloadProperties:
 
     @property
     def moment_of_inertia(self) -> tuple[float, float, float]:
-        return tuple(float(value) for value in np.diagonal(self.inertia_tensor))
+        return to_vector3(float(value) for value in np.diagonal(self.inertia_tensor))
 
     @property
     def products_of_inertia(self) -> tuple[float, float, float]:
@@ -182,13 +183,16 @@ def body_in_frame(
     """Express a PhysX body in another rigid frame; body_to_frame maps the
     body's rigid frame into that frame (row-vector convention)."""
     matrix = np.asarray(body_to_frame, dtype=np.float64)
-    center = np.asarray(body.center_of_mass, dtype=np.float64) @ matrix[:3, :3]
-    center = center + matrix[3, :3]
+    center: NDArray[np.floating] = (
+        np.asarray(body.center_of_mass, dtype=np.float64) @ matrix[:3, :3]
+        + matrix[3, :3]
+    )
     principal_to_frame = matrix[:3, :3].T @ rotation_matrix(body.principal_axes)
-    inertia = (
+    inertia = np.asarray(
         principal_to_frame
         @ np.diag(np.asarray(body.diagonal_inertia, dtype=np.float64))
-        @ principal_to_frame.T
+        @ principal_to_frame.T,
+        dtype=np.float64,
     )
     return BodyMass(body.prim_path, body.mass, center, inertia)
 
@@ -196,10 +200,13 @@ def body_in_frame(
 def combine_bodies(bodies: list[BodyMass]) -> tuple[float, NDArray, NDArray]:
     """Total mass, common centre of mass and the inertia tensor about it, for
     bodies given in one shared frame (parallel axis theorem)."""
-    mass = sum(body.mass for body in bodies)
+    mass = float(sum(body.mass for body in bodies))
     if mass <= 0.0:
         raise PayloadCalculationError("The rigid bodies in the stage have no mass.")
-    center = sum(body.mass * body.center_of_mass for body in bodies) / mass
+    center = np.asarray(
+        sum(body.mass * body.center_of_mass for body in bodies) / mass,
+        dtype=np.float64,
+    )
     inertia = np.zeros((3, 3))
     for body in bodies:
         offset = body.center_of_mass - center
@@ -231,12 +238,12 @@ async def compute_stage_payload_properties(
     meters_per_unit = SceneUtils.get_stage_units(stage)
     return PayloadProperties(
         mass=mass * kilograms_per_unit,
-        center_of_mass=tuple(
+        center_of_mass=to_vector3(
             SceneUtils.value_to_millimeters(float(value), stage) for value in center
         ),
         inertia_tensor=inertia * kilograms_per_unit * meters_per_unit**2,
         body_paths=tuple(body.prim_path for body in bodies),
-        extent_millimeters=tuple(
+        extent_millimeters=to_vector3(
             SceneUtils.value_to_millimeters(float(value), stage)
             for value in rigid_bodies_extent(rigid_bodies)
         ),

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 import omni.ui as ui
 
@@ -27,7 +27,7 @@ class CandidateDetail(ui.VStack):
         on_move_clicked: Optional[Callable[[], None]] = None,
         on_pose_visibility_changed: Optional[Callable[[int, bool], None]] = None,
         on_pose_config_changed: Optional[Callable[[int, int], None]] = None,
-        **kwargs,
+        **kwargs: Any,
     ):
         kwargs.setdefault("spacing", 0)
         kwargs.setdefault("height", 0)
@@ -220,13 +220,11 @@ class CandidateDetail(ui.VStack):
                     ui.Spacer(width=8)
 
             # Pose tree (visibility + config selection per pose)
-            has_solutions = (
+            if (
                 result is not None
                 and result.all_joint_solutions is not None
                 and target_prim_paths
-            )
-
-            if has_solutions:
+            ):
                 ui.Spacer(height=6)
                 with ui.HStack(height=20, spacing=4):
                     ui.Spacer(width=8)

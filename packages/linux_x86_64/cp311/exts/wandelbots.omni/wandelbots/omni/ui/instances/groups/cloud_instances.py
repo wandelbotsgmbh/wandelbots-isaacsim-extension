@@ -98,6 +98,9 @@ class CloudInstances:
                 self._instance_widgets.append(widget)
 
     def _display_provider_section(self):
+        def build_header(section: CollapsibleSection) -> None:
+            self._build_header()
+
         section = CollapsibleSection(
             title=self._auth_config_name,
             collapsed=False,
@@ -106,7 +109,7 @@ class CloudInstances:
             # white surface (otherwise the two overlays stack and read too light).
             header_color=NOVAColor.SURFACE_TRANSPARENT,
             header_hover_color=NOVAColor.SURFACE_OVERLAY,
-            build_header_fn=lambda sec, _self=self: _self._build_header(),
+            build_header_fn=build_header,
         )
         section.set_header_mouse_pressed_fn(
             lambda x, y, b, _, _self=self, _gid=self._auth_config_name: (
@@ -141,7 +144,7 @@ class CloudInstances:
             )
 
     @staticmethod
-    def _show_context_menu(b: int, group_id: str):
+    def _show_context_menu(b: int, group_id: str) -> None:
         if b != 1:
             return
         event = GroupHeaderContextMenuEvent(group_id=group_id, payload=[])

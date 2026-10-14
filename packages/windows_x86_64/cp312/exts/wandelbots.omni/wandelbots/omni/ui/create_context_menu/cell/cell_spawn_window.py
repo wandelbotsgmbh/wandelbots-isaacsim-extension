@@ -29,7 +29,7 @@ from wandelbots.omni.ui.colors import NOVAColor
 from wandelbots.omni.ui.widgets import PrimPicker, PrimPickerDialogProperties
 from wandelbots.omni.utils.math import rotvec_to_quat
 from wandelbots.omni.utils.prims import PrimUtils
-import wandelbots.usd as wb_schema  # type: ignore
+import wandelbots.usd as wb_schema
 from .cell_preview import CellPreview, _DEFAULT_PREVIEW_COLOR
 
 _LABEL_WIDTH = 140
@@ -168,7 +168,9 @@ class CellSpawnWindow:
                             def _on_preview_color_changed(
                                 model: ui.AbstractItemModel,
                                 item: ui.AbstractItem,
-                                weak_self=weakref.ref(self),
+                                weak_self: weakref.ref[CellSpawnWindow] = weakref.ref(
+                                    self
+                                ),
                             ) -> None:
                                 ws = weak_self()
                                 if not ws:
@@ -218,11 +220,13 @@ class CellSpawnWindow:
 
     def _refresh_instances(self) -> None:
         api = get_instances_api()
-        self._instances = [
+        instances: list[NOVAInstance] = [
             inst
-            for instances in api.get_cloud_instances().values()
-            for inst in instances
-        ] + api.get_custom_instances()
+            for cloud_instances in api.get_cloud_instances().values()
+            for inst in cloud_instances
+        ]
+        instances.extend(api.get_custom_instances())
+        self._instances = instances
 
     def _rebuild_location_row(self) -> None:
         if self._location_frame is None:
@@ -233,7 +237,9 @@ class CellSpawnWindow:
         if stage is None:
             return
 
-        def _on_location_picked(prim, ws=weakref.ref(self)) -> None:
+        def _on_location_picked(
+            prim: Usd.Prim, ws: weakref.ref[CellSpawnWindow] = weakref.ref(self)
+        ) -> None:
             obj = ws()
             if obj is None:
                 return
@@ -264,7 +270,10 @@ class CellSpawnWindow:
 
         prim_path = self._location_prim.GetPath().pathString
 
-        def _on_location_changed(path=None, ws=weakref.ref(self)) -> None:
+        def _on_location_changed(
+            path: Sdf.Path | None = None,
+            ws: weakref.ref[CellSpawnWindow] = weakref.ref(self),
+        ) -> None:
             obj = ws()
             if obj is None:
                 return
@@ -300,7 +309,9 @@ class CellSpawnWindow:
             )
 
             def _on_instance_changed(
-                model: ui.AbstractItemModel, _, ws=weakref.proxy(self)
+                model: ui.AbstractItemModel,
+                _: ui.AbstractItem | None,
+                ws: CellSpawnWindow = weakref.proxy(self),
             ) -> None:
                 new_idx = model.get_item_value_model().as_int
                 if new_idx == ws._selected_instance_idx:
@@ -341,7 +352,9 @@ class CellSpawnWindow:
             )
 
             def _on_cell_changed(
-                model: ui.AbstractItemModel, _, ws=weakref.proxy(self)
+                model: ui.AbstractItemModel,
+                _: ui.AbstractItem | None,
+                ws: CellSpawnWindow = weakref.proxy(self),
             ) -> None:
                 ws._selected_cell_idx = model.get_item_value_model().as_int
                 ws._update_preview()
@@ -367,7 +380,7 @@ class CellSpawnWindow:
         self._cells_task = None
         self._rebuild_cell_row()
 
-    def _make_api_client(self, instance: NOVAInstance):
+    def _make_api_client(self, instance: NOVAInstance) -> wb_v2.ApiClient | None:
         if isinstance(instance, NOVACloudInstance):
             token = get_instances_api().get_auth_token_from_host(instance.host)
             return instance.create_api_client(token=token)
@@ -424,8 +437,11 @@ class CellSpawnWindow:
     def _open_folder_picker(self) -> None:
         cell_name = self._cells[min(self._selected_cell_idx, len(self._cells) - 1)].name
 
-        def _on_apply(filename: str, path: str, ws=weakref.proxy(self)) -> None:
-            ws._file_picker.hide()
+        def _on_apply(
+            filename: str, path: str, ws: CellSpawnWindow = weakref.proxy(self)
+        ) -> None:
+            if ws._file_picker is not None:
+                ws._file_picker.hide()
             if filename and "://" in path:
                 download_path = path.rstrip("/") + "/" + filename
             elif filename:
@@ -434,8 +450,11 @@ class CellSpawnWindow:
                 download_path = path
             run_coroutine(ws._spawn_cell(download_path))
 
-        def _on_picker_cancel(filename: str, path: str, ws=weakref.proxy(self)) -> None:
-            ws._file_picker.hide()
+        def _on_picker_cancel(
+            filename: str, path: str, ws: CellSpawnWindow = weakref.proxy(self)
+        ) -> None:
+            if ws._file_picker is not None:
+                ws._file_picker.hide()
             ws.window.visible = True
             ws.window.focus()
 
@@ -623,6 +642,11 @@ class CellSpawnWindow:
     ) -> None:
         unit_factor = 0.001 / stage_units
 
+        position = mounting.position
+        orientation = mounting.orientation
+        if position is None or orientation is None:
+            raise ValueError("The mounting pose has no position or orientation")
+
         ordered_ops = xform.GetOrderedXformOps()
         translate_op = next(
             (
@@ -645,14 +669,12 @@ class CellSpawnWindow:
 
         translate_op.Set(
             Gf.Vec3d(
-                mounting.position[0] * unit_factor,
-                mounting.position[1] * unit_factor,
-                mounting.position[2] * unit_factor,
+                position[0] * unit_factor,
+                position[1] * unit_factor,
+                position[2] * unit_factor,
             )
         )
-        quat_xyzw = rotvec_to_quat(
-            mounting.orientation[0], mounting.orientation[1], mounting.orientation[2]
-        )
+        quat_xyzw = rotvec_to_quat(orientation[0], orientation[1], orientation[2])
         orient_op.Set(Gf.Quatd(quat_xyzw[3], quat_xyzw[0], quat_xyzw[1], quat_xyzw[2]))
 
     def _find_descendant_by_name(
@@ -727,6 +749,8 @@ class CellSpawnWindow:
 
             tcp_pos = tcp_offset.pose.position
             tcp_ori = tcp_offset.pose.orientation
+            if tcp_pos is None or tcp_ori is None:
+                raise ValueError(f"TCP '{tcp_id}' has no position or orientation")
 
             tcp_xform.AddTranslateOp(precision=UsdGeom.XformOp.PrecisionDouble).Set(
                 Gf.Vec3d(

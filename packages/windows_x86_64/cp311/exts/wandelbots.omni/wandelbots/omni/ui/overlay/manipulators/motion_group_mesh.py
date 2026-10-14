@@ -8,7 +8,7 @@ from wandelbots.omni.utils.math import (
     numpy_to_scene_matrix44,
 )
 from pxr import Usd
-from wandelbots.omni.core.collision.utils import merge_link_chain_extras
+from wandelbots.omni.core.collision import merge_link_chain_extras
 from wandelbots.omni.manipulators import (
     MotionGroupConfiguration,
     compute_forward_kinematics_chain,
@@ -18,7 +18,12 @@ from wandelbots.omni.manipulators.utils import get_link_0_from_motion_group_prim
 from wandelbots.omni.utils.api import ApiConfiguration, get_api_client_from_config
 from wandelbots.omni.utils.prims import PrimUtils, Pose
 from wandelbots.omni.utils.scene import SceneUtils
-from .manipulator_mesh import create_from_collider, ManipulatorMesh
+from .manipulator_mesh import (
+    collider_pose_values,
+    collider_shape_type,
+    create_from_collider,
+    ManipulatorMesh,
+)
 import wandelbots.omni.ui.colors as color_utils
 
 
@@ -64,6 +69,10 @@ class MotionGroupMesh:
 
         stage = motion_group_prim.GetStage()
         reference_prim = get_link_0_from_motion_group_prim(motion_group_prim)
+        if reference_prim is None:
+            raise ValueError(
+                f"Prim {motion_group_prim.GetPath()} has no pose reference prim"
+            )
         reference_prim_path = reference_prim.GetPath().pathString
         motion_group_pose: Pose = PrimUtils.get_prim_pose(
             reference_prim_path,
@@ -109,7 +118,7 @@ class MotionGroupMesh:
 
     async def load_meshes(
         self, extra_link_colliders: list[dict[str, wb_models.Collider]] | None = None
-    ):
+    ) -> None:
         motion_group_description = await self._fetch_motion_group_description()
         # The robot's own geometry always comes from the canonical NOVA
         # collision model; stored setups only carry additional link-mounted
@@ -128,28 +137,25 @@ class MotionGroupMesh:
             + (" merged with stored link extras" if merged_extras else "")
         )
         self._motion_group_description = motion_group_description
-        self._joint_values = [0.0] * len(self.dh_parameters)
+        dh_parameters = self.dh_parameters
+        self._joint_values = [0.0] * len(dh_parameters)
 
         carb.log_verbose(
             f"Building motion group {motion_group_description.motion_group_model}: "
-            f"{len(self.dh_parameters)} joints, "
+            f"{len(dh_parameters)} joints, "
             f"{len(link_chain_colliders)} links"
         )
 
         for link_idx, link in enumerate(link_chain_colliders):
             for collider_id, collider in link.items():
-                if link_idx > len(self._motion_group_description.dh_parameters):
+                if link_idx > len(dh_parameters):
                     carb.log_warn(
-                        f"Link index {link_idx} exceeds joint count {len(self._motion_group_description.dh_parameters)}"
+                        f"Link index {link_idx} exceeds joint count {len(dh_parameters)}"
                     )
                     continue
 
                 # Mesh pose: position in mm, orientation as rotation vector
-                mesh_pose = list(collider.pose.position) + list(
-                    collider.pose.orientation
-                    if collider.pose.orientation
-                    else [0, 0, 0]
-                )
+                mesh_pose = collider_pose_values(collider)
 
                 # Mesh local transform + scale for vertices (in mm)
                 local_transform = nova_pose_to_scene_matrix(
@@ -162,7 +168,7 @@ class MotionGroupMesh:
                 fk_transforms = [
                     numpy_to_scene_matrix44(matrix)
                     for matrix in compute_forward_kinematics_chain(
-                        dh_parameters=self._motion_group_description.dh_parameters,
+                        dh_parameters=dh_parameters,
                         dh_unit_to_stage_unit_factor=self._unit_factor,
                         joint_values_rad=self._joint_values,
                         kinematic_chain_offset=getattr(
@@ -188,10 +194,10 @@ class MotionGroupMesh:
                 else:
                     carb.log_warn(
                         f"Collider {collider_id} with shape type "
-                        f"'{collider.shape.actual_instance.shape_type}' is not supported"
+                        f"'{collider_shape_type(collider)}' is not supported"
                     )
 
-    def set_joint_values(self, joint_values: list[float]):
+    def set_joint_values(self, joint_values: list[float]) -> None:
         """Update the joint values and refresh all mesh transforms.
 
         Args:
@@ -209,6 +215,12 @@ class MotionGroupMesh:
             return
 
         reference_prim = get_link_0_from_motion_group_prim(motion_group_prim)
+        if reference_prim is None:
+            carb.log_verbose(
+                f"Motion group prim at {self._motion_group_path} has no pose "
+                "reference prim, skipping joint update"
+            )
+            return
         reference_prim_path = reference_prim.GetPath().pathString
         motion_group_pose: Pose = PrimUtils.get_prim_pose(
             reference_prim_path,
@@ -235,7 +247,7 @@ class MotionGroupMesh:
         fk_transforms = [
             numpy_to_scene_matrix44(matrix)
             for matrix in compute_forward_kinematics_chain(
-                dh_parameters=self._motion_group_description.dh_parameters,
+                dh_parameters=self.dh_parameters,
                 dh_unit_to_stage_unit_factor=self._unit_factor,
                 joint_values_rad=self._joint_values,
                 kinematic_chain_offset=getattr(
@@ -258,7 +270,7 @@ class MotionGroupMesh:
         if self._motion_group_description is None:
             return None
         fk_transforms = compute_forward_kinematics_chain(
-            dh_parameters=self._motion_group_description.dh_parameters,
+            dh_parameters=self.dh_parameters,
             dh_unit_to_stage_unit_factor=self._unit_factor,
             joint_values_rad=self._joint_values,
         )
@@ -269,7 +281,7 @@ class MotionGroupMesh:
         """The base transform of the motion group in world space."""
         return self._motion_group_transform
 
-    def set_motion_group_transform(self, transform: sc.Matrix44):
+    def set_motion_group_transform(self, transform: sc.Matrix44) -> None:
         """Update the base transform of the motion group.
 
         Args:
@@ -295,7 +307,7 @@ class MotionGroupMesh:
         return all(mesh.visible for mesh in self.meshes)
 
     @visible.setter
-    def visible(self, value: bool):
+    def visible(self, value: bool) -> None:
         for mesh in self.meshes:
             mesh.visible = value
 
@@ -304,25 +316,23 @@ class MotionGroupMesh:
         return self._motion_group_configuration
 
     @property
-    def motion_group_description(self) -> wb_models.MotionGroupDescription:
-        """Get the motion group description."""
+    def motion_group_description(self) -> wb_models.MotionGroupDescription | None:
+        """The description NOVA returned, or None until load_meshes has run."""
         return self._motion_group_description
 
     @property
     def dh_parameters(self) -> list[wb_models.DHParameter]:
         """Get the DH parameters of the motion group."""
-        return (
-            self._motion_group_description.dh_parameters
-            if self._motion_group_description
-            else []
-        )
+        if self._motion_group_description is None:
+            return []
+        return self._motion_group_description.dh_parameters or []
 
     @property
     def color(self) -> color_utils.ColorRGBA:
         return self._color
 
     @color.setter
-    def color(self, value: color_utils.ColorRGBA):
+    def color(self, value: color_utils.ColorRGBA) -> None:
         self._color = value
         for _, _, mesh in self._link_meshes:
             mesh.color = value
@@ -332,7 +342,7 @@ class MotionGroupMesh:
         return self._filled
 
     @filled.setter
-    def filled(self, value: bool):
+    def filled(self, value: bool) -> None:
         self._filled = value
         for _, _, mesh in self._link_meshes:
             mesh.filled = value

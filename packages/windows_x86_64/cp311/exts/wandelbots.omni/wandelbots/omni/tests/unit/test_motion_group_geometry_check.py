@@ -104,6 +104,25 @@ class TestReadChain(omni.kit.test.AsyncTestCase):
         self.assertAlmostEqual(2900.0, chain.pivots[-1][0], places=3)
         self.assertAlmostEqual(3140.0, chain.flange[0], places=3)
 
+    async def test_a_model_is_read_in_the_units_of_the_scene(self):
+        """The Techman TM25S asset is authored in metres but leaves out
+        metersPerUnit, so USD falls back to centimetres for it.
+
+        The scene takes it in as a payload without rescaling, so its flange sits
+        2177 mm up there; read in its own units it would come out 100x short
+        and warn about a 2 m offset that is not in the scene.
+        """
+        model = Usd.Stage.CreateInMemory("TestModelWithoutUnits")
+        self.assertAlmostEqual(0.01, UsdGeom.GetStageMetersPerUnit(model))
+        define_arm(model, [(0.0, 0.0, 0.0), (0.0, 0.0, 0.452)], (0.0, 0.1002, 2.17695))
+        scene = Usd.Stage.CreateInMemory("TestMetreScene")
+        UsdGeom.SetStageMetersPerUnit(scene, 1.0)
+
+        chain = read_chain(model, "/Robot", units_stage=scene)
+
+        self.assertAlmostEqual(452.0, chain.pivots[-1][2], places=3)
+        self.assertAlmostEqual(2176.95, chain.flange[2], places=3)
+
     async def test_the_hose_support_joint_is_not_read_as_joint_0(self):
         """support_joint_0 would otherwise land in the chain and shift it."""
         stage = Usd.Stage.CreateInMemory("TestHoseIgnored")
@@ -215,6 +234,18 @@ class TestReadFlangeFrame(omni.kit.test.AsyncTestCase):
 
         self.assertAlmostEqual(2890.0, frame.position_millimeters[0], places=3)
         self.assertAlmostEqual(1370.0, frame.position_millimeters[2], places=3)
+
+    async def test_a_model_is_read_in_the_units_of_the_scene(self):
+        """Same TM25S case as in TestReadChain, for the flange frame."""
+        model = Usd.Stage.CreateInMemory("TestFlangeWithoutUnits")
+        define_flange(model, (0.0, 0.1002, 2.17695))
+        scene = Usd.Stage.CreateInMemory("TestFlangeMetreScene")
+        UsdGeom.SetStageMetersPerUnit(scene, 1.0)
+
+        frame = read_flange_frame(model, "/Robot", units_stage=scene)
+
+        self.assertAlmostEqual(100.2, frame.position_millimeters[1], places=3)
+        self.assertAlmostEqual(2176.95, frame.position_millimeters[2], places=3)
 
     async def test_a_turned_flange_reads_as_a_rotation(self):
         stage = Usd.Stage.CreateInMemory("TestFlangeTurned")

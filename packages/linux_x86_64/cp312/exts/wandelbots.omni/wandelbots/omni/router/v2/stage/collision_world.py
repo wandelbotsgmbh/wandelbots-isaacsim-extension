@@ -2,10 +2,10 @@ import asyncio
 from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Depends, Query
-from wandelbots.omni.core.collision.collision_export_service import (
+from wandelbots.omni.core.collision import (
     CollisionExportService,
-    get_collision_export_service,
     SweepParameters,
+    get_collision_export_service,
 )
 from wandelbots.omni.core.collision.shapes import Collider
 from wandelbots.omni.utils.prims import PrimUtils
@@ -46,7 +46,7 @@ async def sweep_collisions(
     sweep_arguments: SweepParameters,
     collision_export_service: CollisionServiceDep,
     relative_to_prim: PrimPath,
-):
+) -> dict[str, Collider]:
     # The collision sweep requires the simulation to be running otherwise it will return an empty result.
     timeline, was_playing = SceneUtils.check_simulation()
 

@@ -1,9 +1,11 @@
 import carb
 import re
-from fastapi import Body, FastAPI, HTTPException, Request, status
+from collections.abc import Awaitable, Callable
+from fastapi import Body, FastAPI, HTTPException, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, PlainTextResponse
 from wandelbots.omni.datatypes import Auth0Credentials, AuthProvider, EntraIDCredentials
+from wandelbots.omni.periphery.camera_configuration import CAMERA_INTRINSICS_HEADER
 from wandelbots.omni.router.v2 import (
     cameras_router,
     ui_router,
@@ -48,7 +50,7 @@ API_DESCRIPTION = (
 omniservice_app = FastAPI(
     title=API_TITLE,
     description=API_DESCRIPTION,
-    version="2.74.0",
+    version="2.76.0",
     docs_url=None,
     redoc_url=None,
 )
@@ -59,11 +61,17 @@ omniservice_app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    # allow_headers governs what a browser may send; a response header stays
+    # unreadable to a cross-origin caller unless it is named here. The colour
+    # capture has no json body, so this is the only way a browser gets its K.
+    expose_headers=[CAMERA_INTRINSICS_HEADER],
 )
 
 
 @omniservice_app.middleware("http")
-async def log_requests(request: Request, call_next):
+async def log_requests(
+    request: Request, call_next: Callable[[Request], Awaitable[Response]]
+) -> Response:
     # Log the HTTP method and path
 
     carb.log_verbose(f"{request.method} {request.url.path}")
@@ -71,7 +79,9 @@ async def log_requests(request: Request, call_next):
 
 
 @omniservice_app.exception_handler(HTTPException)
-async def http_exception_handler(request: Request, exc: HTTPException):
+async def http_exception_handler(
+    request: Request, exc: HTTPException
+) -> PlainTextResponse:
     log_message = f"{request.method} {request.url.path} {exc.status_code} {exc.detail}"
     if exc.status_code >= 500:
         carb.log_verbose(traceback.format_exc())
@@ -82,7 +92,9 @@ async def http_exception_handler(request: Request, exc: HTTPException):
 
 
 @omniservice_app.exception_handler(Exception)
-async def unhandled_exception_handler(request: Request, exc: Exception):
+async def unhandled_exception_handler(
+    request: Request, exc: Exception
+) -> PlainTextResponse:
     message = f"{type(exc).__name__}: {exc}"
     carb.log_error(f"{request.method} {request.url.path} 500 {message}")
     carb.log_verbose(traceback.format_exc())

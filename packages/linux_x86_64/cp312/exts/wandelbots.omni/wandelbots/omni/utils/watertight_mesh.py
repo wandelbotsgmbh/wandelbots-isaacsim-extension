@@ -11,6 +11,7 @@ stays side-effect free.
 
 import os
 import sys
+from typing import TYPE_CHECKING
 
 # --- Mesh quality tuning -----------------------------------------------------
 # The refined mesh builds in the background behind an instant hull preview
@@ -78,6 +79,9 @@ except ImportError as error:
     ) from error
 from numpy.typing import NDArray  # noqa: E402
 
+if TYPE_CHECKING:
+    import manifold3d
+
 # One submesh as numpy arrays: (vertices Nx3 float, triangle indices Mx3 int)
 SubMesh = tuple[NDArray[np.floating], NDArray[np.integer]]
 
@@ -142,10 +146,11 @@ def _mesh_volume(vertices: NDArray, triangles: NDArray) -> float:
     signed_volumes = np.einsum(
         "ij,ij->i", corners[:, 0], np.cross(corners[:, 1], corners[:, 2])
     )
-    return abs(signed_volumes.sum()) / 6.0
+    total_signed_volume: float = signed_volumes.sum()
+    return abs(total_signed_volume) / 6.0
 
 
-def _convex_hull(points: NDArray):
+def _convex_hull(points: NDArray) -> "manifold3d.Manifold | None":
     """Convex hull manifold of the points, or None if degenerate."""
     import manifold3d
 
@@ -155,7 +160,7 @@ def _convex_hull(points: NDArray):
     return None if hull.is_empty() else hull
 
 
-def _manifold_volume(manifold) -> float:
+def _manifold_volume(manifold: "manifold3d.Manifold") -> float:
     """Volume of a manifold3d object."""
     mesh = manifold.to_mesh()
     return _mesh_volume(mesh.vert_properties, mesh.tri_verts)
@@ -237,9 +242,9 @@ def _decompose_concave_shells(concave_shells: list[SubMesh], threshold: float) -
 
     coacd.set_log_level("error")
 
-    def decompose(shell: SubMesh):
+    def decompose(shell: SubMesh) -> list[list[NDArray]]:
         vertices, triangles = shell
-        return coacd.run_coacd(
+        pieces: list[list[NDArray]] = coacd.run_coacd(
             coacd.Mesh(vertices, triangles),
             threshold=threshold,
             # See the tuning block at the top of this file - a visual ghost
@@ -253,6 +258,7 @@ def _decompose_concave_shells(concave_shells: list[SubMesh], threshold: float) -
             decimate=True,
             max_ch_vertex=COACD_MAX_CH_VERTEX,
         )
+        return pieces
 
     # run_coacd is a ctypes call and releases the GIL, so the independent
     # shells parallelize across threads; each call is single-threaded, so

@@ -16,7 +16,7 @@ import wandelbots_api_client.v2 as wb_v2
 import wandelbots_api_client.v2.models as wb_v2_models
 from wandelbots_api_client.v2.exceptions import NotFoundException, OpenApiException
 import wandelbots.omni.core.collision.shapes as collision_shapes
-from wandelbots.omni.core.collision.utils import to_nova_collider
+from wandelbots.omni.core.collision import to_nova_collider
 from wandelbots.omni.datatypes import WSPose
 from wandelbots.omni.instances.instances_api import get_instances_api
 from wandelbots.omni.instances.models import NOVAInstance
@@ -103,8 +103,8 @@ class ReachabilitySession:
     models_api: wb_v2.MotionGroupModelsApi
     cell_id: str
     target_poses: list[TargetPose]
-    nova_mounting_pose: object
-    nova_tcp_offset: object
+    nova_mounting_pose: Optional[wb_v2_models.Pose]
+    nova_tcp_offset: Optional[wb_v2_models.Pose]
     # World-frame colliders for every pose without its own stored setup.
     static_colliders: Optional[dict] = None
     joint_position_limits: Optional[list] = None
@@ -498,11 +498,14 @@ class ReachabilityService:
     ) -> Optional[wb_v2_models.Pose]:
         """The mounting pose sent to IK, raised by the model's own base
         height so every model stands on the same mounting surface."""
+        mounting: Optional[wb_v2_models.Pose]
         if mounting_pose is not None:
             mounting = mounting_pose.to_nova_pose()
         else:
             mounting = session.nova_mounting_pose
         if mounting is None or base_height_meters == 0.0:
+            return mounting
+        if mounting.position is None:
             return mounting
         position = list(mounting.position)
         position[2] += m_to_mm(base_height_meters)
@@ -655,7 +658,8 @@ class ReachabilityService:
                 session, model_name, request
             )
             if group_solutions is None:
-                errors.append(error)
+                # _run_group_ik returns a message with every failure.
+                errors.append(error or "inverse kinematics returned no solutions")
                 continue
             for pose_index, pose_solutions in zip(indices, group_solutions):
                 if pose_solutions:

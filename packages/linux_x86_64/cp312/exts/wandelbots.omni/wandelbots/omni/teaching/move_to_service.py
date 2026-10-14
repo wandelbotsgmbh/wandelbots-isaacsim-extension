@@ -17,6 +17,7 @@ from wandelbots.omni.ui.tool.trajectory_planner.service.execution_service import
     ExecutionLifecycle,
     ExecutionService,
 )
+from wandelbots.omni.datatypes import WSPose
 from wandelbots.omni.utils.math import rotvec_angle_between
 from dataclasses import dataclass
 
@@ -77,7 +78,9 @@ class MoveToDiagnostics:
         return bool(self.stream_live) or not self.streamable
 
 
-def _target_joint_position(motion_command) -> list[float] | None:
+def _target_joint_position(
+    motion_command: wb_models.MotionCommand,
+) -> list[float] | None:
     """Joint target of a joint-PTP command, or None for any other command.
 
     Only a joint PTP has a target the final state can be verified against; a
@@ -92,7 +95,7 @@ def _target_joint_position(motion_command) -> list[float] | None:
     return list(target) if target else None
 
 
-def _target_tcp_pose(motion_command) -> list[float] | None:
+def _target_tcp_pose(motion_command: wb_models.MotionCommand) -> list[float] | None:
     """Target TCP pose of a Cartesian or line command, as [x, y, z, rx, ry, rz].
 
     None for a joint PTP, which is verified against its joint target instead.
@@ -108,7 +111,9 @@ def _target_tcp_pose(motion_command) -> list[float] | None:
     return [float(v) for v in position] + [float(v) for v in orientation]
 
 
-def _tcp_residuals(target: list[float] | None, actual) -> tuple[float, float] | None:
+def _tcp_residuals(
+    target: list[float] | None, actual: WSPose | None
+) -> tuple[float, float] | None:
     """(distance in mm, angle in rad) between a target TCP pose and the actual
     one, or None when either is missing."""
     actual_pose = getattr(actual, "pose", None)
@@ -300,6 +305,11 @@ async def execute_move_to(
     )
 
     global_limits = operation_limits.manual_limits
+    if global_limits is None or global_limits.tcp is None:
+        raise ValueError(
+            "NOVA returned no manual TCP limits for this motion group; "
+            "cannot plan a move to"
+        )
     global_limits.tcp.velocity = configuration.velocity
     global_limits.tcp.acceleration = configuration.acceleration
 

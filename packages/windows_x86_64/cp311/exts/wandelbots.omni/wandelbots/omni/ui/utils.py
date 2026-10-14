@@ -43,7 +43,7 @@ def is_ui_busy() -> bool:
     return _ui_busy
 
 
-def weak_cb(owner: object, method_name: str, *bound_args) -> Callable:
+def weak_cb(owner: object, method_name: str, *bound_args: Any) -> Callable:
     """Build a widget callback that holds only a weak reference to ``owner``.
 
     Callbacks stored on widgets inside a window frame must not strongly
@@ -109,11 +109,11 @@ def defer_call(callback: Callable[[], Any]) -> None:
 def make_menu_item_description(
     ext_id: str,
     name: str,
-    onclick_fun,
+    onclick_fun: Callable[..., Any],
     action_name: str = "",
     header: str | None = None,
     glyph: str = "",
-    on_ticked_fn=None,
+    on_ticked_fn: Callable[..., bool] | None = None,
 ) -> MenuItemDescription:
     action_unique = f"{ext_id.replace(' ', '_')}{name.replace(' ', '_')}{action_name.replace(' ', '_')}"
     action_registry = omni.kit.actions.core.get_action_registry()

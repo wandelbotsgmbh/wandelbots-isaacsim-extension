@@ -1,6 +1,6 @@
 from __future__ import annotations
 import carb
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 from pydantic import BaseModel, field_validator, Field
 from wandelbots_api_client.v2.models.controller_description import ControllerDescription
 import wandelbots_api_client.v2 as wb_v2
@@ -9,6 +9,10 @@ from wandelbots.omni.utils.hosts import normalize_host
 from wandelbots.omni.ui.colors import NOVAColor
 from packaging.version import Version
 from wandelbots_api_client.v2 import __version__ as _api_client_version
+
+if TYPE_CHECKING:
+    # manipulators imports this module, so the real import would be circular.
+    from wandelbots.omni.manipulators import MotionGroupConfiguration
 
 MIN_VERSION = Version(_api_client_version)
 # Compare/show only the release segment: a pre-release or local build suffix
@@ -31,11 +35,24 @@ def is_cloud_host(host: str) -> bool:
 
 
 class NOVAInstance(BaseModel):
+    # The version probe stores a parsed Version in `version`, and pydantic keeps
+    # a field of a type it has no schema for only with this allowance.
+    model_config = {"arbitrary_types_allowed": True}
+
     host: str
     is_secure_connection: bool = False
     is_reachable: bool = True
     cells: Optional[list["NOVACellData"]] = None
-    version: Optional[str] = None
+    version: Optional[Version] = None
+
+    @field_validator("version", mode="before")
+    @classmethod
+    def parse_version(cls, value):
+        # The probe stores a parsed Version, but a payload that carries the
+        # version as a string must not cost us the whole instance.
+        if isinstance(value, str):
+            return Version(value)
+        return value
 
     @field_validator("host")
     @classmethod
@@ -56,7 +73,7 @@ class NOVAInstance(BaseModel):
     def status(self) -> str:
         raise NotImplementedError("Subclasses must implement the status property")
 
-    def create_api_client(self) -> wb_v2.ApiClient:
+    def create_api_client(self) -> Optional[wb_v2.ApiClient]:
         raise NotImplementedError("Subclasses must implement the get_api_client method")
 
     @property
@@ -64,9 +81,10 @@ class NOVAInstance(BaseModel):
         if self.version is None:
             return False
         try:
-            return self.version.release >= MIN_VERSION_RELEASE
+            is_at_least_minimum: bool = self.version.release >= MIN_VERSION_RELEASE
         except Exception:
             return False
+        return is_at_least_minimum
 
     @property
     def is_running(self) -> bool:
@@ -83,7 +101,7 @@ class NOVAInstance(BaseModel):
         else:
             return NOVAColor.WARNING_MAIN.color
 
-    def owns_connection(self, config) -> bool:
+    def owns_connection(self, config: MotionGroupConfiguration | None) -> bool:
         """Whether *config* (a ``MotionGroupConfiguration``) points at this instance.
 
         Identity is the normalized host alone: the stored host is scheme-less,
@@ -153,7 +171,9 @@ class NOVACloudInstance(NOVAInstance):
             raise ValueError(f"{info.field_name} must not be empty")
         return v
 
-    def create_api_client(self, token: Optional[str] = None) -> wb_v2.ApiClient:
+    def create_api_client(
+        self, token: Optional[str] = None
+    ) -> Optional[wb_v2.ApiClient]:
         try:
             carb.log_info(
                 f"Creating API client for cloud instance {self.display_name} at {self.host}"
@@ -182,7 +202,7 @@ class NOVACustomInstance(NOVAInstance):
     def status(self) -> str:
         return "running" if self.is_reachable else "unreachable"
 
-    def create_api_client(self) -> wb_v2.ApiClient:
+    def create_api_client(self) -> Optional[wb_v2.ApiClient]:
         try:
             return get_api_client(
                 host=self.host,

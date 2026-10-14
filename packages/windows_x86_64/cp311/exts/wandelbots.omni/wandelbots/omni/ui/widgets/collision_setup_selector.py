@@ -4,7 +4,7 @@ from omni.kit.async_engine import run_coroutine
 import omni.ui as ui
 from wandelbots.omni.ui.colors import NOVAColor
 from wandelbots.omni.ui.wb_theme import COMBOBOX_STYLE, build_tooltip
-from wandelbots.omni.utils.api import get_api_client_from_config
+from wandelbots.omni.utils.api import ApiConfiguration, get_api_client_from_config
 import carb
 
 
@@ -16,7 +16,9 @@ class CollisionSetupItem(ui.AbstractItem):
 
 
 class CollisionSetupModel(ui.AbstractItemModel):
-    def __init__(self, selected_collision_setup: str, collision_setups: list[str]):
+    def __init__(
+        self, selected_collision_setup: str | None, collision_setups: list[str]
+    ):
         super().__init__()
         self._items = [
             CollisionSetupItem(collision_setup) for collision_setup in collision_setups
@@ -33,7 +35,9 @@ class CollisionSetupModel(ui.AbstractItemModel):
     def get_item_children(self, item):
         return self._items
 
-    def get_item_value_model(self, item: CollisionSetupItem, column_id):
+    def get_item_value_model(
+        self, item: CollisionSetupItem | None, column_id: int
+    ) -> ui.AbstractValueModel:
         if not item:
             return self._current_index
         return item.model
@@ -42,16 +46,16 @@ class CollisionSetupModel(ui.AbstractItemModel):
 class CollisionSetupSelector:
     def __init__(
         self,
-        api_configuration,
+        api_configuration: ApiConfiguration,
         cell: str,
         collision_setup_changed_fn: Callable[[str], None],
-        selected_collision_setup: str = None,
+        selected_collision_setup: str | None = None,
         collision_setups_loaded_fn: Callable[[list[str]], None] | None = None,
     ):
         self._api_configuration = api_configuration
         self._cell = cell
         self._collision_setup_changed_fn = collision_setup_changed_fn
-        self._collision_setups = []
+        self._collision_setups: list[str] = []
         self._selected_collision_setup = selected_collision_setup
         self._collision_setups_loaded_fn = collision_setups_loaded_fn
         run_coroutine(self.refresh_collision_setups()).add_done_callback(
@@ -88,7 +92,7 @@ class CollisionSetupSelector:
             def assign_collision_setup(
                 model: CollisionSetupModel,
                 item: CollisionSetupItem,
-            ):
+            ) -> None:
                 self._collision_setup_changed_fn(item.collision_setup)
 
             self._collision_setups_model_sub = (

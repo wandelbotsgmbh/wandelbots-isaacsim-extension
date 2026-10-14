@@ -6,10 +6,13 @@ from typing import Callable
 
 import carb
 import omni.ui as ui
+import wandelbots_api_client.v2.models as wb_models
 
 from wandelbots.omni.datatypes import WSPose
 from wandelbots.omni.ui.colors import NOVAColor
+from wandelbots.omni.ui.utils import weak_cb
 from wandelbots.omni.ui.wb_theme import TOOLTIP_STYLE
+from wandelbots.omni.utils.kinematics import padded_kinematic_configurations
 
 from wandelbots.omni.ui.tool.trajectory_planner.cells import (
     build_name_cell,
@@ -55,6 +58,10 @@ class PoseItem(ui.AbstractItem):
         self.reachable: bool | None = None
         self.planned: bool | None = None
         self.joint_configs: list[list[float]] = []
+        # NOVA branch per IK solution, parallel to joint_configs (None = unknown).
+        self.kinematic_configurations: list[
+            wb_models.KinematicConfiguration | None
+        ] = []
         self.selected_config_idx: int = 0
         self.ik_loading: bool = False
         self.tcp_name: str | None = None  # per-pose TCP override (None = use global)
@@ -75,6 +82,31 @@ class PoseItem(ui.AbstractItem):
         if self.joint_configs and self.selected_config_idx < len(self.joint_configs):
             return self.joint_configs[self.selected_config_idx]
         return None
+
+    @property
+    def selected_kinematic_configuration(
+        self,
+    ) -> wb_models.KinematicConfiguration | None:
+        if 0 <= self.selected_config_idx < len(self.kinematic_configurations):
+            return self.kinematic_configurations[self.selected_config_idx]
+        return None
+
+    def set_ik_solutions(
+        self,
+        joint_configs: list[list[float]],
+        kinematic_configurations: (
+            list[wb_models.KinematicConfiguration | None] | None
+        ) = None,
+    ) -> None:
+        self.joint_configs = list(joint_configs)
+        self.kinematic_configurations = padded_kinematic_configurations(
+            kinematic_configurations, len(self.joint_configs)
+        )
+
+    def clear_ik_solutions(self) -> None:
+        self.joint_configs = []
+        self.kinematic_configurations = []
+        self.selected_config_idx = 0
 
     def update_pose(self, pose: WSPose) -> None:
         self.pose = pose
@@ -119,10 +151,12 @@ class PoseModel(ui.AbstractItemModel):
             ]
         return []
 
-    def get_item_value_model_count(self, item=None) -> int:
+    def get_item_value_model_count(self, item: ui.AbstractItem | None = None) -> int:
         return 3
 
-    def get_item_value_model(self, item=None, column_id: int = 0):
+    def get_item_value_model(
+        self, item: PoseItem | PoseDetailItem | None = None, column_id: int = 0
+    ) -> ui.AbstractValueModel:
         if item is None:
             return ui.SimpleStringModel("")
         if isinstance(item, PoseDetailItem):
@@ -193,7 +227,12 @@ class PoseModel(ui.AbstractItemModel):
             return str(self.get_item_index(item))
         return ""
 
-    def drop_accepted(self, target_item, source, drop_location=-1) -> bool:
+    def drop_accepted(
+        self,
+        target_item: ui.AbstractItem | None,
+        source: ui.AbstractItem | str,
+        drop_location: int = -1,
+    ) -> bool:
         return (
             self.edit_mode
             and isinstance(source, PoseItem)
@@ -201,7 +240,14 @@ class PoseModel(ui.AbstractItemModel):
             and drop_location >= 0
         )
 
-    def drop(self, target_item, source, drop_location=-1) -> None:
+    def drop(
+        self,
+        target_item: ui.AbstractItem | None,
+        source: ui.AbstractItem | str,
+        drop_location: int = -1,
+    ) -> None:
+        if not isinstance(source, PoseItem):
+            return
         if not self.drop_accepted(target_item, source, drop_location):
             return
         src = self.get_item_index(source)
@@ -342,15 +388,15 @@ class PoseDelegate(ui.AbstractItemDelegate):
                         or item.limits_override is not None
                         or (item.tcp_name is not None and item.tcp_name != default_tcp),
                         on_settings_clicked=(
-                            (lambda i=item: self._settings_fn(i))
+                            weak_cb(self, "_settings_fn", item)
                             if self._settings_fn and not self.collision_free
                             else None
                         ),
                         on_go_to_clicked=(
-                            (lambda i=item: self._go_to_fn(i))
+                            weak_cb(self, "_go_to_fn", item)
                             if self._go_to_fn
-                            and item is self.selected_item
                             and item.selected_joint_config is not None
+                            and item is self.selected_item
                             else None
                         ),
                         cycle_time_s=item.cycle_time_s,
@@ -366,9 +412,7 @@ class PoseDelegate(ui.AbstractItemDelegate):
                         motion_type=item.motion_type,
                         item_index=item_idx,
                         collision_free=self.collision_free,
-                        on_changed=lambda idx, i=item: self._on_motion_type_changed(
-                            i, idx
-                        ),
+                        on_changed=weak_cb(self, "_on_motion_type_changed", item),
                         widgets_out=self._widgets,
                         subs_out=self._subs,
                     )
@@ -384,10 +428,10 @@ class PoseDelegate(ui.AbstractItemDelegate):
                             item_index=item_idx,
                             item_count=item_count,
                             is_visible=item.is_visible,
-                            on_move_up=lambda i=item: self._move_up_fn(i),
-                            on_move_down=lambda i=item: self._move_down_fn(i),
-                            on_toggle_visibility=lambda i=item: self._visibility_fn(i),
-                            on_remove=lambda i=item: self._remove_fn(i),
+                            on_move_up=weak_cb(self, "_move_up_fn", item),
+                            on_move_down=weak_cb(self, "_move_down_fn", item),
+                            on_toggle_visibility=weak_cb(self, "_visibility_fn", item),
+                            on_remove=weak_cb(self, "_remove_fn", item),
                             widgets_out=self._widgets,
                         )
                     else:
@@ -395,12 +439,13 @@ class PoseDelegate(ui.AbstractItemDelegate):
                         # motion type (see PoseModel.get_item_children).
                         build_joint_config_selector(
                             joint_configs=item.joint_configs,
+                            kinematic_configurations=item.kinematic_configurations,
                             selected_config_idx=item.selected_config_idx,
                             is_ghost_object=item.is_ghost_object,
                             ik_loading=item.ik_loading,
                             prim_path=item.prim_path,
-                            on_config_changed=lambda idx, i=item: (
-                                self._on_joint_config_changed(i, idx)
+                            on_config_changed=weak_cb(
+                                self, "_on_joint_config_changed", item
                             ),
                             widgets_out=self._widgets,
                             subs_out=self._subs,
@@ -412,7 +457,9 @@ class PoseDelegate(ui.AbstractItemDelegate):
                 ui.Spacer(width=4)
         self._building = False
 
-    def _build_detail_widget(self, model, item: PoseDetailItem, column_id: int) -> None:
+    def _build_detail_widget(
+        self, model: ui.AbstractItemModel, item: PoseDetailItem, column_id: int
+    ) -> None:
         parent = item.parent
         if column_id == 0:
             if item.detail_type == "tcp":

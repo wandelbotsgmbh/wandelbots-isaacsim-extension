@@ -1,3 +1,4 @@
+from typing import Callable
 from omni.kit.window.property.templates import SimplePropertyWidget
 from omni.kit.property.usd.prim_selection_payload import PrimSelectionPayload
 from .attribute_widget import AttributeWidget
@@ -6,23 +7,30 @@ import carb
 
 
 class SchemaComponent:
-    def __init__(self, title: str, schema: str, attributes_order: list[str] = []):
+    def __init__(
+        self,
+        title: str,
+        schema: type[Usd.APISchemaBase],
+        attributes_order: list[str] = [],
+    ):
         self.name: str = schema.__name__
         self.title: str = title
-        self.schema: str = schema
+        self.schema: type[Usd.APISchemaBase] = schema
         self.attributes_order: list[str] = attributes_order
 
     def is_present(self, prim: Usd.Prim) -> bool:
         """
         Check if the given prim has the schema.
         """
-        return prim.HasAPI(self.schema)
+        has_schema: bool = prim.HasAPI(self.schema)
+        return has_schema
 
     def can_add(self, prim: Usd.Prim) -> bool:
         """
         Check if the schema can be added to the given prim.
         """
-        return not prim.HasAPI(self.schema)
+        has_schema: bool = prim.HasAPI(self.schema)
+        return not has_schema
 
     def apply(self, prims: list[Usd.Prim]) -> None:
         for prim in prims:
@@ -53,13 +61,13 @@ class PropertyGroupFrameWidget(SimplePropertyWidget):
         self.id = id
 
         self._base_subwidgets: list[AttributeWidget] = []
-        self._base_enabled = []
+        self._base_enabled: list[bool] = []
         self._any_visible = False
         self._refresh_enabled = False
-        self.popup_populate_fns = {}
+        self.popup_populate_fns: dict[str, Callable] = {}
 
-    def add_schema(self, schema_component: SchemaComponent):
-        def on_remove_schema_fn(prims: list[Usd.Prim]):
+    def add_schema(self, schema_component: SchemaComponent) -> None:
+        def on_remove_schema_fn(prims: list[Usd.Prim]) -> None:
             schema_component.remove(prims)
             self.request_rebuild()
 
@@ -107,7 +115,7 @@ class PropertyGroupFrameWidget(SimplePropertyWidget):
         self._refresh_enabled = True
         super().request_rebuild()
 
-    def on_new_payload(self, payload: PrimSelectionPayload):
+    def on_new_payload(self, payload: PrimSelectionPayload) -> bool:
         self._any_visible = False
         self._refresh_enabled = False
         self.popup_populate_fns = {}
@@ -118,7 +126,7 @@ class PropertyGroupFrameWidget(SimplePropertyWidget):
             sub_widget.on_new_payload(payload)
 
         if len(payload) == 0:
-            self._base_enabled = False
+            self._base_enabled = []
             self._any_visible = False
             return True
 

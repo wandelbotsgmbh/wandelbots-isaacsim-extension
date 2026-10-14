@@ -47,8 +47,8 @@ class WandelbotsAssetBrowserModel(TreeFolderBrowserModel):
         stage: Usd.Stage,
         url: str,
         prim_path: Sdf.Path = None,
-        prim_name: str = None,
-    ):
+        prim_name: str | None = None,
+    ) -> Sdf.Path:
         """Make a new/unique prim path for the given url"""
         if prim_path is None or prim_path.isEmpty:
             if stage.HasDefaultPrim():

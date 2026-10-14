@@ -41,7 +41,7 @@ _VERSION_PROBE_TIMEOUT_S = 3.0
 _CELL_CALL_TIMEOUT_S = 10.0
 
 
-def _concise_api_error(e: Exception) -> str:
+def _concise_api_error(e: BaseException) -> str:
     """Short message from an SDK error, avoiding a full HTTP-header dump."""
     msg = str(e)
     body = getattr(e, "body", None)
@@ -58,12 +58,13 @@ def _concise_api_error(e: Exception) -> str:
 
 class NOVAInstancesAPI:
     def __init__(self):
-        self._instance_host_auth_mapping: dict[str, str] = {}
+        # A custom instance carries no auth, so its host maps to None.
+        self._instance_host_auth_mapping: dict[str, str | None] = {}
         # True once a refresh published a complete mapping; a missing host is
         # then final (see get_auth_config_id_from_host).
         self._auth_mapping_loaded = False
         # Partial mapping of the in-flight refresh, None otherwise.
-        self._auth_mapping_pending: dict[str, str] | None = None
+        self._auth_mapping_pending: dict[str, str | None] | None = None
 
     def get_auth_token_from_host(self, host: str) -> str | None:
         auth_config_id = self.get_auth_config_id_from_host(host)
@@ -98,7 +99,7 @@ class NOVAInstancesAPI:
         cloud, custom = await asyncio.to_thread(
             lambda: (self.get_cloud_instances(), self.get_custom_instances())
         )
-        reachable = [
+        reachable: list[NOVAInstance] = [
             instance
             for instances in cloud.values()
             for instance in instances
@@ -147,7 +148,7 @@ class NOVAInstancesAPI:
         self.get_custom_instances()
 
     def get_cloud_instances_by_auth(
-        self, auth_config_id: str, auth_mapping: dict[str, str] | None = None
+        self, auth_config_id: str, auth_mapping: dict[str, str | None] | None = None
     ) -> list[NOVACloudInstance]:
         """Instances of one provider.
 
@@ -161,7 +162,7 @@ class NOVAInstancesAPI:
             return []
 
         try:
-            instances_data = self._fetch_instances(auth_config_id, token)
+            instances_data = self._fetch_instances(auth_config_id)
             carb.log_verbose(
                 f"Retrieved {len(instances_data)} cloud instances from API"
             )
@@ -208,7 +209,7 @@ class NOVAInstancesAPI:
         # previous complete mapping or this one, and keeps resolving tokens while
         # a refresh is in flight. The in-flight flag only keeps such a lookup
         # from kicking off a second, blocking refresh of its own.
-        cloud_mapping: dict[str, str] = {}
+        cloud_mapping: dict[str, str | None] = {}
         self._auth_mapping_pending = cloud_mapping
         try:
             instances = {
@@ -254,7 +255,7 @@ class NOVAInstancesAPI:
 
     async def fetch_cells_for_instance(
         self, instance: NOVAInstance
-    ) -> Optional[list[NOVACellData]]:
+    ) -> list[NOVACellData]:
         try:
             carb.log_info(f"Fetching cells for instance {instance.host}...")
 
@@ -271,7 +272,10 @@ class NOVAInstancesAPI:
                 api_client = instance.create_api_client(
                     token=self.get_auth_token_from_host(instance.host)
                 )
-                if api_client.configuration.access_token is None:
+                if (
+                    api_client is not None
+                    and api_client.configuration.access_token is None
+                ):
                     carb.log_warn(
                         f"No valid token available for cloud instance {instance.display_name}"
                     )
@@ -314,7 +318,9 @@ class NOVAInstancesAPI:
                 except Exception as e:
                     carb.log_warn(f"Error closing API client: {e}")
 
-    def toggle_instance_status(self, auth_config_id: str, instance: NOVACloudInstance):
+    def toggle_instance_status(
+        self, auth_config_id: str, instance: NOVACloudInstance
+    ) -> None:
         try:
             new_status = "running" if instance.status == "stopped" else "stopped"
             token = get_auth_token(auth_config_id)
@@ -338,7 +344,7 @@ class NOVAInstancesAPI:
 
     async def _fetch_instance_version(
         self, api_client: wb_v2.ApiClient
-    ) -> Optional[str]:
+    ) -> Optional[Version]:
         try:
             carb.log_verbose("Fetching instance version...")
             system_api = wb_v2.SystemApi(api_client=api_client)
@@ -401,9 +407,9 @@ class NOVAInstancesAPI:
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
         # Filter out failed results
-        valid_results = []
+        valid_results: list[NOVACellData] = []
         for result in results:
-            if isinstance(result, Exception):
+            if isinstance(result, BaseException):
                 carb.log_warn(f"Failed to fetch cell data: {result}")
             elif result is not None:
                 valid_results.append(result)
@@ -434,9 +440,9 @@ class NOVAInstancesAPI:
                 return_exceptions=True,
             )
 
-            controllers_data = []
+            controllers_data: list[NOVAControllerData] = []
             for controller_name, result in zip(controller_names, results):
-                if isinstance(result, Exception):
+                if isinstance(result, BaseException):
                     carb.log_warn(
                         f"Error fetching data for controller {controller_name} "
                         f"in cell {cell_name}: {_concise_api_error(result)}"
@@ -506,7 +512,7 @@ class NOVAInstancesAPI:
             return "virtual/instances"
         return "instances"
 
-    def _fetch_instances(self, auth_config_id: str, token: str) -> list[NOVAInstance]:
+    def _fetch_instances(self, auth_config_id: str) -> list[dict]:
         token = get_auth_token(auth_config_id)
         if not token:
             carb.log_verbose(
@@ -521,20 +527,20 @@ class NOVAInstancesAPI:
             timeout=10,
         )
         response.raise_for_status()
-        instances = response.json().get("instances", [])
+        instances: list[dict] = response.json().get("instances", [])
         for instance in instances:
             instance["auth_config_id"] = auth_config_id
         return instances
 
-    def _create_cloud_instance(self, data: dict) -> NOVACloudInstance:
+    def _create_cloud_instance(self, data: dict) -> Optional[NOVACloudInstance]:
         if not self._is_valid_instance_data(data):
-            return []
+            return None
 
         try:
             return NOVACloudInstance(**data)
         except Exception as e:
             carb.log_warn(f"Skipping invalid instance data: {e}")
-            return []
+            return None
 
     def _is_valid_instance_data(self, data: dict) -> bool:
         required_fields = [

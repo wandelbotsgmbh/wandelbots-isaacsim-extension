@@ -6,7 +6,8 @@ import asyncio
 import json
 import math
 from dataclasses import replace
-from typing import TYPE_CHECKING, Callable
+from collections.abc import Coroutine
+from typing import TYPE_CHECKING, Any, Callable
 
 import carb
 import numpy as np
@@ -25,9 +26,11 @@ import wandelbots_api_client.v2 as wb_v2
 import wandelbots_api_client.v2.models as wb_v2_models
 
 from wandelbots.omni.ui.tool.trajectory_planner.pose_tree_widget import (
+    PoseItem,
     PoseModel,
 )
 from wandelbots.omni.ui.tool.trajectory_planner.service import (
+    TrajectoryPlannerService,
     get_trajectory_planner_service,
 )
 from wandelbots.omni.datatypes import WSPose
@@ -168,7 +171,8 @@ def _build_motion_commands(
         )
         carb.log_info(
             f"  Motion command {i}: {mt} → "
-            f"pos={list(nova_pose.position)}, orient={list(nova_pose.orientation)}"
+            f"pos={list(nova_pose.position or [])}, "
+            f"orient={list(nova_pose.orientation or [])}"
         )
 
     return commands
@@ -242,7 +246,15 @@ def _speeds_to_colors(
     return colors
 
 
-def _group_indices_by_tcp(items, default_tcp: str | None) -> list[list[int]]:
+def _solid_color(trajectory_color: list[float]) -> tuple[int, int, int]:
+    """The 0..1 RGB kept in the settings as the 0..255 triple a curve takes."""
+    red, green, blue = (int(channel * 255) for channel in trajectory_color[:3])
+    return red, green, blue
+
+
+def _group_indices_by_tcp(
+    items: list[PoseItem], default_tcp: str | None
+) -> list[list[int]]:
     """Group target-pose indices into contiguous runs sharing one effective TCP.
 
     Effective TCP = ``item.tcp_name or default_tcp``. Each run is planned with its
@@ -281,7 +293,7 @@ def failed_pose_index(
     return run[min(command_index, len(run) - 1)] + 1
 
 
-def mark_planning_failure(items, failed_index: int | None) -> None:
+def mark_planning_failure(items: list[PoseItem], failed_index: int | None) -> None:
     """Set the per-pose ``planned`` flags after a failed plan.
 
     Poses before the failure planned fine, the failing pose is marked False (red
@@ -295,7 +307,7 @@ def mark_planning_failure(items, failed_index: int | None) -> None:
             item.planned = index < failed_index
 
 
-def _failure_notification(items, failed_index: int | None) -> str:
+def _failure_notification(items: list[PoseItem], failed_index: int | None) -> str:
     if failed_index is None or not 0 <= failed_index < len(items):
         return "Planning failed. See log for details."
     name = items[failed_index].name_model.get_value_as_string()
@@ -550,7 +562,9 @@ class PlanningOrchestrator:
                         status=nm.NotificationStatus.WARNING,
                     )
                     return
-                first_pose.joint_configs = ik_result.joint_configs
+                first_pose.set_ik_solutions(
+                    ik_result.joint_configs, ik_result.kinematic_configurations
+                )
                 first_pose.selected_config_idx = 0
             except Exception as exc:
                 carb.log_warn(f"IK for start pose failed: {exc}")
@@ -562,6 +576,14 @@ class PlanningOrchestrator:
                 return
 
         start_joint_position = first_pose.selected_joint_config
+        if start_joint_position is None:
+            nm.post_notification(
+                "No joint configuration for the start pose. Cannot plan.",
+                duration=5.0,
+                status=nm.NotificationStatus.WARNING,
+            )
+            return
+
         target_poses = poses[1:]
 
         # A pose edited just before Plan/Replan may not yet have had its IK
@@ -590,7 +612,9 @@ class PlanningOrchestrator:
                         tcp_name=tcp,
                         collision_setup_name=self._get_collision_setup(),
                     )
-                    item.joint_configs = ik_result.joint_configs
+                    item.set_ik_solutions(
+                        ik_result.joint_configs, ik_result.kinematic_configurations
+                    )
                     item.selected_config_idx = 0
                     item.reachable = bool(ik_result.joint_configs)
                 except Exception as exc:
@@ -974,7 +998,9 @@ class PlanningOrchestrator:
             # (version on success, None when storage was skipped or failed).
             self._events.plan_stored.emit(version)
 
-    async def _next_export_version(self, store_api, cell: str, key: str) -> str:
+    async def _next_export_version(
+        self, store_api: wb_v2.StoreObjectApi, cell: str, key: str
+    ) -> str:
         """Next export version tag ("v1", "v2", ...).
 
         Reads the version of the previously stored plan at ``key`` and increments
@@ -1039,6 +1065,8 @@ class PlanningOrchestrator:
         if not mg_prim_path or stage is None:
             return None
         parent_path = self._visualization_parent_path()
+        if parent_path is None:
+            return None
         mg_prim = stage.GetPrimAtPath(mg_prim_path)
         link0 = (
             get_link_0_from_motion_group_prim(mg_prim)
@@ -1049,21 +1077,25 @@ class PlanningOrchestrator:
 
         # inv(parent_world) @ link0_world — the parent-relative pose of link_0.
         base = PrimUtils.get_relative_prim_pose(parent_path, link0_path)
+        base_pose: list[float] = list(base.pose)
 
         offset = self._mounting_offset()
         rotation = self._mounting_rotation()
         if not offset and not rotation:
-            return list(base.pose)
+            return base_pose
         # Compose the mounting offset in the link_0 frame: rotate first, then
         # translate (mounting_matrix = T @ R).
-        matrix = PrimUtils.pose_to_matrix(base.pose)
+        matrix = PrimUtils.pose_to_matrix(base_pose)
         mounting_matrix = np.eye(4)
         if rotation:
             rx, ry, rz = euler_to_rotvec(list(rotation), order="xyz", degrees=True)
             mounting_matrix[:3, :3] = rotvec_to_matrix(rx, ry, rz)
         if offset:
             mounting_matrix[0, 3], mounting_matrix[1, 3], mounting_matrix[2, 3] = offset
-        return PrimUtils.matrix_to_pose(matrix @ mounting_matrix).tolist()
+        mounted_pose: list[float] = PrimUtils.matrix_to_pose(
+            matrix @ mounting_matrix
+        ).tolist()
+        return mounted_pose
 
     def visualize_segment(
         self,
@@ -1091,7 +1123,7 @@ class PlanningOrchestrator:
             )
         )
 
-    def _start_segment_visualization(self, render) -> None:
+    def _start_segment_visualization(self, render: Coroutine[Any, Any, None]) -> None:
         task = run_coroutine(render)
         self._segment_visualize_tasks.add(task)
         task.add_done_callback(self._segment_visualize_tasks.discard)
@@ -1111,7 +1143,8 @@ class PlanningOrchestrator:
         api_config = self._get_api_config()
         params = self._get_stream_params()
         mg_prim_path = self._get_mg_prim_path()
-        if not api_config or not params or not mg_prim_path:
+        parent_prim_path = self._visualization_parent_path()
+        if not api_config or not params or not mg_prim_path or not parent_prim_path:
             return
         cell, controller, motion_group = params
         try:
@@ -1138,7 +1171,7 @@ class PlanningOrchestrator:
             get_trajectory_builder().create_trajectory(
                 TrajectoryData(
                     name=name,
-                    parent_prim_path=self._visualization_parent_path(),
+                    parent_prim_path=parent_prim_path,
                     poses=tcp_poses,
                     options=TrajectoryOptions(color=color, width=4.0),
                     container_pose=self._container_pose(),
@@ -1168,7 +1201,9 @@ class PlanningOrchestrator:
             except asyncio.CancelledError:
                 pass
 
-        task = run_coroutine(self._do_visualize_trajectory(trajectory_color))
+        task: asyncio.Task[bool] = run_coroutine(
+            self._do_visualize_trajectory(trajectory_color)
+        )
         self._visualize_task = task
         try:
             return await task
@@ -1182,10 +1217,12 @@ class PlanningOrchestrator:
         api_config = self._get_api_config()
         params = self._get_stream_params()
         mg_prim_path = self._get_mg_prim_path()
+        parent_prim_path = self._visualization_parent_path()
         if (
             not api_config
             or not params
             or not mg_prim_path
+            or not parent_prim_path
             or not self._planned_joint_trajectory
         ):
             carb.log_warn(
@@ -1230,7 +1267,9 @@ class PlanningOrchestrator:
             # Color by TCP speed (green=fast, red=slow) when the velocity-coloring
             # setting is on and timing is available; otherwise use the solid color.
             settings = self._get_settings()
-            color: object = tuple(int(c * 255) for c in trajectory_color)
+            color: tuple[int, int, int] | list[tuple[int, int, int]] = _solid_color(
+                trajectory_color
+            )
             if (
                 settings.get("velocity_coloring", False)
                 and preview_times
@@ -1247,7 +1286,7 @@ class PlanningOrchestrator:
             await trajectory_builder.create_trajectory_async(
                 TrajectoryData(
                     name=self._trajectory_name,
-                    parent_prim_path=self._visualization_parent_path(),
+                    parent_prim_path=parent_prim_path,
                     poses=tcp_poses,
                     options=TrajectoryOptions(
                         color=color,
@@ -1274,7 +1313,7 @@ class PlanningOrchestrator:
 
     async def _draw_via_point_markers(
         self,
-        service,
+        service: TrajectoryPlannerService,
         api_config: ApiConfiguration,
         params: tuple[str, str, str],
         tcp_name: str | None,
@@ -1314,10 +1353,10 @@ class PlanningOrchestrator:
             # Preserve the velocity gradient: when the curve was drawn with a
             # per-segment color list, re-apply it rather than collapsing it to a
             # single solid color picked in settings.
-            color: object = (
+            color: tuple[int, int, int] | list[tuple[int, int, int]] = (
                 self._last_color_list
                 if self._last_color_list is not None
-                else tuple(int(c * 255) for c in trajectory_color)
+                else _solid_color(trajectory_color)
             )
             trajectory_builder.update_trajectory(
                 self._trajectory_name,

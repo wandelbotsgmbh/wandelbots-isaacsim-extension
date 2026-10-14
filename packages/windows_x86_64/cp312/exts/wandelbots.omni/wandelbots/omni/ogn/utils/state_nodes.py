@@ -15,9 +15,9 @@ class TruthTable:
 def create_truth_table_node(
     graph_path: str,
     truth_table: TruthTable,
-    name="TruthTable",
-    include_undefined_state=True,
-):
+    name: str = "TruthTable",
+    include_undefined_state: bool = True,
+) -> None:
     # bool nodes all n inputs which are named like a,b,c,d ... like the function _generate_letter_list generates
     bool_and_input_mapping = dict(
         zip(
@@ -143,9 +143,9 @@ def create_range_select_node(
         ("Range 1", 0.0, RangeCompare.LESS_THAN),
         ("Range 2", 1.0, RangeCompare.LESS_THAN_OR_EQUAL),
     ],
-    name="TruthTable",
-    include_out_of_range_state=True,
-):
+    name: str = "TruthTable",
+    include_out_of_range_state: bool = True,
+) -> None:
     input_name = "value"
     # Buffers just pass the input values. This is needed because the ogn api call fails if multiple targets for a compound input are used.
     buffer_name = f"Buffer_{input_name}"
@@ -154,7 +154,8 @@ def create_range_select_node(
     compound_connect = []
     compound_nodes: dict[str, str] = dict()
     compound_promote = []
-    compare_values = []
+    # Holds both the comparison operator and the value it compares against.
+    compare_values: list[tuple[str, str | float]] = []
 
     previous_state_branch_name = None
     for range_name, range_compare_value, range_operation in ranges:
@@ -247,7 +248,7 @@ def create_range_select_node(
 
 def _generate_letter_list(n):
     letters = string.ascii_lowercase
-    result = []
+    result: list[str] = []
     length = 1
 
     while len(result) < n:

@@ -1,4 +1,4 @@
-from typing import cast
+from typing import Callable, cast
 import omni.kit.notification_manager as nm
 from pxr import Usd
 import omni
@@ -119,14 +119,14 @@ class CollisionLoadSetupForm:
                     def assign_collision_setup(
                         collision_setup: str,
                         weak_self: CollisionLoadSetupForm = weakref.proxy(self),
-                    ):
+                    ) -> None:
                         weak_self._collision_setup_name = collision_setup
                         weak_self._deferred_build_ui()
 
                     def on_setups_loaded(
                         setups: list[str],
                         weak_self: CollisionLoadSetupForm = weakref.proxy(self),
-                    ):
+                    ) -> None:
                         # The remembered setup may be gone from the instance,
                         # and the Load button must not stay enabled for it.
                         if (
@@ -162,7 +162,7 @@ class CollisionLoadSetupForm:
                     def assign_prim(
                         prim: Usd.Prim,
                         weak_self: CollisionLoadSetupForm = weakref.proxy(self),
-                    ):
+                    ) -> None:
                         weak_self._motion_group_prim = prim
                         weak_self._deferred_build_ui()
 
@@ -179,8 +179,10 @@ class CollisionLoadSetupForm:
                 def _overlay_color_changed(
                     model: ui.AbstractItemModel,
                     item: ui.AbstractItem,
-                    weak_self=weakref.ref(self),
-                ):
+                    weak_self: Callable[
+                        [], CollisionLoadSetupForm | None
+                    ] = weakref.ref(self),
+                ) -> None:
                     self_instance = weak_self()
 
                     if not self_instance:
@@ -310,7 +312,7 @@ class CollisionLoadSetupForm:
         self._instance_picker.reset_selection()
         self._instance_picker.refresh()
 
-    def _on_stage_event(self, event: carb.events.IEvent):
+    def _on_stage_event(self, event: carb.events.IEvent) -> None:
         if event.type == int(omni.usd.StageEventType.OPENED):
             self._stage = omni.usd.get_context().get_stage()
             self.reset()
@@ -327,11 +329,20 @@ class CollisionLoadSetupForm:
             )
             return
 
-        collision_world_overlay: overlay.CollisionWorldOverlay = (
-            get_overlay_registry().get_overlay(overlay.COLLISION_WORLD_OVERLAY_NAME)
+        collision_setup_name = self._collision_setup_name
+        if collision_setup_name is None:
+            nm.post_notification(
+                text="Select a collision setup before loading.",
+                status=nm.NotificationStatus.WARNING,
+            )
+            return
+
+        # The registry is keyed by name, so it can only hand back the base type.
+        collision_world_overlay = get_overlay_registry().get_overlay(
+            overlay.COLLISION_WORLD_OVERLAY_NAME
         )
 
-        if not collision_world_overlay:
+        if not isinstance(collision_world_overlay, overlay.CollisionWorldOverlay):
             nm.post_notification(
                 text="Collision World Overlay is not registered.",
                 status=nm.NotificationStatus.WARNING,
@@ -341,7 +352,7 @@ class CollisionLoadSetupForm:
             # Static colliders live in the stage world frame, which is where the
             # overlay's None fallback anchors them.
             base_prim=None,
-            collision_setup_name=self._collision_setup_name,
+            collision_setup_name=collision_setup_name,
             api_configuration=get_instances_api().get_api_configuration_for_instance(
                 instance
             ),
@@ -350,9 +361,9 @@ class CollisionLoadSetupForm:
         )
 
     def _request_clear_collision_setup(self):
-        collision_world_overlay: overlay.CollisionWorldOverlay = (
-            get_overlay_registry().get_overlay(overlay.COLLISION_WORLD_OVERLAY_NAME)
+        collision_world_overlay = get_overlay_registry().get_overlay(
+            overlay.COLLISION_WORLD_OVERLAY_NAME
         )
-        if not collision_world_overlay:
+        if not isinstance(collision_world_overlay, overlay.CollisionWorldOverlay):
             return
         collision_world_overlay.selection = None

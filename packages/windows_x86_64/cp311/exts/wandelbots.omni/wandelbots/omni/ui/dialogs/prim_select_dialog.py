@@ -1,13 +1,14 @@
 import asyncio
 import sys
 import weakref
-from functools import partial
 from typing import Callable
 
 import omni.ui as ui
 from omni.kit.widget.stage import StageWidget
 from omni.kit.property.usd.relationship import SelectionWatch
 from pxr import Usd
+
+from wandelbots.omni.ui.utils import weak_cb
 
 
 class PrimSelectDialog:
@@ -27,9 +28,9 @@ class PrimSelectDialog:
         self._selected_prims: list[Usd.Prim] = []
 
         self._modal_window = modal_window
-        self._prims_selection_limit = None
+        self._prims_selection_limit: int | None = None
 
-        self._show_result_future: asyncio.Future = None
+        self._show_result_future: asyncio.Future[list[Usd.Prim] | None] | None = None
 
         def on_window_visibility_changed(visible):
             if not visible:
@@ -66,22 +67,15 @@ class PrimSelectDialog:
                     self._button = ui.Button(
                         self._select_btn_label,
                         height=10,
-                        clicked_fn=partial(
-                            PrimSelectDialog._on_select,
-                            weak_self=weakref.ref(self),
-                        ),
+                        clicked_fn=weak_cb(self, "_on_select"),
                         enabled=False,
                         identifier="select_button",
                     )
 
-    @staticmethod
-    def _on_select(weak_self: weakref):
-        weak_self: PrimSelectDialog = weak_self()
-        if not weak_self:
-            return
-
-        weak_self._show_result_future.set_result(weak_self._selected_prims)
-        weak_self._window.visible = False
+    def _on_select(self):
+        if self._show_result_future is not None:
+            self._show_result_future.set_result(self._selected_prims)
+        self._window.visible = False
 
     def clean(self):
         self._window.set_visibility_changed_fn(None)
@@ -94,9 +88,9 @@ class PrimSelectDialog:
 
     async def show(
         self,
-        prims_selection_limit,
+        prims_selection_limit: int,
         prim_filter_fn: Callable[[Usd.Prim], bool] = lambda _: True,
-    ) -> list[str] | None:
+    ) -> list[Usd.Prim] | None:
         self._prims_selection_limit = prims_selection_limit
         self._prim_filter_fn = prim_filter_fn
 
@@ -108,11 +102,14 @@ class PrimSelectDialog:
                 {"prim_filter": self._prim_filter_fn}, True
             )
 
-        self._show_result_future = asyncio.get_event_loop().create_future()
-        await self._show_result_future
-        return self._show_result_future.result()
+        show_result_future: asyncio.Future[list[Usd.Prim] | None] = (
+            asyncio.get_event_loop().create_future()
+        )
+        self._show_result_future = show_result_future
+        await show_result_future
+        return show_result_future.result()
 
-    def _on_selection_changed(self, paths: list[str]):
+    def _on_selection_changed(self, paths: list[str]) -> None:
         stage: Usd.Stage = self._weak_stage()
         # Preserve selection order: keep existing prims that are still selected,
         # then append newly selected prims at the end.
@@ -128,10 +125,13 @@ class PrimSelectDialog:
 
         if self._button:
             self._button.enabled = len(self._selected_prims) > 0
-        if self._prims_selection_limit > 1:
-            if self._prims_selection_limit < sys.maxsize:
-                self._button.text = f"{self._select_btn_label} ({len(self._selected_prims)}/{self._prims_selection_limit})"
-            else:
-                self._button.text = (
-                    f"{self._select_btn_label} ({len(self._selected_prims)})"
-                )
+
+        selection_limit = self._prims_selection_limit
+        if selection_limit is None or selection_limit <= 1:
+            return
+        if selection_limit < sys.maxsize:
+            self._button.text = f"{self._select_btn_label} ({len(self._selected_prims)}/{selection_limit})"
+        else:
+            self._button.text = (
+                f"{self._select_btn_label} ({len(self._selected_prims)})"
+            )

@@ -48,7 +48,8 @@ def collision_enabled(prim: Usd.Prim) -> bool:
 def authored_approximation(prim: Usd.Prim, time: Usd.TimeCode) -> str | None:
     if not prim.HasAttribute(_APPROXIMATION_ATTRIBUTE):
         return None
-    return prim.GetAttribute(_APPROXIMATION_ATTRIBUTE).Get(time)
+    approximation: str | None = prim.GetAttribute(_APPROXIMATION_ATTRIBUTE).Get(time)
+    return approximation
 
 
 def expand_collider_prims(
@@ -102,7 +103,11 @@ def _bounding_sphere_shell(points: list[_Point]) -> list[_Point]:
     corners = aabb_corners(points)
     if not corners:
         return []
-    center = tuple((corners[0][axis] + corners[-1][axis]) / 2.0 for axis in range(3))
+    center = (
+        (corners[0][0] + corners[-1][0]) / 2.0,
+        (corners[0][1] + corners[-1][1]) / 2.0,
+        (corners[0][2] + corners[-1][2]) / 2.0,
+    )
     return sphere_shell(math.dist(corners[0], corners[-1]) / 2.0, center)
 
 
@@ -172,6 +177,11 @@ def convex_hull_points_and_faces(
     if not used_indices:
         return [], []
     reindexed = {old: new for new, old in enumerate(used_indices)}
-    vertices = [tuple(hull_points[index]) for index in used_indices]
-    triangles = [tuple(reindexed[index] for index in face) for face in faces]
+    vertices = [
+        (hull_points[index][0], hull_points[index][1], hull_points[index][2])
+        for index in used_indices
+    ]
+    triangles = [
+        (reindexed[face[0]], reindexed[face[1]], reindexed[face[2]]) for face in faces
+    ]
     return vertices, triangles

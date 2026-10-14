@@ -1,8 +1,9 @@
 import io
+import json
 from typing import Literal, Optional, Annotated
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 from pydantic import BaseModel, Field, ConfigDict, model_validator
 
 #: The twelve edges of a box, as index pairs into the eight corners produced
@@ -23,7 +24,11 @@ BOX_EDGES = (
 )
 
 
-def draw_wireframe(draw, corners: list[tuple[float, float]], colour) -> None:
+def draw_wireframe(
+    draw: ImageDraw.ImageDraw,
+    corners: list[tuple[float, float]],
+    colour: tuple[int, ...],
+) -> None:
     """Draw the twelve edges of a projected box, or nothing.
 
     `project_box_corners` answers an empty list for a box the camera cannot
@@ -38,9 +43,9 @@ def draw_wireframe(draw, corners: list[tuple[float, float]], colour) -> None:
 
 def project_box_corners(
     bbox: tuple[float, float, float, float, float, float],
-    local_to_world,
-    view,
-    projection,
+    local_to_world: np.ndarray,
+    view: np.ndarray,
+    projection: np.ndarray,
     resolution: tuple[int, int],
 ) -> list[tuple[float, float]]:
     """The eight corners of a 3D box, as pixel coordinates.
@@ -82,6 +87,30 @@ def project_box_corners(
 #: and is what every existing caller gets; jpeg is a fraction of the size on a
 #: rendered frame, which matters when the capture is polled rather than taken
 #: once.
+#: Said once: every capture result carries the matrix under the same name with
+#: the same meaning, and a reader of one has read them all.
+INTRINSICS_DESCRIPTION = (
+    "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in "
+    "pixels, computed for the requested capture resolution."
+)
+
+
+#: Name of the response header every camera capture answers with. A capture may
+#: return PNG or JPEG bytes, and the colour capture has no json form at all, so
+#: the matrix cannot live in a response model the way it does on the depth
+#: capture. A header carries it whatever the content type is.
+CAMERA_INTRINSICS_HEADER = "X-Camera-Intrinsics"
+
+
+def intrinsics_header_value(matrix: list[list[float]]) -> str:
+    """The 3x3 K matrix as the header value, compact and on one line.
+
+    A header value carrying a newline truncates the response, so the separators
+    are explicit rather than left to json's defaults.
+    """
+    return json.dumps(matrix, separators=(",", ":"))
+
+
 IMAGE_RESULT_TYPES = ("rgb_png", "jpeg")
 
 ImageResultType = Literal["rgb_png", "jpeg"]
@@ -170,7 +199,7 @@ class BaseFisheyeParams(BaseModel):
 class CameraParams(BaseCameraParams):
     fisheye_properties: Optional[BaseFisheyeParams] = Field(
         None,
-        description="Fisheye specific parameters, required if camera_model is 'fisheye_properties'",
+        description="Fisheye specific parameters, required if camera_model is 'fisheyePolynomial'",
     )
 
     camera_intrinsics: list[list[float]] = Field(
@@ -188,12 +217,9 @@ class CameraParams(BaseCameraParams):
 
     @model_validator(mode="after")
     def validate_fisheye_properties(self):
-        if (
-            self.camera_model == "fisheye_properties"
-            and self.fisheye_properties is None
-        ):
+        if self.camera_model == "fisheyePolynomial" and self.fisheye_properties is None:
             raise ValueError(
-                "fisheye_properties is required when camera_model is 'fisheye_properties'"
+                "fisheye_properties is required when camera_model is 'fisheyePolynomial'"
             )
         return self
 
@@ -231,11 +257,7 @@ class DepthCaptureResult(BaseModel):
         "surface along the viewing ray), in the unit named by `unit`. Pixels "
         "without geometry (infinite range) are returned as 0.0.",
     )
-    camera_intrinsics: IntrinsicsMatrix = Field(
-        ...,
-        description="3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], "
-        "[0, 0, 1]] in pixels, computed for the requested capture resolution.",
-    )
+    camera_intrinsics: IntrinsicsMatrix = Field(..., description=INTRINSICS_DESCRIPTION)
     unit: DepthUnit = Field(
         "mm",
         description="Length unit the depth values are expressed in.",
@@ -254,6 +276,7 @@ class PointCloud(BaseModel):
     normals: list[list[float]] = Field(
         ..., description="List of surface normals for each point"
     )
+    camera_intrinsics: IntrinsicsMatrix = Field(..., description=INTRINSICS_DESCRIPTION)
 
     model_config = ConfigDict(title="Point Cloud")
 
@@ -305,6 +328,7 @@ class InstanceSegmentationData(BaseModel):
     info: InstanceSegmentationInfo = Field(
         ..., description="Instance segmentation metadata"
     )
+    camera_intrinsics: IntrinsicsMatrix = Field(..., description=INTRINSICS_DESCRIPTION)
 
 
 class SemanticSegmentationData(BaseModel):
@@ -312,6 +336,37 @@ class SemanticSegmentationData(BaseModel):
     info: SemanticSegmentationInfo = Field(
         ..., description="Semantic segmentation metadata"
     )
+    camera_intrinsics: IntrinsicsMatrix = Field(..., description=INTRINSICS_DESCRIPTION)
+
+
+class NormalsCaptureResult(BaseModel):
+    """Surface normals and the matrix needed to interpret them."""
+
+    normals: list[list[list[float]]] = Field(
+        ...,
+        description="Per-pixel surface normal. Pixels without geometry carry no "
+        "normal and are returned as 0.0, since JSON cannot represent the "
+        "non-finite value the annotator puts there.",
+    )
+    camera_intrinsics: IntrinsicsMatrix = Field(..., description=INTRINSICS_DESCRIPTION)
+
+
+class BoundingBox2DCaptureResult(BaseModel):
+    """Pixel-space boxes and the matrix they were measured with."""
+
+    bounding_boxes: list[BoundingBox2D] = Field(
+        ..., description="One entry per labelled object in view."
+    )
+    camera_intrinsics: IntrinsicsMatrix = Field(..., description=INTRINSICS_DESCRIPTION)
+
+
+class BoundingBox3DCaptureResult(BaseModel):
+    """Oriented boxes and the matrix that projects them."""
+
+    bounding_boxes: list[BoundingBox3D] = Field(
+        ..., description="One entry per labelled object in view."
+    )
+    camera_intrinsics: IntrinsicsMatrix = Field(..., description=INTRINSICS_DESCRIPTION)
 
 
 SYNTHETIC_DATA_CAPTURE_TYPES = Literal[

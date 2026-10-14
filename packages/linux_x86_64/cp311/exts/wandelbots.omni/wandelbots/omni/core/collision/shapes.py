@@ -12,17 +12,16 @@ from wandelbots.omni.core.collision.authored_geometry import (
 )
 from wandelbots.omni.utils.prims import PrimUtils
 from wandelbots.omni.utils.scene import SceneUtils
-from wandelbots.omni.datatypes import WSPose
 
 
 # Scales come out of a matrix decomposition, so they are never exactly equal.
 _SCALE_TOLERANCE = 1e-6
 
 
-def _is_uniform_scale(scale) -> bool:
-    return Gf.IsClose(scale[0], scale[1], _SCALE_TOLERANCE) and Gf.IsClose(
-        scale[0], scale[2], _SCALE_TOLERANCE
-    )
+def _is_uniform_scale(scale: Gf.Vec3d) -> bool:
+    x_matches_y: bool = Gf.IsClose(scale[0], scale[1], _SCALE_TOLERANCE)
+    x_matches_z: bool = Gf.IsClose(scale[0], scale[2], _SCALE_TOLERANCE)
+    return x_matches_y and x_matches_z
 
 
 class ConvexHull(pydantic.BaseModel):
@@ -78,13 +77,10 @@ def plane_to_collider(prim: Usd.Prim) -> Collider | None:
 
     return Collider(
         shape=Plane(shape_type="plane"),
-        pose=cast(
-            WSPose,
-            PrimUtils.get_prim_pose(
-                prim.GetPath().pathString,
-                rotation_type="cartesian",
-                coordinate_system="world",
-            ),
+        pose=PrimUtils.get_prim_pose(
+            prim.GetPath().pathString,
+            rotation_type="cartesian",
+            coordinate_system="world",
         ).to_nova_pose(),
         prim_path=prim.GetPath().pathString,
     )
@@ -108,11 +104,8 @@ def sphere_to_collider(prim: Usd.Prim) -> Collider | None:
             shape_type="sphere",
             radius=SceneUtils.value_to_millimeters(radius * scale[0]),
         ),
-        pose=cast(
-            WSPose,
-            PrimUtils.get_prim_pose(
-                prim_path, rotation_type="cartesian", coordinate_system="world"
-            ),
+        pose=PrimUtils.get_prim_pose(
+            prim_path, rotation_type="cartesian", coordinate_system="world"
         ).to_nova_pose(),
         prim_path=prim_path,
     )
@@ -130,11 +123,8 @@ def cube_to_collider(prim: Usd.Prim) -> Collider:
             size_z=SceneUtils.value_to_millimeters(size * scale[2]),
             box_type="FULL",
         ),
-        pose=cast(
-            WSPose,
-            PrimUtils.get_prim_pose(
-                prim_path, rotation_type="cartesian", coordinate_system="world"
-            ),
+        pose=PrimUtils.get_prim_pose(
+            prim_path, rotation_type="cartesian", coordinate_system="world"
         ).to_nova_pose(),
         prim_path=prim_path,
     )
@@ -166,11 +156,8 @@ def cylinder_to_collider(prim: Usd.Prim) -> Collider | None:
             radius=SceneUtils.value_to_millimeters(radius * scale[0]),
             height=SceneUtils.value_to_millimeters(height * scale[0]),
         ),
-        pose=cast(
-            WSPose,
-            PrimUtils.get_prim_pose(
-                prim_path, rotation_type="cartesian", coordinate_system="world"
-            ),
+        pose=PrimUtils.get_prim_pose(
+            prim_path, rotation_type="cartesian", coordinate_system="world"
         ).to_nova_pose(),
         prim_path=prim_path,
     )
@@ -203,11 +190,8 @@ def capsule_to_collider(prim: Usd.Prim) -> Collider | None:
             radius=SceneUtils.value_to_millimeters(radius * scale[0]),
             height=SceneUtils.value_to_millimeters(height * scale[0]),
         ),
-        pose=cast(
-            WSPose,
-            PrimUtils.get_prim_pose(
-                prim_path, rotation_type="cartesian", coordinate_system="world"
-            ),
+        pose=PrimUtils.get_prim_pose(
+            prim_path, rotation_type="cartesian", coordinate_system="world"
         ).to_nova_pose(),
         prim_path=prim_path,
     )
@@ -239,13 +223,10 @@ def _hull_collider_from_local_points(
         vertices.append([scaled[0], scaled[1], scaled[2]])
     return Collider(
         shape=ConvexHull(shape_type="convex_hull", vertices=vertices),
-        pose=cast(
-            WSPose,
-            PrimUtils.get_prim_pose(
-                prim.GetPath().pathString,
-                rotation_type="cartesian",
-                coordinate_system="world",
-            ),
+        pose=PrimUtils.get_prim_pose(
+            prim.GetPath().pathString,
+            rotation_type="cartesian",
+            coordinate_system="world",
         ).to_nova_pose(),
         prim_path=prim.GetPath().pathString,
     )
@@ -328,7 +309,7 @@ def get_convex_hull_vertex_count(
     """
     total = {"n": 0}
 
-    def _on_result(convexes: list[physx_bindings.PhysxConvexMeshData]):
+    def _on_result(convexes: list[physx_bindings.PhysxConvexMeshData]) -> None:
         total["n"] = sum(len(hull.vertices) for hull in convexes)
 
     physx_cooking_instance.request_convex_collision_representation(
@@ -345,14 +326,14 @@ def get_convex_hull_colliders(
     stage_id: int,
     prim: Usd.Prim,
     prim_id: int,
-):
+) -> dict[tuple[str, int], Collider]:
     """Get the convex hull colliders for a given prim.
 
     Returns a dictionary of colliders with the key being a tuple of (prim_path, hull_index).
     """
     colliders: dict[tuple[str, int], Collider] = {}
 
-    def on_convex_result(convexes: list[physx_bindings.PhysxConvexMeshData]):
+    def on_convex_result(convexes: list[physx_bindings.PhysxConvexMeshData]) -> None:
         carb.log_verbose(f"Convex result: shape_count={len(convexes)}")
 
         _, _, scale = PrimUtils.get_world_transform_xform(prim)
@@ -384,13 +365,10 @@ def get_convex_hull_colliders(
 
             colliders[(prim.GetPath().pathString, hull_index)] = Collider(
                 shape=ConvexHull(shape_type="convex_hull", vertices=mesh_vertices),
-                pose=cast(
-                    WSPose,
-                    PrimUtils.get_prim_pose(
-                        prim.GetPath().pathString,
-                        rotation_type="cartesian",
-                        coordinate_system="world",
-                    ),
+                pose=PrimUtils.get_prim_pose(
+                    prim.GetPath().pathString,
+                    rotation_type="cartesian",
+                    coordinate_system="world",
                 ).to_nova_pose(),
                 prim_path=prim.GetPath().pathString,
             )

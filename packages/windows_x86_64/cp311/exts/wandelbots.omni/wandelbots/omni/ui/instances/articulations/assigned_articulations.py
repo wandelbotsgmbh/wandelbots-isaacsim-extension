@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Callable, Optional
+import re
+from typing import Any, Callable, Optional
 
 import omni.ui as ui
 
@@ -30,14 +31,16 @@ class AssignedArticulations(ui.VStack):
         instance: NOVAInstance,
         instances_service: NOVAInstancesService,
         on_connection_changed: Optional[Callable[[], None]] = None,
-        **kwargs,
-    ):
+        on_row_changed: Optional[Callable[[], None]] = None,
+        **kwargs: Any,
+    ) -> None:
         kwargs.setdefault("height", 0)
         super().__init__(**kwargs)
 
         self._instance = instance
         self._instances_service = instances_service
         self._on_connection_changed = on_connection_changed
+        self._on_row_changed = on_row_changed
         self._motion_group_sections: list[MotionGroupSection] = []
 
         self._build()
@@ -62,6 +65,7 @@ class AssignedArticulations(ui.VStack):
                         controller=controller,
                         motion_group=mg,
                         on_connection_changed=self._on_connection_changed,
+                        on_row_changed=self._on_row_changed,
                     )
                     self._motion_group_sections.append(mg_section)
                 if not motion_groups:
@@ -124,4 +128,38 @@ class AssignedArticulations(ui.VStack):
             groups.append((controller, motion_group))
             covered_prim_paths.add(config.prim_path)
 
-        return groups
+        return sorted_motion_groups(groups)
+
+
+def sorted_motion_groups(
+    groups: list[tuple[NOVAControllerData, NOVAMotionGroupData]],
+) -> list[tuple[NOVAControllerData, NOVAMotionGroupData]]:
+    """The sections in a stable order: cell, then controller, then motion group.
+
+    NOVA returns cells, controllers and motion groups in no particular order,
+    and connections the instance does not report are appended afterwards, so
+    without this a row moves to a different position whenever the list is
+    rebuilt - under the pointer of someone clicking Connect down the list.
+    """
+    return sorted(
+        groups,
+        key=lambda pair: (
+            _natural_key(pair[0].cell_name or ""),
+            _natural_key(pair[0].name or ""),
+            _natural_key(pair[1].name or ""),
+        ),
+    )
+
+
+def _natural_key(text: str) -> tuple:
+    """Sort key that reads digits as numbers.
+
+    NOVA indexes motion groups in the name ("0@ur10e", "10@ur10e"), and a plain
+    string sort puts 10 before 2. Each part carries its own type tag because a
+    tuple comparison between an int and a str raises.
+    """
+    return tuple(
+        (0, int(part), "") if part.isdigit() else (1, 0, part.lower())
+        for part in re.split(r"(\d+)", text)
+        if part
+    )

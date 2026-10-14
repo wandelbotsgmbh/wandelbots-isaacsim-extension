@@ -134,7 +134,7 @@ def model_name_from_prim(prim: Usd.Prim) -> str | None:
     """Read the model identifier from the robot prim's custom data."""
     custom_data = find_robot_prim(prim).GetCustomData()
     for key in _MODEL_NAME_KEYS:
-        model_name = custom_data.get(key)
+        model_name: str | None = custom_data.get(key)
         if model_name:
             return model_name
     return None

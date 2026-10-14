@@ -11,6 +11,7 @@ import usdrt.Sdf
 from omni.graph.action_core import get_interface
 from wandelbots.omni.io import (
     IOValue,
+    Subscription,
     get_io_stream_service,
 )
 from wandelbots.omni.manipulators import (
@@ -26,28 +27,30 @@ timeline = omni.timeline.get_timeline_interface()
 
 class OgnReadIOState:
     def __init__(self):
-        self.robot_prim: usdrt.Sdf.Path = None
-        self.robot_configuration: MotionGroupConfiguration = None
-        self.io_id = None
-        self.io_value: IOValue = None
+        self.robot_prim: usdrt.Sdf.Path | None = None
+        self.robot_configuration: MotionGroupConfiguration | None = None
+        self.io_id: str | None = None
+        self.io_value: IOValue | None = None
+        self.io_sub: Subscription | None = None
 
-    def on_init(self, ios: dict[str, IOValue]):
-        self.io_value = ios[self.io_id]
+    def on_init(self, ios: dict[str, IOValue]) -> None:
+        if self.io_id is None:
+            return
+        self.io_value = ios.get(self.io_id)
 
-    def on_change(self, io: str, new_value: IOValue):
+    def on_change(self, io: str, new_value: IOValue) -> None:
         self.io_value = new_value
 
-    def set_metadata(self, robot_prim: list[usdrt.Sdf.Path], io_id: str):
+    def set_metadata(self, robot_prim: list[usdrt.Sdf.Path], io_id: str) -> None:
         if len(robot_prim) == 0:
             raise ValueError("Robot prim is not set")
         if io_id is None:
             raise ValueError("IO is None")
         self.io_id = io_id
-        self.robot_prim: usdrt.Sdf.Path = robot_prim[0]
-        self.robot_configuration = (
-            get_motion_group_service().get_motion_group_configuration(
-                self.robot_prim.pathString
-            )
+        self.robot_prim = robot_prim[0]
+        motion_group_service = get_motion_group_service()
+        self.robot_configuration = motion_group_service.get_motion_group_configuration(
+            self.robot_prim.pathString
         )
         if self.robot_configuration is None:
             raise ValueError(
@@ -62,18 +65,26 @@ class OgnReadIOState:
             self.robot_configuration.motion_stream_configuration.get_api_configuration()
         )
 
+        # The default argument keeps the proxy out of the closure, so the
+        # subscription never holds the state alive.
+        def on_change(
+            io: str, value: IOValue, weak_self: OgnReadIOState = weakref.proxy(self)
+        ) -> None:
+            weak_self.on_change(io, value)
+
+        def on_init(
+            ios: dict[str, IOValue], weak_self: OgnReadIOState = weakref.proxy(self)
+        ) -> None:
+            weak_self.on_init(ios)
+
         self.io_sub = asyncio.get_event_loop().run_until_complete(
             get_io_stream_service().subscribe(
                 self.api_configuration,
                 self.robot_configuration.motion_stream_configuration.cell,
                 self.robot_configuration.motion_stream_configuration.controller,
                 [self.io_id],
-                on_change=lambda io, value, weak_self=weakref.proxy(self): (
-                    weak_self.on_change(io, value)
-                ),
-                on_init=lambda ios, weak_self=weakref.proxy(self): weak_self.on_init(
-                    ios
-                ),
+                on_change=on_change,
+                on_init=on_init,
             )
         )
 
@@ -108,7 +119,7 @@ class OgnReadIO:
 
         if not timeline.is_playing():
             state.reset()
-            return
+            return False
 
         if len(db.inputs.robot) == 0:
             db.log_error("Robot root prim not defined")
@@ -119,12 +130,12 @@ class OgnReadIO:
                 state.set_metadata(db.inputs.robot, db.inputs.io_id)
 
             if not get_interface().get_execution_enabled("inputs:exec_in"):
-                return
+                return False
 
             read_value = state.io_value
             if read_value is None:
                 db.log_warn(f"{state.io_id} value is None")
-                return
+                return False
 
             if isinstance(read_value, bool):
                 db.outputs.value_bool = read_value

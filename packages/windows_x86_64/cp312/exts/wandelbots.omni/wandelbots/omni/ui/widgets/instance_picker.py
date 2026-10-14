@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Callable
+from typing import Callable, Optional
 
 import carb
 import omni.kit.notification_manager as nm
@@ -118,7 +118,9 @@ class InstancePicker:
                 weak_cb(self, "_on_combo_changed")
             )
 
-    def _on_combo_changed(self, model: ui.AbstractItemModel, _item) -> None:
+    def _on_combo_changed(
+        self, model: ui.AbstractItemModel, _item: Optional[ui.AbstractItem]
+    ) -> None:
         selected_index = model.get_item_value_model().as_int
         if selected_index == self._selected_index:
             return

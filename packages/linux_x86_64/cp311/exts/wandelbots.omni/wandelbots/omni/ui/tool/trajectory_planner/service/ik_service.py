@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable
 
 import carb
@@ -12,6 +12,7 @@ import wandelbots_api_client.v2.models as wb_v2_models
 
 from wandelbots.omni.datatypes import WSPose
 from wandelbots.omni.utils.api import ApiConfiguration, get_api_client_from_config
+from wandelbots.omni.utils.kinematics import fetch_kinematic_configurations
 
 from .helpers import (
     REQUEST_TIMEOUT,
@@ -23,6 +24,24 @@ from .helpers import (
 class IKResult:
     joint_configs: list[list[float]]
     error: str | None = None
+    kinematic_configurations: list[wb_v2_models.KinematicConfiguration | None] = field(
+        default_factory=list
+    )
+
+
+async def _ik_result(
+    ik_api: wb_v2.KinematicsApi,
+    cell: str,
+    model_name: str,
+    response: wb_v2_models.InverseKinematicsResponse,
+) -> IKResult:
+    joints = response.joints[0] if response.joints else []
+    return IKResult(
+        joint_configs=joints,
+        kinematic_configurations=await fetch_kinematic_configurations(
+            ik_api, cell, model_name, joints
+        ),
+    )
 
 
 class IKService:
@@ -75,11 +94,9 @@ class IKService:
                 inverse_kinematics_request=ik_request,
                 _request_timeout=REQUEST_TIMEOUT,
             )
-            if response.joints and response.joints[0]:
-                carb.log_verbose(f"fetch_ik: got {len(response.joints[0])} config(s)")
-                return IKResult(joint_configs=response.joints[0])
-            carb.log_verbose("fetch_ik: no IK solutions returned")
-            return IKResult(joint_configs=[])
+            result = await _ik_result(ik_api, cell, ctx.model_name, response)
+            carb.log_verbose(f"fetch_ik: got {len(result.joint_configs)} config(s)")
+            return result
 
     async def fetch_ik_batch(
         self,
@@ -134,10 +151,7 @@ class IKService:
                         inverse_kinematics_request=ik_request,
                         _request_timeout=REQUEST_TIMEOUT,
                     )
-                    if response.joints and response.joints[0]:
-                        result = IKResult(joint_configs=response.joints[0])
-                    else:
-                        result = IKResult(joint_configs=[])
+                    result = await _ik_result(ik_api, cell, ctx.model_name, response)
                 except Exception as exc:
                     carb.log_verbose(f"fetch_ik_batch[{idx}]: failed - {exc}")
                     result = IKResult(joint_configs=[], error=str(exc))
@@ -150,7 +164,7 @@ class IKService:
 
             results: list[IKResult] = [IKResult(joint_configs=[])] * len(poses)
             for entry in completed:
-                if isinstance(entry, Exception):
+                if isinstance(entry, BaseException):
                     carb.log_warn(f"IK batch task failed: {entry}")
                     continue
                 idx, result = entry

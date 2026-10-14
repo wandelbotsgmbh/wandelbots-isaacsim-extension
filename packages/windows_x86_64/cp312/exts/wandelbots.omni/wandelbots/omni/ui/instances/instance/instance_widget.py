@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import weakref
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 import carb
 import omni.ui as ui
@@ -41,8 +41,8 @@ class InstanceWidget(ui.VStack):
         on_remove: Optional[Callable[[NOVAInstance], None]] = None,
         on_toggle_status: Optional[Callable[[], None]] = None,
         on_connection_changed: Optional[Callable[[], None]] = None,
-        **kwargs,
-    ):
+        **kwargs: Any,
+    ) -> None:
         kwargs.setdefault("spacing", 5)
         kwargs.setdefault("height", 0)
         super().__init__(**kwargs)
@@ -73,6 +73,13 @@ class InstanceWidget(ui.VStack):
         self._assigned = None
         self._section = None
         self.clear()
+
+        def build_leading(section: CollapsibleSection) -> None:
+            self._build_status_dot()
+
+        def build_header(section: CollapsibleSection) -> None:
+            self._build_header_actions()
+
         with self:
             self._section = CollapsibleSection(
                 title=(
@@ -81,8 +88,8 @@ class InstanceWidget(ui.VStack):
                     f"[{self._motion_group_count()}]"
                 ),
                 collapsed=self._collapsed,
-                build_leading_fn=lambda sec, _self=self: _self._build_status_dot(),
-                build_header_fn=lambda sec, _self=self: _self._build_header_actions(),
+                build_leading_fn=build_leading,
+                build_header_fn=build_header,
             )
             with self._section.body:
                 ui.Spacer(height=8)
@@ -165,7 +172,7 @@ class InstanceWidget(ui.VStack):
 
     def _header_button(
         self, icon: str, tooltip: str, clicked_fn: Callable, enabled: bool = True
-    ):
+    ) -> None:
         with ui.VStack(width=0):
             ui.Spacer()
             IconButton(
@@ -228,7 +235,16 @@ class InstanceWidget(ui.VStack):
             instance=self._instance,
             instances_service=self._instances_service,
             on_connection_changed=weak_cb(self, "_on_assigned_connection_changed"),
+            on_row_changed=weak_cb(self, "_on_row_connection_changed"),
         )
+
+    def _on_row_connection_changed(self):
+        # One row changed state. It redraws itself from the connection event, and
+        # the set of rows is unchanged, so this widget stays as it is. Only the
+        # window's unassigned section still has to re-derive, because the
+        # articulation this row claimed must disappear from it.
+        if self._on_connection_changed:
+            self._on_connection_changed()
 
     def _on_assigned_connection_changed(self):
         # A connect can also have created a controller, so refetch the cells; the
@@ -239,7 +255,7 @@ class InstanceWidget(ui.VStack):
         if self._on_connection_changed:
             self._on_connection_changed()
 
-    def _build_toggle_status_button(self, auth_config_id: str):
+    def _build_toggle_status_button(self, auth_config_id: str) -> None:
         inst = self._instance
         if inst.status == "running":
             tooltip, icon, enabled = "Stop this instance.", "stop.svg", True
@@ -293,12 +309,12 @@ class InstanceWidget(ui.VStack):
                     await ref._instances_service.instances_api.fetch_cells_for_instance(
                         ref._instance
                     )
-                )
+                ) or []
                 carb.log_info(
                     f"Loaded {len(cells)} cells for instance "
                     f"{ref._instance.display_name}"
                 )
-                ref._instance.cells = cells if cells is not None else []
+                ref._instance.cells = cells
             except Exception as e:
                 carb.log_warn(
                     f"Failed to load cells for {ref._instance.display_name}: {e}"
@@ -333,9 +349,9 @@ class InstanceWidget(ui.VStack):
     @staticmethod
     def _label(
         text: str,
-        color=NOVAColor.WARNING_LIGHT,
+        color: NOVAColor = NOVAColor.WARNING_LIGHT,
         bottom_margin: int = 0,
-    ):
+    ) -> None:
         with ui.HStack(height=0):
             ui.Spacer(width=15)
             ui.Label(

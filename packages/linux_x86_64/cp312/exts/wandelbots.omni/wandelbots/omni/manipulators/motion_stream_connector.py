@@ -1,16 +1,19 @@
 import asyncio
 import json
 import math
+from typing import Any
 
 import carb
 import carb.settings
 import omni.timeline
 import omni.usd
+import numpy as np
 import torch
 from pxr import PhysicsSchemaTools, UsdGeom
 import wandelbots_api_client.v2 as wb
 import wandelbots_api_client.v2.models as wb_models
 from wandelbots_api_client.v2.models import JointTypeEnum
+from isaacsim.core.simulation_manager import SimulationManager
 from isaacsim.core.utils.types import ArticulationAction
 from omni.physx import get_physx_simulation_interface
 
@@ -35,8 +38,21 @@ _JOINT_TARGET_EPSILON = 1e-5
 _IDLE_SLEEP_FRAMES = 30
 
 
-# _direct_physics_write value meaning "checked, and unusable for this connection".
-_DIRECT_PHYSICS_WRITE_UNAVAILABLE = object()
+class _DirectPhysicsWriteUnavailable:
+    """_direct_physics_write value meaning "checked, and unusable here"."""
+
+
+_DIRECT_PHYSICS_WRITE_UNAVAILABLE = _DirectPhysicsWriteUnavailable()
+
+
+def get_physics_simulation_view():
+    """isaacsim 5.1 only has the accessor that 6.x deprecates."""
+    accessor = getattr(
+        SimulationManager,
+        "get_physics_simulation_view",
+        SimulationManager.get_physics_sim_view,
+    )
+    return accessor()
 
 
 # Off means replies echo the commanded positions with zero velocities, so the
@@ -132,11 +148,15 @@ class MotionStreamConnector:
         self._physics_feedback = True
         # apply_joints runs per frame; log a rejection only once.
         self._apply_rejection_logged = False
+        # The simulation view stays invalid until the next Play; say so once.
+        self._invalid_physics_view_logged = False
 
         # Direct physics-view apply path: None = not checked yet (or re-check
         # after a sim-view rebuild), _DIRECT_PHYSICS_WRITE_UNAVAILABLE, or a ready
         # (physics_view, env_indices) pair (see _init_direct_physics_write).
-        self._direct_physics_write = None
+        self._direct_physics_write: (
+            tuple[Any, Any] | _DirectPhysicsWriteUnavailable | None
+        ) = None
 
         # Idle sleep: frames since the last applied target is the ONLY state.
         # Reaching _IDLE_SLEEP_FRAMES issues the (idempotent) sleep exactly
@@ -201,7 +221,7 @@ class MotionStreamConnector:
         if self.stream:
             await self.stream.close()
 
-    async def _receive_data(self, data: str):
+    async def _receive_data(self, data: str) -> None:
         async with self.receive_lock:
             return await self._parse(json.loads(data))
 
@@ -278,11 +298,16 @@ class MotionStreamConnector:
                 )
 
     async def send_joint_positions(
-        self, positions: list[float], velocities: list[float] | None = None
-    ):
+        self, positions: list[float] | None, velocities: list[float] | None = None
+    ) -> None:
         if positions is None:
             carb.log_warn(
                 f"Cannot send {self.configuration.motion_group} position because its None"
+            )
+            return
+        if self.stream is None:
+            carb.log_warn(
+                f"Cannot send {self.configuration.motion_group} position because the stream is closed"
             )
             return
 
@@ -299,13 +324,15 @@ class MotionStreamConnector:
 
     async def _send_positions_raw(
         self, positions: list[float], velocities: list[float] | None = None
-    ):
+    ) -> None:
         """Hot-path variant of send_joint_positions: identical wire format,
         built with plain dicts instead of pydantic model construction +
         to_dict. Runs once per received external-stream message (up to the
         controller's cycle rate), so per-call cost matters here. Velocities
         default to zeros (command echo); the measured-feedback path passes
         the per-frame PhysX sample."""
+        if self.stream is None:
+            return
         await self.stream.send(
             json.dumps(
                 {
@@ -326,7 +353,7 @@ class MotionStreamConnector:
             )
         )
 
-    async def _parse(self, data: dict):
+    async def _parse(self, data: dict) -> None:
         if "error" in data:
             error_message = data["error"]["message"]
             carb.log_error(
@@ -414,7 +441,7 @@ class MotionStreamConnector:
             if joint_position is not None:
                 self._update_joints(joint_position)
 
-    def _update_joints(self, joint_position: list[float]):
+    def _update_joints(self, joint_position: list[float]) -> None:
         self._last_joints = joint_position
 
         if self.timeline.is_stopped():
@@ -457,7 +484,14 @@ class MotionStreamConnector:
         would otherwise stay awake and keep re-waking its neighbor. The prim
         lookups and path encoding run once per simulation view."""
         if self._sleep_body_ids is None:
-            paths = [self.motion_group.articulation.prim_path]
+            articulation = self.motion_group.articulation
+            if articulation is None:
+                # Caught by _set_articulation_sleep, which retries on a later
+                # idle window instead of latching idle-sleep off.
+                raise ValueError(
+                    f"{self.motion_group.identifier} has no articulation to sleep"
+                )
+            paths = [articulation.prim_path]
             link_0 = f"{self.motion_group.identifier}/link_0"
             stage = omni.usd.get_context().get_stage()
             if stage and stage.GetPrimAtPath(link_0).IsValid():
@@ -584,13 +618,16 @@ class MotionStreamConnector:
         stream with this before the timeline starts, when there is no view to
         read, and the first measured sample replaces it.
         """
-        return self._to_api_units(
-            self._select_stream_joints(
-                self.motion_group.articulation.get_joint_positions()
+        articulation = self.motion_group.articulation
+        if articulation is None:
+            raise ValueError(
+                f"{self.motion_group.identifier} has no articulation to read joints from"
             )
+        return self._to_api_units(
+            self._select_stream_joints(articulation.get_joint_positions())
         )
 
-    def _select_stream_joints(self, all_values) -> list[float]:
+    def _select_stream_joints(self, all_values: np.ndarray) -> list[float]:
         """Articulation DOF order -> stream joint order (see joint_indices)."""
         if self.joint_indices is None:
             return [float(x) for x in list(all_values)][: self.stream_joint_count]
@@ -634,6 +671,7 @@ class MotionStreamConnector:
             or not articulation.is_valid()
             or self.stream_joint_count is None
             or self._live_physics_view(articulation) is None
+            or not self._physics_view_is_live()
         ):
             self._drop_measured_state()
             return
@@ -662,6 +700,29 @@ class MotionStreamConnector:
     def _drop_measured_state(self) -> None:
         self._measured_positions = None
         self._measured_velocities = None
+
+    def _physics_view_is_live(self) -> bool:
+        """False while the stage's physics simulation view is invalidated.
+
+        physics.tensors invalidates it when a PhysX shape one of its views
+        references is deleted, for example when a stage edit rebuilds a rigid
+        body's colliders, and isaacsim rebuilds it on the next Play only.
+        Until then every target write and readback raises, so both are
+        skipped. No view at all means physics has not started, which the
+        callers handle themselves.
+        """
+        simulation_view = get_physics_simulation_view()
+        if simulation_view is None or simulation_view.is_valid:
+            self._invalid_physics_view_logged = False
+            return True
+        if not self._invalid_physics_view_logged:
+            self._invalid_physics_view_logged = True
+            carb.log_error(
+                f"{self.motion_group.identifier}: the physics simulation view was "
+                "invalidated by a stage edit. Joint targets are dropped until the "
+                "timeline is stopped and played again."
+            )
+        return False
 
     def _live_physics_view(self, articulation):
         """The articulation's physics view, or None when there is none.
@@ -701,6 +762,8 @@ class MotionStreamConnector:
         """
         try:
             articulation = self.motion_group.articulation
+            if articulation is None:
+                raise ValueError("the motion group has no articulation")
             view = articulation._articulation_view
             physics_view = view._physics_view
             if physics_view is None:
@@ -733,11 +796,14 @@ class MotionStreamConnector:
             self._direct_physics_write = _DIRECT_PHYSICS_WRITE_UNAVAILABLE
 
     def _try_direct_physics_write(self, joint_positions_array: torch.Tensor) -> bool:
+        # apply_joints derives the index tensor before it calls this, so the
+        # slow apply_action path below is what runs if it ever is missing.
+        if self._joint_indices_tensor is None:
+            return False
         if self._direct_physics_write is None:
             self._init_direct_physics_write()
-        if (
-            self._direct_physics_write is None
-            or self._direct_physics_write is _DIRECT_PHYSICS_WRITE_UNAVAILABLE
+        if self._direct_physics_write is None or isinstance(
+            self._direct_physics_write, _DirectPhysicsWriteUnavailable
         ):
             return False
         physics_view, env_indices = self._direct_physics_write
@@ -751,9 +817,8 @@ class MotionStreamConnector:
         live_view = self._live_physics_view(self.motion_group.articulation)
         if live_view is not physics_view:
             self._init_direct_physics_write()
-            if (
-                self._direct_physics_write is None
-                or self._direct_physics_write is _DIRECT_PHYSICS_WRITE_UNAVAILABLE
+            if self._direct_physics_write is None or isinstance(
+                self._direct_physics_write, _DirectPhysicsWriteUnavailable
             ):
                 return False
             physics_view, env_indices = self._direct_physics_write
@@ -824,7 +889,7 @@ class MotionStreamConnector:
 
         return True
 
-    def apply_joints(self, joint_positions: list[float]):
+    def apply_joints(self, joint_positions: list[float]) -> None:
         """
         This function is called when the user changes one of the float fields
         to control a motion_group joint position target. The index of the joint and the new
@@ -844,6 +909,9 @@ class MotionStreamConnector:
             or not self.motion_group.articulation.is_valid()
         ):
             carb.log_error(f"Invalid articulation for {(self.motion_group.identifier)}")
+            return
+
+        if not self._physics_view_is_live():
             return
 
         if self.stream_joint_count is None:

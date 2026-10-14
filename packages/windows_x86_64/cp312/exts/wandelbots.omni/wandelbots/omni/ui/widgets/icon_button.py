@@ -1,4 +1,4 @@
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 import omni.ui as ui
 
@@ -42,7 +42,7 @@ def IconButton(
     clicked_fn: Optional[Callable] = None,
     enabled: bool = True,
     identifier: Optional[str] = None,
-    **kwargs,
+    **kwargs: Any,
 ) -> ui.Button:
     """Interactive clickable icon in a uniform 20x20 chip.
 

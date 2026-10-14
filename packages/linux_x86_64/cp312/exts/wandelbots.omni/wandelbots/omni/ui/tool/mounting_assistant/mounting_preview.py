@@ -103,7 +103,9 @@ class MountingPreview:
         self._redraw()
 
     def _redraw(self) -> None:
-        if not self._ensure_scene():
+        # _ensure_scene builds the scene view when it returns True; the second
+        # check only spells that out for the reader.
+        if not self._ensure_scene() or self._scene_view is None:
             return
         self._scene_view.scene.clear()
         if not self._candidates:

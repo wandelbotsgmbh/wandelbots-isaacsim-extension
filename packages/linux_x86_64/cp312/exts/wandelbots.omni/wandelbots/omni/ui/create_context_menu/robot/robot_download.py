@@ -137,7 +137,8 @@ async def download_and_add_robot(
             translate_op.Set(Gf.Vec3d(0.0, 0.0, z_offset))
 
         carb.log_info(f"Added payload at '{robot_prim_path}' -> '{usd_file_path}'")
-        return robot_prim_path.pathString
+        robot_prim_path_string: str = robot_prim_path.pathString
+        return robot_prim_path_string
 
     except Exception as exc:
         carb.log_error(f"Failed to download / import model '{model_name}': {exc}")

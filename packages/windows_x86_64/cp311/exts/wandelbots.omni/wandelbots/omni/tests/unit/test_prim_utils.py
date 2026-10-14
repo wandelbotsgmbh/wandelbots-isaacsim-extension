@@ -9,6 +9,11 @@ from pxr import UsdGeom, Usd, UsdPhysics, Gf
 import omni.usd
 import omni.ui.scene as sc
 from contextlib import contextmanager
+from unittest import mock
+
+import omni.kit.app
+import omni.timeline
+import wandelbots.omni.utils.prims as prims_module
 
 
 class TestPrimUtils(omni.kit.test.AsyncTestCase):
@@ -416,3 +421,51 @@ class TestPrimUtils(omni.kit.test.AsyncTestCase):
                 path, coordinate_system="local", rotation_type="cartesian", stage=stage
             ).pose
             self._assert_pose_matrices_close(before, after)
+
+
+_CUBE_PATH = "/World/Cube"
+
+
+class TestRigidPrimCache(omni.kit.test.AsyncTestCase):
+    """A cached RigidPrim view must not outlive the Play it was created in."""
+
+    class _FakeRigidPrim:
+        created = 0
+
+        def __init__(self, prim_path: str):
+            type(self).created += 1
+            stage = omni.usd.get_context().get_stage()
+            self.prims = [stage.GetPrimAtPath(prim_path)]
+
+        def is_valid(self) -> bool:
+            return True
+
+        def get_local_poses(self):
+            return np.zeros((1, 3)), np.array([[1.0, 0.0, 0.0, 0.0]])
+
+        get_world_poses = get_local_poses
+
+    async def setUp(self):
+        await omni.usd.get_context().new_stage_async()
+        stage = omni.usd.get_context().get_stage()
+        cube = UsdGeom.Cube.Define(stage, _CUBE_PATH)
+        UsdPhysics.RigidBodyAPI.Apply(cube.GetPrim())
+        UsdPhysics.CollisionAPI.Apply(cube.GetPrim())
+        self._FakeRigidPrim.created = 0
+        patcher = mock.patch.object(prims_module, "RigidPrim", self._FakeRigidPrim)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    async def test_stop_drops_the_cached_view(self):
+        PrimUtils.get_prim_pose(_CUBE_PATH)
+        PrimUtils.get_prim_pose(_CUBE_PATH)
+        self.assertEqual(1, self._FakeRigidPrim.created)
+
+        timeline = omni.timeline.get_timeline_interface()
+        timeline.play()
+        await omni.kit.app.get_app().next_update_async()
+        timeline.stop()
+        await omni.kit.app.get_app().next_update_async()
+
+        PrimUtils.get_prim_pose(_CUBE_PATH)
+        self.assertEqual(2, self._FakeRigidPrim.created)

@@ -10,6 +10,9 @@ colour is inferred from the material / MDL name.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from typing import Any
+
 import carb
 from pxr import Gf, Sdf, Usd, UsdShade
 
@@ -83,7 +86,7 @@ _COLOR_NAME_EXCLUDE = (
 )
 
 
-def to_vec3(value) -> Gf.Vec3f | None:
+def to_vec3(value: Any) -> Gf.Vec3f | None:
     if value is None:
         return None
     try:
@@ -122,7 +125,7 @@ def color_from_name(name: str) -> Gf.Vec3f | None:
     return None
 
 
-def iter_shaders(material_prim: Usd.Prim):
+def iter_shaders(material_prim: Usd.Prim) -> Iterator[Usd.Prim]:
     """Yield every Shader prim beneath a material (any nesting depth)."""
     for prim in Usd.PrimRange(material_prim):
         if prim == material_prim:
@@ -140,7 +143,7 @@ def find_existing_preview(material_prim: Usd.Prim) -> Usd.Prim | None:
     return None
 
 
-def get_input_value(shd: UsdShade.Shader, name: str):
+def get_input_value(shd: UsdShade.Shader, name: str) -> Any:
     inp = shd.GetInput(name)
     if inp:
         return inp.Get()
@@ -164,7 +167,7 @@ def _looks_like_color_name(name: str) -> bool:
     return any(x in n for x in _COLOR_NAME_HINTS)
 
 
-def _sdr_node_for_shader(shd: UsdShade.Shader):
+def _sdr_node_for_shader(shd: UsdShade.Shader) -> Sdr.ShaderNode | None:
     """Resolve the SdrShaderNode for an MDL shader so preset defaults are readable.
 
     Omniverse/vMaterials preset materials (e.g. ``Plastic_ABS_02``) bake their
@@ -186,7 +189,7 @@ def _sdr_node_for_shader(shd: UsdShade.Shader):
         return None
 
 
-def _sdr_default(node, name: str):
+def _sdr_default(node: Sdr.ShaderNode | None, name: str) -> Any:
     if node is None:
         return None
     try:
@@ -201,7 +204,9 @@ def _sdr_default(node, name: str):
         return None
 
 
-def _resolve_color(shd: UsdShade.Shader, node) -> Gf.Vec3f | None:
+def _resolve_color(
+    shd: UsdShade.Shader, node: Sdr.ShaderNode | None
+) -> Gf.Vec3f | None:
     """Resolve effective albedo as base colour x tint (OmniPBR "Color Tint").
 
     OmniPBR multiplies a base/albedo colour by a separate tint, so a surface
@@ -254,7 +259,7 @@ def _authored_float(shd: UsdShade.Shader, names: tuple[str, ...]) -> float | Non
     return None
 
 
-def _sdr_float(node, names: tuple[str, ...]) -> float | None:
+def _sdr_float(node: Sdr.ShaderNode | None, names: tuple[str, ...]) -> float | None:
     if node is None:
         return None
     for name in names:
@@ -500,6 +505,11 @@ def finalize_params(
 def write_preview_shader(
     stage: Usd.Stage, path: Sdf.Path, p: PreviewParams
 ) -> UsdShade.Shader:
+    # finalize_params and the ghost teaching preset fill these in; a caller that
+    # skips them would silently write a shader without them.
+    if p.metallic is None or p.roughness is None or p.opacity is None:
+        raise ValueError(f"Incomplete preview params for {path}")
+
     shd = UsdShade.Shader.Define(stage, path)
     shd.CreateIdAttr("UsdPreviewSurface")
     shd.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set(p.diffuse)
@@ -524,22 +534,26 @@ def convert_material(stage: Usd.Stage, material_prim: Usd.Prim) -> None:
     sub_id, asset_path = mdl_source_info(material_prim)
 
     existing = find_existing_preview(material_prim)
-    has_direct_existing = existing is not None and existing.GetParent() == material_prim
+    direct_existing = (
+        existing
+        if existing is not None and existing.GetParent() == material_prim
+        else None
+    )
 
     if sub_id == _GHOST_TEACHING_SUB_ID:
         # The MDL lives in a local project file whose path breaks after flatten;
         # SDR lookup always fails for it.  Use the known params directly.
         p = _params_for_ghost_teaching()
         keep_path = (
-            existing.GetPath()
-            if has_direct_existing
+            direct_existing.GetPath()
+            if direct_existing is not None
             else material_prim.GetPath().AppendChild(PREVIEW_SHADER_NAME)
         )
         write_preview_shader(stage, keep_path, p)
-    elif has_direct_existing:
+    elif direct_existing is not None:
         # A direct-child UsdPreviewSurface (e.g. hand-tuned KUKA materials) is
         # preserved; otherwise a fresh preview shader is built from MDL data.
-        p = params_from_existing_preview(UsdShade.Shader(existing))
+        p = params_from_existing_preview(UsdShade.Shader(direct_existing))
         # An asset may ship an incomplete preview shader (e.g. no colour); fill any
         # gaps from the MDL/SDR data before falling back to name-based guesses.
         if p.diffuse is None or p.metallic is None or p.roughness is None:
@@ -555,7 +569,7 @@ def convert_material(stage: Usd.Stage, material_prim: Usd.Prim) -> None:
             if p.emissive is None:
                 p.emissive = mdl_p.emissive
         p = finalize_params(p, mat_name, sub_id, asset_path)
-        keep_path = existing.GetPath()
+        keep_path = direct_existing.GetPath()
         write_preview_shader(stage, keep_path, p)
     else:
         p = params_from_mdl(material_prim)

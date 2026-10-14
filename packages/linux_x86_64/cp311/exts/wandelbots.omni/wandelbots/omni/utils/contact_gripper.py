@@ -4,10 +4,12 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 import carb
+import carb.events
 import omni.kit.app
 import omni.timeline
 import omni.usd
-from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
+from omni.physx import get_physx_simulation_interface
+from pxr import Gf, PhysicsSchemaTools, Sdf, Tf, Usd, UsdGeom, UsdPhysics
 
 _RECOVERY_KEY = "wandelbotsGripperRecovery"
 _RELEASE_GRACE_S = 0.2
@@ -16,6 +18,43 @@ _BOUNDS_PURPOSES = [
     UsdGeom.Tokens.render,
     UsdGeom.Tokens.proxy,
 ]
+_GRIPPER_OP_SUFFIX = "wandelbotsGripper"
+_GRIPPER_OP_NAME = f"xformOp:transform:{_GRIPPER_OP_SUFFIX}"
+_VECTOR_TYPES = {
+    UsdGeom.XformOp.PrecisionDouble: Gf.Vec3d,
+    UsdGeom.XformOp.PrecisionFloat: Gf.Vec3f,
+    UsdGeom.XformOp.PrecisionHalf: Gf.Vec3h,
+}
+_QUAT_TYPES = {
+    UsdGeom.XformOp.PrecisionDouble: Gf.Quatd,
+    UsdGeom.XformOp.PrecisionFloat: Gf.Quatf,
+    UsdGeom.XformOp.PrecisionHalf: Gf.Quath,
+}
+# The stack PhysX writes a dynamic body's pose back to, by op name.
+_PHYSX_POSE_STACKS = (
+    [UsdGeom.XformOp.TypeTranslate, UsdGeom.XformOp.TypeOrient],
+    [
+        UsdGeom.XformOp.TypeTranslate,
+        UsdGeom.XformOp.TypeOrient,
+        UsdGeom.XformOp.TypeScale,
+    ],
+)
+
+
+def _local_transform(
+    xformable: UsdGeom.Xformable,
+    time_code: Usd.TimeCode,
+    ops: list[UsdGeom.XformOp] | None = None,
+) -> Gf.Matrix4d:
+    """Local transform of the given ops, or of the whole stack.
+
+    Some bindings return the matrix together with the resetXformStack flag.
+    """
+    if ops is None:
+        local = xformable.GetLocalTransformation(time_code)
+    else:
+        local = xformable.GetLocalTransformation(ops, time_code)
+    return local[0] if isinstance(local, tuple) else local
 
 
 def _current_time_code(stage: Usd.Stage) -> Usd.TimeCode:
@@ -56,11 +95,12 @@ class ContactGripperModel:
         # body state is restored
         self.pending_releases: dict[str, _PendingRelease] = {}
 
-        # per-prim recovery data
-        self.original_local_transforms: dict[str, Gf.Matrix4d] = {}
-        self.original_xform_states: dict[str, dict] = {}
-        self.original_kinematic_enabled: dict[str, bool | None] = {}
+        # every prim that still carries the gripper op or a changed physics flag
         self.touched_prim_paths: set[str] = set()
+
+        # candidates already reported as skipped, so Fix All does not
+        # repeat the warning on every scan
+        self._reported_blocked_candidates: set[str] = set()
 
         # configuration kept between calls
         self.helper_prim_path: str = ""
@@ -138,7 +178,7 @@ class ContactGripperModel:
             limit=None if attach_all else 1,
         )
         for candidate_prim in candidate_prims:
-            self._do_attach(stage, helper_prim, candidate_prim)
+            self._do_attach(helper_prim, candidate_prim)
             if self.on_attached:
                 self.on_attached(candidate_prim.GetPath().pathString)
         return bool(candidate_prims)
@@ -206,7 +246,7 @@ class ContactGripperModel:
             )
         )
 
-    def _on_timeline_event(self, event) -> None:
+    def _on_timeline_event(self, event: carb.events.IEvent) -> None:
         if event.type != int(omni.timeline.TimelineEventType.STOP):
             return
         self._stop_frame_updates()
@@ -228,7 +268,7 @@ class ContactGripperModel:
     def _stop_frame_updates(self) -> None:
         self._update_sub = None
 
-    def _on_frame_update(self, _event) -> None:
+    def _on_frame_update(self, _event: carb.events.IEvent) -> None:
         timeline = omni.timeline.get_timeline_interface()
         if timeline is not None and not timeline.is_playing():
             return
@@ -262,51 +302,25 @@ class ContactGripperModel:
     # Attachment helpers
     # -------------------------------------------------------------------------
 
-    def _do_attach(self, stage: Usd.Stage, helper_prim, candidate_prim) -> None:
+    def _do_attach(self, helper_prim: Usd.Prim, candidate_prim: Usd.Prim) -> None:
         candidate_path = candidate_prim.GetPath().pathString
-        current_local = self._get_local_transformation(candidate_prim)
-        recovery_metadata = self._get_recovery_metadata(candidate_prim)
-
-        if recovery_metadata is None:
-            if candidate_path not in self.original_xform_states:
-                self.original_xform_states[candidate_path] = self._capture_xform_state(
-                    candidate_prim
-                )
-            if (
-                candidate_path not in self.original_local_transforms
-                and current_local is not None
-            ):
-                self.original_local_transforms[candidate_path] = Gf.Matrix4d(
-                    current_local
-                )
-            self._ensure_recovery_metadata(candidate_prim, current_local)
-        else:
-            original_local = recovery_metadata.get("original_local_transform")
-            if (
-                candidate_path not in self.original_local_transforms
-                and original_local is not None
-            ):
-                self.original_local_transforms[candidate_path] = Gf.Matrix4d(
-                    original_local
-                )
+        self._ensure_recovery_metadata(candidate_prim)
+        metadata = self._get_recovery_metadata(candidate_prim) or {}
 
         self._increment_active_holders(candidate_prim)
         self._cancel_pending_release(candidate_path)
         offset = self._compute_attach_offset(helper_prim, candidate_prim)
         self.attached_offsets[candidate_path] = offset
-        self._prepare_transform_control(candidate_prim)
         self.touched_prim_paths.add(candidate_path)
 
-        if recovery_metadata is not None and "kinematic_enabled" in recovery_metadata:
-            restore_kinematic_enabled = bool(recovery_metadata["kinematic_enabled"])
+        # PhysX takes a kinematic body's pose from USD; a dynamic body would
+        # be written back over on the next step.
+        restore_kinematic_enabled: bool | None = metadata.get("kinematic_enabled")
+        if restore_kinematic_enabled is not None:
             self._set_kinematic_enabled(candidate_prim, True)
-        else:
-            restore_kinematic_enabled = self._set_kinematic_while_held(candidate_prim)
         self.restore_kinematic_by_path[candidate_path] = restore_kinematic_enabled
 
-        if candidate_path not in self.original_kinematic_enabled:
-            self.original_kinematic_enabled[candidate_path] = restore_kinematic_enabled
-
+        self._add_gripper_op(candidate_prim)
         self._snap_attached_prim(helper_prim, candidate_prim, offset)
         self._start_frame_updates()
 
@@ -317,6 +331,8 @@ class ContactGripperModel:
         released_prim = stage.GetPrimAtPath(prim_path)
         if not released_prim.IsValid():
             return
+        if restore_kinematic_enabled is False:
+            self._fold_gripper_op(released_prim)
         remaining_holders = self._decrement_active_holders(released_prim)
         if remaining_holders <= 0:
             self._schedule_pending_release(released_prim, restore_kinematic_enabled)
@@ -334,32 +350,24 @@ class ContactGripperModel:
             prim = stage.GetPrimAtPath(prim_path)
             if not prim.IsValid():
                 continue
-            self._restore_original_transform_state(
-                prim,
-                self.original_xform_states.get(prim_path),
-                self.original_local_transforms.get(prim_path),
-            )
-            self._restore_original_physics_state(
-                prim, self._get_recovery_metadata(prim)
-            )
+            metadata = self._get_recovery_metadata(prim)
+            self._remove_gripper_op(prim, metadata)
+            self._restore_pose_ops(prim, metadata)
+            self._restore_original_physics_state(prim, metadata)
             self._clear_recovery_metadata(prim)
 
         self.attached_offsets.clear()
         self.restore_kinematic_by_path.clear()
         self.pending_releases.clear()
         self.touched_prim_paths.clear()
-        self.original_local_transforms.clear()
-        self.original_xform_states.clear()
-        self.original_kinematic_enabled.clear()
+        self._reported_blocked_candidates.clear()
 
     # -------------------------------------------------------------------------
     # Pending release helpers
     # -------------------------------------------------------------------------
 
     def _schedule_pending_release(
-        self,
-        prim,
-        restore_kinematic_enabled: bool | None,
+        self, prim: Usd.Prim, restore_kinematic_enabled: bool | None
     ) -> None:
         if prim is None or not prim.IsValid():
             return
@@ -400,11 +408,11 @@ class ContactGripperModel:
     def _find_candidate_prims(
         self,
         stage: Usd.Stage,
-        helper_prim,
+        helper_prim: Usd.Prim,
         candidate_paths: list[str],
         exclude_paths: list[str],
         limit: int | None,
-    ) -> list:
+    ) -> list[Usd.Prim]:
         # One cache for the whole scan, instead of a new one per prim, which
         # caches nothing.
         bbox_cache = self._make_bbox_cache(stage)
@@ -435,6 +443,10 @@ class ContactGripperModel:
             # enclose the whole branch (computing /World's bound means unioning
             # the entire stage), so reject them before touching bounds.
             if helper_path.HasPrefix(candidate_path):
+                # The sensor usually sits on a robot, and none of that
+                # robot may be attached.
+                if self._is_articulation_root(candidate_prim):
+                    it.PruneChildren()
                 continue
             # The helper's own subtree is excluded wholesale.
             if candidate_path.HasPrefix(helper_path):
@@ -446,9 +458,12 @@ class ContactGripperModel:
                 it.PruneChildren()
                 continue
 
-            # An excluded prim takes everything below it along.
-            if exclude_patterns and self._matches_patterns(
-                candidate_prim, exclude_patterns
+            # An excluded prim takes everything below it along. So does an
+            # articulation: its links move by their joints, and PhysX cannot
+            # make them kinematic.
+            if self._is_articulation_root(candidate_prim) or (
+                exclude_patterns
+                and self._matches_patterns(candidate_prim, exclude_patterns)
             ):
                 it.PruneChildren()
                 continue
@@ -476,6 +491,15 @@ class ContactGripperModel:
                 helper_path, candidate_prim, helper_bounds, bbox_cache
             ):
                 continue
+            # Holding this prim would carry an excluded prim or an
+            # articulation along. Its other children stay candidates.
+            blocking_path = self._find_blocking_descendant(
+                candidate_prim, exclude_patterns
+            )
+            if blocking_path is not None:
+                if candidate_patterns:
+                    self._report_blocked_candidate(candidate_path, blocking_path)
+                continue
 
             found.append(candidate_prim)
             if limit is not None and len(found) >= limit:
@@ -484,6 +508,38 @@ class ContactGripperModel:
             it.PruneChildren()
 
         return found
+
+    @staticmethod
+    def _is_articulation_root(prim: Usd.Prim) -> bool:
+        return bool(prim.HasAPI(UsdPhysics.ArticulationRootAPI))
+
+    @staticmethod
+    def _find_blocking_descendant(
+        prim: Usd.Prim, exclude_patterns: list[str]
+    ) -> Sdf.Path | None:
+        for descendant in Usd.PrimRange(prim, Usd.TraverseInstanceProxies()):
+            if descendant == prim:
+                continue
+            if ContactGripperModel._is_articulation_root(descendant) or (
+                exclude_patterns
+                and ContactGripperModel._matches_patterns(descendant, exclude_patterns)
+            ):
+                blocking_path: Sdf.Path = descendant.GetPath()
+                return blocking_path
+        return None
+
+    def _report_blocked_candidate(
+        self, candidate_path: Sdf.Path, blocking_path: Sdf.Path
+    ) -> None:
+        if candidate_path.pathString in self._reported_blocked_candidates:
+            return
+        self._reported_blocked_candidates.add(candidate_path.pathString)
+        carb.log_warn(
+            f"Contact Gripper: {candidate_path} touches the sensor but is not "
+            f"attached, because {blocking_path} below it is excluded or an "
+            "articulation and would move with it. Name the parts to attach "
+            "instead."
+        )
 
     def _holds_descendant_of(self, prim_path: Sdf.Path) -> bool:
         return any(
@@ -497,7 +553,9 @@ class ContactGripperModel:
         return [p for p in (f.strip() for f in filters or []) if p]
 
     @staticmethod
-    def _matches_patterns(candidate_prim, normalized_patterns: list[str]) -> bool:
+    def _matches_patterns(
+        candidate_prim: Usd.Prim, normalized_patterns: list[str]
+    ) -> bool:
         candidate_path = candidate_prim.GetPath().pathString
         candidate_path_without_root = candidate_path.lstrip("/")
 
@@ -516,7 +574,10 @@ class ContactGripperModel:
 
     @staticmethod
     def _is_attachable_candidate(
-        helper_path, candidate_prim, helper_bounds, bbox_cache
+        helper_path: Sdf.Path,
+        candidate_prim: Usd.Prim,
+        helper_bounds: Gf.Range3d,
+        bbox_cache: UsdGeom.BBoxCache,
     ) -> bool:
         if not candidate_prim.IsValid():
             return False
@@ -543,7 +604,9 @@ class ContactGripperModel:
         )
 
     @staticmethod
-    def _geometry_touches(prim, helper_bounds, bbox_cache) -> bool:
+    def _geometry_touches(
+        prim: Usd.Prim, helper_bounds: Gf.Range3d, bbox_cache: UsdGeom.BBoxCache
+    ) -> bool:
         """True when a geometry prim at or below the prim overlaps the helper.
 
         A group's bound is the hull of everything below it, which can span the
@@ -573,11 +636,11 @@ class ContactGripperModel:
         return False
 
     @staticmethod
-    def _is_invisible(prim, time_code: Usd.TimeCode) -> bool:
+    def _is_invisible(prim: Usd.Prim, time_code: Usd.TimeCode) -> bool:
         imageable = UsdGeom.Imageable(prim)
         if not imageable:
             return False
-        return imageable.ComputeVisibility(time_code) == UsdGeom.Tokens.invisible
+        return bool(imageable.ComputeVisibility(time_code) == UsdGeom.Tokens.invisible)
 
     @staticmethod
     def _make_bbox_cache(stage: Usd.Stage) -> UsdGeom.BBoxCache:
@@ -594,14 +657,16 @@ class ContactGripperModel:
         )
 
     @staticmethod
-    def _compute_world_aligned_bounds(prim, bbox_cache) -> Gf.Range3d:
+    def _compute_world_aligned_bounds(
+        prim: Usd.Prim, bbox_cache: UsdGeom.BBoxCache
+    ) -> Gf.Range3d:
         return bbox_cache.ComputeWorldBound(prim).ComputeAlignedBox()
 
     @staticmethod
     def _ranges_intersect(a: Gf.Range3d, b: Gf.Range3d) -> bool:
         a_min, a_max = a.GetMin(), a.GetMax()
         b_min, b_max = b.GetMin(), b.GetMax()
-        return (
+        intersects: bool = (
             a_min[0] <= b_max[0]
             and a_max[0] >= b_min[0]
             and a_min[1] <= b_max[1]
@@ -609,13 +674,16 @@ class ContactGripperModel:
             and a_min[2] <= b_max[2]
             and a_max[2] >= b_min[2]
         )
+        return intersects
 
     # -------------------------------------------------------------------------
     # Transform helpers
     # -------------------------------------------------------------------------
 
     @staticmethod
-    def _compute_attach_offset(helper_prim, attached_prim) -> Gf.Matrix4d:
+    def _compute_attach_offset(
+        helper_prim: Usd.Prim, attached_prim: Usd.Prim
+    ) -> Gf.Matrix4d:
         time_code = _current_time_code(helper_prim.GetStage())
         helper_world = omni.usd.get_world_transform_matrix(helper_prim, time_code)
         attached_world = omni.usd.get_world_transform_matrix(attached_prim, time_code)
@@ -623,306 +691,226 @@ class ContactGripperModel:
 
     @staticmethod
     def _snap_attached_prim(
-        helper_prim, attached_prim, attached_to_helper: Gf.Matrix4d
+        helper_prim: Usd.Prim, attached_prim: Usd.Prim, attached_to_helper: Gf.Matrix4d
     ) -> None:
+        xformable = UsdGeom.Xformable(attached_prim)
+        gripper_op = ContactGripperModel._gripper_op(attached_prim)
+        if not xformable or gripper_op is None:
+            return
         time_code = _current_time_code(helper_prim.GetStage())
         helper_world = omni.usd.get_world_transform_matrix(helper_prim, time_code)
         target_world = attached_to_helper * helper_world
-        xform_cache = UsdGeom.XformCache(time_code)
-        current_local = xform_cache.GetLocalTransformation(attached_prim)
-        if isinstance(current_local, tuple):
-            current_local = current_local[0]
-        parent_world = xform_cache.GetParentToWorldTransform(attached_prim)
+        parent_world = UsdGeom.XformCache(time_code).GetParentToWorldTransform(
+            attached_prim
+        )
         target_local = target_world * parent_world.GetInverse()
-
-        xformable = UsdGeom.Xformable(attached_prim)
-        if not xformable:
-            return
-        transform_op = ContactGripperModel._get_or_create_transform_op(
-            xformable, current_local
+        authored_local = ContactGripperModel._authored_local_transform(
+            xformable, time_code
         )
-        transform_op.Set(target_local)
+        gripper_op.Set(authored_local.GetInverse() * target_local)
 
     @staticmethod
-    def _get_local_transformation(prim) -> Gf.Matrix4d | None:
-        xform_cache = UsdGeom.XformCache(_current_time_code(prim.GetStage()))
-        local_transform = xform_cache.GetLocalTransformation(prim)
-        if isinstance(local_transform, tuple):
-            local_transform = local_transform[0]
-        return local_transform
+    def _authored_local_transform(
+        xformable: UsdGeom.Xformable, time_code: Usd.TimeCode
+    ) -> Gf.Matrix4d:
+        """Local transform of the prim's own xformOps, without the gripper op."""
+        authored_ops = [
+            op
+            for op in xformable.GetOrderedXformOps()
+            if op.GetName() != _GRIPPER_OP_NAME
+        ]
+        return _local_transform(xformable, time_code, authored_ops)
 
     @staticmethod
-    def _prepare_transform_control(prim) -> Gf.Matrix4d | None:
-        xformable = UsdGeom.Xformable(prim)
-        if not xformable:
+    def _gripper_op(prim: Usd.Prim) -> UsdGeom.XformOp | None:
+        attribute = prim.GetAttribute(_GRIPPER_OP_NAME)
+        if not attribute:
             return None
-        current_local = ContactGripperModel._get_local_transformation(prim)
-        if current_local is None:
-            return None
-        transform_op = ContactGripperModel._get_or_create_transform_op(
-            xformable, current_local
-        )
-        transform_op.Set(current_local)
-        return current_local
+        return UsdGeom.XformOp(attribute)
 
     @staticmethod
-    def _restore_original_transform_state(
-        prim, xform_state: dict | None, local_transform: Gf.Matrix4d | None
-    ) -> None:
-        if xform_state is not None:
-            ContactGripperModel._restore_xform_state(prim, xform_state)
-            return
-        if local_transform is not None:
-            ContactGripperModel._restore_local_transform(prim, local_transform)
+    def _add_gripper_op(prim: Usd.Prim) -> None:
+        """Put the gripper's own transform op in front of the prim's xformOps.
 
-    @staticmethod
-    def _restore_local_transform(prim, local_transform: Gf.Matrix4d) -> None:
-        xformable = UsdGeom.Xformable(prim)
-        if not xformable:
-            return
-        transform_op = ContactGripperModel._get_or_create_transform_op(
-            xformable, local_transform
-        )
-        transform_op.Set(local_transform)
-
-    @staticmethod
-    def _get_or_create_transform_op(
-        xformable: UsdGeom.Xformable, current_local: Gf.Matrix4d
-    ) -> UsdGeom.XformOp:
-        ordered_ops = list(xformable.GetOrderedXformOps())
-        for op in ordered_ops:
-            if op.GetOpType() == UsdGeom.XformOp.TypeTransform and not op.IsInverseOp():
-                ContactGripperModel._remove_extra_xform_ops(xformable, keep_op=op)
-                xformable.SetXformOpOrder([op], resetXformStack=False)
-                op.Set(current_local)
-                return op
-
-        xformable.ClearXformOpOrder()
-        transform_op = xformable.AddTransformOp(
-            precision=UsdGeom.XformOp.PrecisionDouble
-        )
-        transform_op.Set(current_local)
-        ContactGripperModel._remove_extra_xform_ops(xformable, keep_op=transform_op)
-        return transform_op
-
-    @staticmethod
-    def _remove_extra_xform_ops(
-        xformable: UsdGeom.Xformable, keep_op: UsdGeom.XformOp
-    ) -> None:
-        keep_name = str(keep_op.GetName())
-        for op in list(xformable.GetOrderedXformOps()):
-            op_name = str(op.GetName())
-            if op_name != keep_name:
-                xformable.GetPrim().RemoveProperty(op_name)
-
-        prim = xformable.GetPrim()
-        for prop in list(prim.GetProperties()):
-            prop_name = prop.GetName()
-            if prop_name.startswith("xformOp:") and prop_name != keep_name:
-                prim.RemoveProperty(prop_name)
-
-    @staticmethod
-    def _remove_all_xform_ops(xformable: UsdGeom.Xformable) -> None:
-        xformable.ClearXformOpOrder()
-        prim = xformable.GetPrim()
-        for prop in list(prim.GetProperties()):
-            prop_name = prop.GetName()
-            if prop_name.startswith("xformOp:"):
-                prim.RemoveProperty(prop_name)
-
-    @staticmethod
-    def _capture_xform_state(prim) -> dict | None:
-        xformable = UsdGeom.Xformable(prim)
-        if not xformable:
-            return None
-        ordered_ops = list(xformable.GetOrderedXformOps())
-        reset_stack = False
-        if hasattr(xformable, "GetResetXformStack"):
-            reset_stack = bool(xformable.GetResetXformStack())
-
-        ops = []
-        for op in ordered_ops:
-            attr = op.GetAttr()
-            try:
-                default_value = attr.Get(Usd.TimeCode.Default())
-            except Exception:
-                default_value = None
-            try:
-                time_samples = {
-                    sample_time: attr.Get(sample_time)
-                    for sample_time in attr.GetTimeSamples()
-                }
-            except Exception:
-                time_samples = {}
-            op_name = str(op.GetName())
-            name_parts = op_name.split(":")
-            suffix = ":".join(name_parts[2:]) if len(name_parts) > 2 else ""
-            ops.append(
-                {
-                    "op_type": op.GetOpType(),
-                    "precision": op.GetPrecision(),
-                    "suffix": suffix,
-                    "is_inverse": op.IsInverseOp(),
-                    "default_value": default_value,
-                    "time_samples": time_samples,
-                }
-            )
-        return {"reset_stack": reset_stack, "ops": ops}
-
-    @staticmethod
-    def _restore_xform_state(prim, xform_state: dict) -> None:
-        """Recreate each op with its original default value and time samples.
-
-        A one-shot Set() would flatten an animated (conveyor-driven) prim to
-        the single pose it had when grabbed.
+        The first op in xformOpOrder is applied last, so this op moves the
+        prim in its parent's frame on top of whatever the authored ops say,
+        and those stay untouched. Removing an xformOp from a rigid body makes
+        PhysX rebuild its shapes, and physics.tensors then invalidates every
+        view on the stage, the robot's articulation view included.
         """
         xformable = UsdGeom.Xformable(prim)
-        if not xformable or xform_state is None:
+        if not xformable:
             return
-        ContactGripperModel._remove_all_xform_ops(xformable)
-        restored_ops = []
-        for op_state in xform_state["ops"]:
-            op = xformable.AddXformOp(
-                op_state["op_type"],
-                precision=op_state["precision"],
-                opSuffix=op_state["suffix"],
-                isInverseOp=op_state["is_inverse"],
-            )
-            attr = op.GetAttr()
-            if op_state["default_value"] is not None:
-                attr.Set(op_state["default_value"])
-            for sample_time, value in op_state["time_samples"].items():
-                if value is not None:
-                    attr.Set(value, sample_time)
-            restored_ops.append(op)
-        xformable.SetXformOpOrder(
-            restored_ops, resetXformStack=xform_state["reset_stack"]
+        ordered_ops = list(xformable.GetOrderedXformOps())
+        if any(op.GetName() == _GRIPPER_OP_NAME for op in ordered_ops):
+            return
+        gripper_op = xformable.AddTransformOp(
+            UsdGeom.XformOp.PrecisionDouble, _GRIPPER_OP_SUFFIX
         )
+        gripper_op.Set(Gf.Matrix4d(1.0))
+        xformable.SetXformOpOrder(
+            [gripper_op] + ordered_ops, xformable.GetResetXformStack()
+        )
+
+    @staticmethod
+    def _remove_gripper_op(prim: Usd.Prim, metadata: dict | None) -> None:
+        xformable = UsdGeom.Xformable(prim)
+        if not xformable or ContactGripperModel._gripper_op(prim) is None:
+            return
+        authored_ops = [
+            op
+            for op in xformable.GetOrderedXformOps()
+            if op.GetName() != _GRIPPER_OP_NAME
+        ]
+        if metadata and not metadata.get("xform_op_order_authored", True):
+            # The order came from a weaker layer, e.g. the referenced asset.
+            # Dropping the override brings it back unchanged.
+            prim.RemoveProperty(UsdGeom.Tokens.xformOpOrder)
+        else:
+            xformable.SetXformOpOrder(authored_ops, xformable.GetResetXformStack())
+        prim.RemoveProperty(_GRIPPER_OP_NAME)
+
+    @staticmethod
+    def _fold_gripper_op(prim: Usd.Prim) -> None:
+        """Move the held pose into translate and orient, gripper op back to identity.
+
+        PhysX writes a dynamic body's pose into xformOp:translate and
+        xformOp:orient by name and ignores the other ops. A released body
+        whose gripper op still carried the grip would therefore show up
+        displaced by exactly that grip as soon as it moves. PhysX turns a
+        dynamic body's stack into translate, orient, scale when Play starts,
+        so only a stack it did not convert ends up in the warning below.
+        """
+        xformable = UsdGeom.Xformable(prim)
+        gripper_op = ContactGripperModel._gripper_op(prim)
+        if not xformable or gripper_op is None:
+            return
+        local = _local_transform(xformable, _current_time_code(prim.GetStage()))
+        if not ContactGripperModel._write_pose_ops(xformable, local):
+            carb.log_warn(
+                f"Contact Gripper: {prim.GetPath()} has no translate and orient "
+                "ops, PhysX will show it displaced once it moves"
+            )
+            return
+        gripper_op.Set(Gf.Matrix4d(1.0))
+        metadata = ContactGripperModel._get_recovery_metadata(prim)
+        if metadata is not None:
+            metadata["pose_ops_written"] = True
+            ContactGripperModel._set_recovery_metadata(prim, metadata)
+
+    @staticmethod
+    def _restore_pose_ops(prim: Usd.Prim, metadata: dict | None) -> None:
+        if not metadata or not metadata.get("pose_ops_written"):
+            return
+        xformable = UsdGeom.Xformable(prim)
+        original = metadata.get("original_local_transform")
+        if not xformable or original is None:
+            return
+        ContactGripperModel._write_pose_ops(xformable, Gf.Matrix4d(original))
+
+    @staticmethod
+    def _write_pose_ops(xformable: UsdGeom.Xformable, local: Gf.Matrix4d) -> bool:
+        """Author a local transform into the translate and orient ops.
+
+        Only the translate, orient, scale stack is handled, in that order,
+        because the decomposition below assumes it. The scale stays as
+        authored; the gripper never scales.
+        """
+        authored_ops = [
+            op
+            for op in xformable.GetOrderedXformOps()
+            if op.GetName() != _GRIPPER_OP_NAME
+        ]
+        if [op.GetOpType() for op in authored_ops] not in _PHYSX_POSE_STACKS:
+            return False
+        translate_op, orient_op = authored_ops[0], authored_ops[1]
+        translate_type = _VECTOR_TYPES[translate_op.GetPrecision()]
+        translate_op.Set(translate_type(local.ExtractTranslation()))
+        rotation = local.RemoveScaleShear().ExtractRotation().GetQuat()
+        orient_op.Set(_QUAT_TYPES[orient_op.GetPrecision()](rotation))
+        return True
+
+    @staticmethod
+    def _xform_op_order_authored_here(prim: Usd.Prim) -> bool:
+        order_path = prim.GetPath().AppendProperty(UsdGeom.Tokens.xformOpOrder)
+        edit_target = prim.GetStage().GetEditTarget()
+        return edit_target.GetPropertySpecForScenePath(order_path) is not None
 
     # -------------------------------------------------------------------------
     # Physics helpers
     # -------------------------------------------------------------------------
 
     @staticmethod
-    def _set_kinematic_while_held(prim) -> bool | None:
-        if not prim.HasAPI(UsdPhysics.RigidBodyAPI):
-            return None
-        try:
-            kinematic_attr = UsdPhysics.RigidBodyAPI(prim).GetKinematicEnabledAttr()
-            was_kinematic = kinematic_attr.Get()
-            if was_kinematic is None:
-                was_kinematic = False
-            kinematic_attr.Set(True)
-            return was_kinematic
-        except Exception:
-            return None
-
-    @staticmethod
-    def _set_kinematic_enabled(prim, enabled: bool) -> None:
+    def _set_kinematic_enabled(prim: Usd.Prim, enabled: bool) -> None:
         if not prim.HasAPI(UsdPhysics.RigidBodyAPI):
             return
         try:
             UsdPhysics.RigidBodyAPI(prim).GetKinematicEnabledAttr().Set(enabled)
-        except Exception:
-            pass
-
-    @staticmethod
-    def _reset_rigid_body_after_release(prim, enabled: bool | None) -> None:
-        if enabled is None or not prim.HasAPI(UsdPhysics.RigidBodyAPI):
-            return
-        try:
-            UsdPhysics.RigidBodyAPI(prim).GetKinematicEnabledAttr().Set(enabled)
-            if not enabled:
-                ContactGripperModel._wake_rigid_body(prim)
-        except Exception:
-            pass
-
-    @staticmethod
-    def _restore_original_physics_state(prim, metadata: dict | None) -> None:
-        if metadata is None:
-            return
-        if not prim.HasAPI(UsdPhysics.RigidBodyAPI):
-            if not metadata.get("rigid_body_enabled", False):
-                return
-            try:
-                UsdPhysics.RigidBodyAPI.Apply(prim)
-            except Exception:
-                return
-        try:
-            rigid_body_api = UsdPhysics.RigidBodyAPI(prim)
-            if "rigid_body_enabled" in metadata:
-                rigid_body_api.GetRigidBodyEnabledAttr().Set(
-                    bool(metadata["rigid_body_enabled"])
-                )
-            if "kinematic_enabled" in metadata:
-                rigid_body_api.GetKinematicEnabledAttr().Set(
-                    bool(metadata["kinematic_enabled"])
-                )
-        except Exception:
-            pass
-
-    @staticmethod
-    def _wake_rigid_body(prim) -> None:
-        if not prim.HasAPI(UsdPhysics.RigidBodyAPI):
-            return
-        try:
-            import numpy as np
-            import omni.physics.tensors as physics_tensors
-
-            simulation_view = physics_tensors.create_simulation_view("numpy")
-            rigid_body_view = simulation_view.create_rigid_body_view(
-                prim.GetPath().pathString
+        except Tf.ErrorException as error:
+            carb.log_warn(
+                f"Contact Gripper: cannot set kinematicEnabled on {prim.GetPath()}: {error}"
             )
-            if rigid_body_view.count <= 0:
-                return
-            indices = np.arange(rigid_body_view.count, dtype=np.int32)
-            rigid_body_view.wake_up(indices)
-        except Exception:
-            pass
+
+    @staticmethod
+    def _reset_rigid_body_after_release(prim: Usd.Prim, enabled: bool | None) -> None:
+        if enabled is None:
+            return
+        ContactGripperModel._set_kinematic_enabled(prim, enabled)
+        if not enabled:
+            ContactGripperModel._wake_rigid_body(prim)
+
+    @staticmethod
+    def _restore_original_physics_state(prim: Usd.Prim, metadata: dict | None) -> None:
+        if not metadata or "kinematic_enabled" not in metadata:
+            return
+        ContactGripperModel._set_kinematic_enabled(
+            prim, bool(metadata["kinematic_enabled"])
+        )
+
+    @staticmethod
+    def _wake_rigid_body(prim: Usd.Prim) -> None:
+        """A body kept kinematic while held may be asleep and would hang in the air."""
+        if not prim.HasAPI(UsdPhysics.RigidBodyAPI):
+            return
+        stage_id = omni.usd.get_context().get_stage_id()
+        body_id = PhysicsSchemaTools.sdfPathToInt(prim.GetPath())
+        get_physx_simulation_interface().wake_up(stage_id, body_id)
 
     # -------------------------------------------------------------------------
     # Recovery metadata helpers
     # -------------------------------------------------------------------------
 
-    def _ensure_recovery_metadata(
-        self, prim, local_transform: Gf.Matrix4d | None
-    ) -> None:
-        if prim is None or not prim.IsValid():
-            return
+    def _ensure_recovery_metadata(self, prim: Usd.Prim) -> None:
         if self._get_recovery_metadata(prim):
             return
 
-        metadata: dict = {}
-        if local_transform is not None:
-            metadata["original_local_transform"] = Gf.Matrix4d(local_transform)
-
+        metadata: dict = {
+            "active_holders": 0,
+            "xform_op_order_authored": self._xform_op_order_authored_here(prim),
+        }
+        xformable = UsdGeom.Xformable(prim)
+        if xformable:
+            metadata["original_local_transform"] = Gf.Matrix4d(
+                _local_transform(xformable, _current_time_code(prim.GetStage()))
+            )
         if prim.HasAPI(UsdPhysics.RigidBodyAPI):
-            rigid_body_api = UsdPhysics.RigidBodyAPI(prim)
-            metadata["rigid_body_enabled"] = bool(
-                rigid_body_api.GetRigidBodyEnabledAttr().Get()
+            kinematic_enabled = (
+                UsdPhysics.RigidBodyAPI(prim).GetKinematicEnabledAttr().Get()
             )
-            metadata["kinematic_enabled"] = bool(
-                rigid_body_api.GetKinematicEnabledAttr().Get()
-            )
-
-        metadata["active_holders"] = 0
+            metadata["kinematic_enabled"] = bool(kinematic_enabled)
         prim.SetCustomDataByKey(_RECOVERY_KEY, metadata)
 
     @staticmethod
-    def _get_recovery_metadata(prim) -> dict | None:
-        if prim is None or not prim.IsValid():
-            return None
+    def _get_recovery_metadata(prim: Usd.Prim) -> dict | None:
         metadata = prim.GetCustomDataByKey(_RECOVERY_KEY)
         return metadata if metadata else None
 
     @staticmethod
-    def _set_recovery_metadata(prim, metadata: dict) -> None:
-        if prim is None or not prim.IsValid():
-            return
+    def _set_recovery_metadata(prim: Usd.Prim, metadata: dict) -> None:
         prim.SetCustomDataByKey(_RECOVERY_KEY, metadata)
 
     @staticmethod
-    def _increment_active_holders(prim) -> int:
+    def _increment_active_holders(prim: Usd.Prim) -> int:
         metadata = ContactGripperModel._get_recovery_metadata(prim)
         if metadata is None:
             return 0
@@ -932,7 +920,7 @@ class ContactGripperModel:
         return holder_count
 
     @staticmethod
-    def _decrement_active_holders(prim) -> int:
+    def _decrement_active_holders(prim: Usd.Prim) -> int:
         metadata = ContactGripperModel._get_recovery_metadata(prim)
         if metadata is None:
             return 0
@@ -942,10 +930,6 @@ class ContactGripperModel:
         return holder_count
 
     @staticmethod
-    def _clear_recovery_metadata(prim) -> None:
-        if prim is None or not prim.IsValid():
-            return
-        try:
+    def _clear_recovery_metadata(prim: Usd.Prim) -> None:
+        if prim.HasCustomDataKey(_RECOVERY_KEY):
             prim.ClearCustomDataByKey(_RECOVERY_KEY)
-        except Exception:
-            pass

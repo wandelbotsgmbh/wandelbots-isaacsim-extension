@@ -3,7 +3,7 @@ import carb
 import asyncio
 
 
-from typing import Literal, Optional
+from typing import Any, Literal, Optional, cast
 from pydantic import BaseModel, Field
 
 from fastapi import HTTPException
@@ -52,6 +52,7 @@ class EntraIDModel(BaseModel):
     client_id: str
     scope: str = "openid profile email offline_access"
 
+    @staticmethod
     def default():
         raise NotImplementedError("Default EntraID config is not yet implemented.")
 
@@ -123,7 +124,7 @@ async def poll_token_endpoint(
     device_code: str,
     interval: int = 5,
     expires_in: int = 900,
-):
+) -> dict[str, str]:
     """Poll token endpoint and store both access and refresh tokens."""
     carb.log_verbose("Waiting for successful authentication.")
     token_response = await controller.poll_token_endpoint(
@@ -132,7 +133,7 @@ async def poll_token_endpoint(
     return token_response
 
 
-async def get_device_code_info(controller: DeviceCodeAuth):
+async def get_device_code_info(controller: DeviceCodeAuth) -> dict[str, Any]:
     """Request device code information."""
     try:
         device_code_info = await controller.request_device_code()
@@ -143,7 +144,7 @@ async def get_device_code_info(controller: DeviceCodeAuth):
         raise
 
 
-def store_auth_tokens(token_response: dict, auth_config_id: str):
+def store_auth_tokens(token_response: dict, auth_config_id: str) -> None:
     """Store access token, refresh token, and expiration time."""
     try:
         access_token = token_response.get("access_token")
@@ -168,7 +169,7 @@ def store_auth_tokens(token_response: dict, auth_config_id: str):
         raise
 
 
-def invalidate_auth_token(auth_config_id: str):
+def invalidate_auth_token(auth_config_id: str) -> None:
     """Invalidate and remove the authentication token when 401 is received."""
     try:
         credential_store.remove_token(auth_config_id)
@@ -219,12 +220,14 @@ def get_auth_configs() -> dict[str, Auth0Model | EntraIDModel]:
     wandelbots_configs: dict = config.get("wandelbots", {})
     environments: list[dict] = wandelbots_configs.get("environments", [])
 
-    auth_configs = {}
+    auth_configs: dict[str, Auth0Model | EntraIDModel] = {}
 
     for env in environments:
         provider = env.get("provider", AuthProvider.AUTH0)
         identifier = env.get("id")
-        name = env.get("name")
+        # Unvalidated TOML input: pydantic rejects a missing name below and the
+        # environment is skipped.
+        name = cast(str, env.get("name"))
 
         if not identifier:
             carb.log_warn(f"Skipping environment without identifier: {env}")
@@ -287,20 +290,23 @@ def create_auth_controller(config: Auth0Model | EntraIDModel) -> DeviceCodeAuth:
 
 
 async def _retry_request_with_refreshed_token(
-    session: aiohttp.ClientSession, base_url: str, auth_config_id: str
+    session: aiohttp.ClientSession, base_url: str, auth_config_id: str | None
 ) -> None:
     """Attempt to refresh token and retry the request."""
-    carb.log_info(f"Received 401, attempting to refresh token for {auth_config_id}")
-    invalidate_auth_token(auth_config_id)
+    # Without an auth config there is no refresh token to trade in, so go
+    # straight to the 401 instead of logging two failed refresh attempts.
+    if auth_config_id is not None:
+        carb.log_info(f"Received 401, attempting to refresh token for {auth_config_id}")
+        invalidate_auth_token(auth_config_id)
 
-    new_token = await refresh_access_token(auth_config_id)
-    if new_token:
-        headers = get_base_headers(new_token)
-        headers["Accept"] = "application/json"
-        async with session.get(url=base_url, headers=headers) as retry_response:
-            if retry_response.status == 200:
-                carb.log_info("Authentication successful after token refresh")
-                return
+        new_token = await refresh_access_token(auth_config_id)
+        if new_token:
+            headers = get_base_headers(new_token)
+            headers["Accept"] = "application/json"
+            async with session.get(url=base_url, headers=headers) as retry_response:
+                if retry_response.status == 200:
+                    carb.log_info("Authentication successful after token refresh")
+                    return
 
     raise HTTPException(
         401,
@@ -309,8 +315,8 @@ async def _retry_request_with_refreshed_token(
 
 
 async def validate_request(
-    token: str | None, base_url: str, auth_config_id: str = None
-):
+    token: str | None, base_url: str, auth_config_id: str | None = None
+) -> None:
     timeout = aiohttp.ClientTimeout(total=3)
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:

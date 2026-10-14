@@ -10,8 +10,9 @@ import omni.kit.notification_manager as nm
 import omni.ui as ui
 import omni.usd
 from omni.kit.async_engine import run_coroutine
+from pxr import Usd
 
-import wandelbots.usd as wb_schema  # type: ignore
+import wandelbots.usd as wb_schema
 import wandelbots_api_client.v2 as wb_v2
 
 from wandelbots.omni.manipulators import (
@@ -103,7 +104,7 @@ class MotionGroupSetup:
             return None
         return self._mg_config.motion_stream_configuration.get_api_configuration()
 
-    def set_robot_prim(self, prim) -> None:
+    def set_robot_prim(self, prim: Usd.Prim) -> None:
         self._robot_prim = prim
         if prim:
             self._mg_config = get_motion_group_configuration_from_prim(prim)
@@ -180,7 +181,7 @@ class MotionGroupSetup:
                     ),
                 )
 
-    def _on_robot_picked(self, prim) -> None:
+    def _on_robot_picked(self, prim: Usd.Prim | None) -> None:
         self._robot_prim = prim
         self._mg_config = None
         self._tcp_selector = None

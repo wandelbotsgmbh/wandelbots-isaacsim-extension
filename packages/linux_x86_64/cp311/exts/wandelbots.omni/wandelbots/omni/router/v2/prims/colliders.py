@@ -1,7 +1,7 @@
 from typing import Annotated
 
 from fastapi import APIRouter, Body, HTTPException, status, Depends
-from wandelbots.omni.core.collision.collision_export_service import (
+from wandelbots.omni.core.collision import (
     CollisionExportService,
     get_collision_export_service,
 )

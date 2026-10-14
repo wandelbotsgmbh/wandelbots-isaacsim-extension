@@ -6,9 +6,11 @@ import asyncio
 import os
 import weakref
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import Callable, Optional, cast
 
 import carb
+import carb.dictionary
+import carb.events
 import carb.settings
 from omni.kit.app import SettingChangeSubscription
 import omni.kit.actions.core
@@ -48,7 +50,7 @@ from wandelbots.omni.ui.manufacturers import (
 from wandelbots.omni.ui.tool.reachability.reachability_preview import (
     ReachabilityPreview,
 )
-from wandelbots.omni.ui.utils import defer_call, get_icon
+from wandelbots.omni.ui.utils import defer_call, get_icon, weak_cb
 from wandelbots.omni.ui.wb_theme import (
     BUTTON_HEIGHT,
     BUTTON_PRIMARY_STYLE,
@@ -155,7 +157,9 @@ class _ResultModel(ui.AbstractItemModel):
         # selected instance's model catalog has been fetched.
         self._known_manufacturers: list[str] = list(MANUFACTURERS)
 
-    def get_item_children(self, item: Optional[_ResultItem] = None):
+    def get_item_children(
+        self, item: Optional[_ResultItem] = None
+    ) -> list[_ResultItem]:
         if item is None:
             return self._items
         return []
@@ -165,7 +169,7 @@ class _ResultModel(ui.AbstractItemModel):
 
     def get_item_value_model(
         self, item: Optional[_ResultItem] = None, column_id: int = 0
-    ):
+    ) -> ui.SimpleStringModel:
         if item is None:
             return ui.SimpleStringModel("")
         if column_id == 0:
@@ -340,13 +344,13 @@ class _ResultDelegate(ui.AbstractItemDelegate):
     ) -> int | None:
         """Return 20%-alpha background color based on state."""
         if item.is_calculating:
-            return ui.color("#FFB30030")
+            return cast(int, ui.color("#FFB30030"))
         result = item.result
         if result is None:
             return None
         if result.error or not result.reachable:
-            return ui.color("#EF535030")
-        return ui.color("#26A69A30")
+            return cast(int, ui.color("#EF535030"))
+        return cast(int, ui.color("#26A69A30"))
 
     def build_widget(self, model, item, column_id, level, expanded):
         if item is None:
@@ -513,10 +517,10 @@ class ReachabilityWindow:
         self._preview_color_widget: ui.ColorWidget | None = None
 
         def _on_color_setting_changed(
-            value,
+            value: carb.dictionary.Item,
             change_type: carb.settings.ChangeEventType,
-            weak_self=weakref.ref(self),
-        ):
+            weak_self: Callable[[], ReachabilityWindow | None] = weakref.ref(self),
+        ) -> None:
             window = weak_self()
             if not window:
                 return
@@ -588,7 +592,7 @@ class ReachabilityWindow:
         # closing the window via its title-bar X would leave the tick stale.
         omni.kit.menu.utils.refresh_menu_items(WINDOW_MENU_ROOT)
 
-    def _on_stage_event(self, event) -> None:
+    def _on_stage_event(self, event: carb.events.IEvent) -> None:
         if event.type == int(omni.usd.StageEventType.OPENED):
             self._stage = omni.usd.get_context().get_stage()
             self._reset()
@@ -799,7 +803,10 @@ class ReachabilityWindow:
             )
 
             def _on_default_changed(
-                model, _, options=options, ws=weakref.ref(self)
+                model: ui.AbstractItemModel,
+                _: ui.AbstractItem | None,
+                options: list[str] = options,
+                ws: Callable[[], ReachabilityWindow | None] = weakref.ref(self),
             ) -> None:
                 window = ws()
                 if window is None:
@@ -840,9 +847,7 @@ class ReachabilityWindow:
             ):
                 self._mounting_picker = MultiPrimPicker(
                     stage=self._stage,
-                    prims_picked_fn=lambda prims, ws=weakref.ref(self): (
-                        ws()._on_mounting_prims_picked(prims) if ws() else None
-                    ),
+                    prims_picked_fn=weak_cb(self, "_on_mounting_prims_picked"),
                     # The list below the row shows the selected paths; the
                     # picker's own "N prim(s) selected" summary is redundant.
                     show_selection_summary=False,
@@ -865,9 +870,7 @@ class ReachabilityWindow:
             ):
                 self._target_picker = MultiPrimPicker(
                     stage=self._stage,
-                    prims_picked_fn=lambda prims, ws=weakref.ref(self): (
-                        ws()._on_targets_picked(prims) if ws() else None
-                    ),
+                    prims_picked_fn=weak_cb(self, "_on_targets_picked"),
                     dialog_properties=PrimPickerDialogProperties(
                         title="Select Target Poses",
                         # A plain staticmethod reference, not a
@@ -1423,11 +1426,13 @@ class ReachabilityWindow:
 
     def _refresh_instances(self) -> None:
         api = get_instances_api()
-        self._instances = [
+        instances: list[NOVAInstance] = [
             instance
-            for instances in api.get_cloud_instances().values()
-            for instance in instances
-        ] + api.get_custom_instances()
+            for cloud_instances in api.get_cloud_instances().values()
+            for instance in cloud_instances
+        ]
+        instances.extend(api.get_custom_instances())
+        self._instances = instances
 
     def _on_refresh_instances_clicked(self) -> None:
         run_coroutine(self._refresh_instances_async())
@@ -1456,9 +1461,13 @@ class ReachabilityWindow:
             )
             return
 
-        self._instances = [
-            instance for instances in cloud.values() for instance in instances
-        ] + custom
+        instances: list[NOVAInstance] = [
+            instance
+            for cloud_instances in cloud.values()
+            for instance in cloud_instances
+        ]
+        instances.extend(custom)
+        self._instances = instances
         # Keep the previous selection if that instance is still available.
         if selected is not None:
             for index, instance in enumerate(self._instances):
@@ -1504,7 +1513,9 @@ class ReachabilityWindow:
             )
 
             def _on_instance_changed(
-                model: ui.AbstractItemModel, _, ws=weakref.ref(self)
+                model: ui.AbstractItemModel,
+                _: ui.AbstractItem | None,
+                ws: Callable[[], ReachabilityWindow | None] = weakref.ref(self),
             ) -> None:
                 window = ws()
                 if window is None:
@@ -1680,9 +1691,9 @@ class ReachabilityWindow:
 
             def _on_manufacturer_changed(
                 model: ui.AbstractItemModel,
-                _,
-                ws=weakref.ref(self),
-                names=manufacturers,
+                _: ui.AbstractItem | None,
+                ws: Callable[[], ReachabilityWindow | None] = weakref.ref(self),
+                names: list[str] = manufacturers,
             ) -> None:
                 window = ws()
                 if window is None:
@@ -1954,8 +1965,10 @@ class ReachabilityWindow:
         reachable = 0
         for index, model_name in enumerate(run_models):
             self._result_model.set_item_calculating(model_name)
+            # The service declares the poses as a list that may hold None; it
+            # only reads them, so handing it our narrower list is safe.
             result = await service.check_single_model_multi_base(
-                session, model_name, mounting_poses
+                session, model_name, cast(list[Optional[WSPose]], mounting_poses)
             )
             self._result_model.update_item_by_name(model_name, result)
             if result.reachable:
@@ -2130,8 +2143,8 @@ class ReachabilityWindow:
 
 @dataclass
 class ReachabilityWindowSubscription:
-    reachability_window: ReachabilityWindow = None
-    menu_subscriptions: list = None
+    reachability_window: ReachabilityWindow | None = None
+    menu_subscriptions: list | None = None
 
     def __del__(self):
         if self.reachability_window:
@@ -2153,8 +2166,9 @@ def register_reachability_window():
         window_ref: Callable[[], ReachabilityWindow | None] = weakref.ref(
             reachability_window
         ),
-    ):
-        return window_ref().window.visible if window_ref() else False
+    ) -> bool:
+        current_window = window_ref()
+        return current_window.window.visible if current_window else False
 
     ext_id = EXTENSION_ID
     name = "Reachability Analysis"

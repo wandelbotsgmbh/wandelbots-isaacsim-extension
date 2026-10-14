@@ -1,4 +1,4 @@
-from typing import Literal, Union, Optional
+from typing import Any, Literal, Optional, Union, overload
 
 import carb
 import numpy as np
@@ -43,7 +43,7 @@ class NoCameraAtPathError(Exception):
     """Raised when the requested prim path holds no USD camera."""
 
 
-def _finite_or_zero(data) -> np.ndarray:
+def _finite_or_zero(data: np.ndarray) -> np.ndarray:
     """Replace inf / -inf / NaN with 0.0 so the result survives JSON encoding.
 
     Annotators mark "nothing here" with a non-finite float - depth is inf for
@@ -62,7 +62,7 @@ class CameraCaptureService:
         camera_path: str,
         capture_type: SYNTHETIC_DATA_CAPTURE_TYPES,
         resolution: tuple[int, int] = (512, 512),
-    ):
+    ) -> Any:
         _, was_playing = SceneUtils.check_simulation()
         carb.log_info(f"Capturing {capture_type} data from camera {camera_path}")
 
@@ -89,7 +89,7 @@ class CameraCaptureService:
             render_product.destroy()
 
     @staticmethod
-    def _is_capture_pending(data) -> bool:
+    def _is_capture_pending(data: object) -> bool:
         """Detect the not-rendered-yet result shapes of annotator.get_data()."""
         if isinstance(data, np.ndarray):
             return data.size == 0
@@ -129,7 +129,10 @@ class CameraCaptureService:
         # convention get_pointcloud already uses, so the conversion goes through
         # there and then on to whatever the caller asked for.
         millimetres = SceneUtils.value_to_millimeters(_finite_or_zero(distance))
-        return (millimetres * DEPTH_UNIT_FROM_MILLIMETRES[unit]).tolist()
+        depth: list[list[float]] = (
+            millimetres * DEPTH_UNIT_FROM_MILLIMETRES[unit]
+        ).tolist()
+        return depth
 
     def get_camera_intrinsics(
         self, camera_path: str, resolution: tuple[int, int]
@@ -210,7 +213,7 @@ class CameraCaptureService:
 
     @staticmethod
     def _colour_ramp(
-        distance, near: float | None, far: float | None
+        distance: np.ndarray, near: float | None, far: float | None
     ) -> tuple[float, float]:
         """The range to colorize over, filled in from the data where unset."""
         finite = np.asarray(distance)[np.isfinite(distance)]
@@ -234,7 +237,8 @@ class CameraCaptureService:
         # non-finite float is not JSON serializable - the request would fail
         # with "Out of range float values are not JSON compliant" as soon as
         # the camera sees past the geometry.
-        return _finite_or_zero(normals).tolist()
+        normals_values: list[list[list[float]]] = _finite_or_zero(normals).tolist()
+        return normals_values
 
     async def get_normals_image(
         self, camera_path: str, resolution: tuple[int, int]
@@ -286,9 +290,30 @@ class CameraCaptureService:
         points = SyntheticDataUtils.transform_points(points, world_to_cam)
         normals = SyntheticDataUtils.transform_normals(normals, world_to_cam)
         point_cloud_data = PointCloud(
-            points=points.tolist(), colors=colors.tolist(), normals=normals.tolist()
+            points=points.tolist(),
+            colors=colors.tolist(),
+            normals=normals.tolist(),
+            camera_intrinsics=self.get_camera_intrinsics(camera_path, resolution),
         )
         return point_cloud_data
+
+    @overload
+    async def get_bounding_boxes(
+        self,
+        camera_path: str,
+        resolution: tuple[int, int],
+        box_type: Literal["2D"],
+        labels: list[str],
+    ) -> list[BoundingBox2D]: ...
+
+    @overload
+    async def get_bounding_boxes(
+        self,
+        camera_path: str,
+        resolution: tuple[int, int],
+        box_type: Literal["3D"],
+        labels: list[str],
+    ) -> list[BoundingBox3D]: ...
 
     async def get_bounding_boxes(
         self,
@@ -297,9 +322,11 @@ class CameraCaptureService:
         box_type: Literal["2D", "3D"],
         labels: list[str],
     ) -> Union[list[BoundingBox2D], list[BoundingBox3D]]:
-        bbox_capture_type = {"2D": "bounding_box_2d_tight", "3D": "bounding_box_3d"}[
-            box_type
-        ]
+        bbox_capture_types: dict[str, SYNTHETIC_DATA_CAPTURE_TYPES] = {
+            "2D": "bounding_box_2d_tight",
+            "3D": "bounding_box_3d",
+        }
+        bbox_capture_type = bbox_capture_types[box_type]
         SyntheticData.Get().set_instance_mapping_semantic_filter(
             SyntheticDataUtils.get_semantic_predicate(labels)
         )
@@ -314,22 +341,25 @@ class CameraCaptureService:
 
         id_to_labels = bbox_data["info"]["idToLabels"]
         prim_paths = bbox_data["info"]["primPaths"]
-        bounding_boxes = []
+        bounding_boxes_2d: list[BoundingBox2D] = []
+        bounding_boxes_3d: list[BoundingBox3D] = []
 
         for bbox, prim_path in zip(bbox_data["data"], prim_paths):
-            semantic_id = str(bbox["semanticId"])
-            label = id_to_labels[semantic_id]["class"]
+            # The annotator reports the id as a numpy integer; the label map is
+            # keyed by its string form and the bounding box models expect an int.
+            semantic_id = int(bbox["semanticId"])
+            label = id_to_labels[str(semantic_id)]["class"]
 
             if box_type == "2D":
-                bounding_boxes.append(
+                bounding_boxes_2d.append(
                     BoundingBox2D(
                         label=label,
-                        bbox=(
+                        bbox=[
                             bbox["x_min"],
                             bbox["y_min"],
                             bbox["x_max"],
                             bbox["y_max"],
-                        ),
+                        ],
                         prim_path=prim_path,
                         semantic_id=semantic_id,
                     )
@@ -343,7 +373,7 @@ class CameraCaptureService:
                     bbox["transform"][3, :3]
                 )
 
-                bounding_boxes.append(
+                bounding_boxes_3d.append(
                     BoundingBox3D(
                         label=label,
                         bbox=[
@@ -363,7 +393,7 @@ class CameraCaptureService:
                     )
                 )
 
-        return bounding_boxes
+        return bounding_boxes_2d if box_type == "2D" else bounding_boxes_3d
 
     async def get_bounding_boxes_image(
         self,
@@ -377,16 +407,37 @@ class CameraCaptureService:
         2D boxes are pixel rectangles; 3D boxes are wireframes projected
         through the camera, so the two need different drawing.
         """
-        boxes = await self.get_bounding_boxes(
-            camera_path, labels=labels, resolution=resolution, box_type=box_type
-        )
-
-        image = await self.get_color_image(camera_path, resolution)
         if box_type == "3D":
-            return SyntheticDataUtils.colorize_3d_bounding_boxes(
-                camera_path, resolution, image, boxes
+            bbox_3ds = await self.get_bounding_boxes(
+                camera_path, labels=labels, resolution=resolution, box_type="3D"
             )
-        return SyntheticDataUtils.colorize_2d_bounding_boxes(image, boxes)
+            image = await self.get_color_image(camera_path, resolution)
+            return SyntheticDataUtils.colorize_3d_bounding_boxes(
+                camera_path, resolution, image, bbox_3ds
+            )
+        bbox_2ds = await self.get_bounding_boxes(
+            camera_path, labels=labels, resolution=resolution, box_type="2D"
+        )
+        image = await self.get_color_image(camera_path, resolution)
+        return SyntheticDataUtils.colorize_2d_bounding_boxes(image, bbox_2ds)
+
+    @overload
+    async def get_segmentation_data(
+        self,
+        camera_path: str,
+        resolution: tuple[int, int],
+        segmentation_type: Literal["semantic"],
+        labels: Optional[list[str]],
+    ) -> SemanticSegmentationData: ...
+
+    @overload
+    async def get_segmentation_data(
+        self,
+        camera_path: str,
+        resolution: tuple[int, int],
+        segmentation_type: Literal["instance"],
+        labels: Optional[list[str]],
+    ) -> InstanceSegmentationData: ...
 
     async def get_segmentation_data(
         self,
@@ -395,12 +446,14 @@ class CameraCaptureService:
         segmentation_type: Literal["semantic", "instance"],
         labels: Optional[list[str]],
     ) -> Union[SemanticSegmentationData, InstanceSegmentationData]:
-        segmentation_capture_type = {
+        segmentation_capture_types: dict[str, SYNTHETIC_DATA_CAPTURE_TYPES] = {
             "semantic": "semantic_segmentation",
             "instance": "instance_segmentation",
-        }[segmentation_type]
+        }
+        segmentation_capture_type = segmentation_capture_types[segmentation_type]
+        # No labels given means no filter, which is the predicate for every class.
         SyntheticData.Get().set_instance_mapping_semantic_filter(
-            SyntheticDataUtils.get_semantic_predicate(labels)
+            SyntheticDataUtils.get_semantic_predicate(labels or ["all"])
         )
         segmented_data = await self._capture_synthetic_data(
             camera_path, capture_type=segmentation_capture_type, resolution=resolution
@@ -429,6 +482,7 @@ class CameraCaptureService:
                 info=InstanceSegmentationInfo(
                     id_to_labels=segmented_data["info"]["idToSemantics"]
                 ),
+                camera_intrinsics=self.get_camera_intrinsics(camera_path, resolution),
             )
 
         return SemanticSegmentationData(
@@ -436,6 +490,7 @@ class CameraCaptureService:
             info=SemanticSegmentationInfo(
                 id_to_labels=segmented_data["info"]["idToLabels"]
             ),
+            camera_intrinsics=self.get_camera_intrinsics(camera_path, resolution),
         )
 
     async def get_segmentation_image(

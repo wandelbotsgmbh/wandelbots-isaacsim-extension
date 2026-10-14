@@ -322,7 +322,7 @@ class ColliderListWindow:
         else:
             self._count_label.text = f"Showing {shown} of {total} colliders {suffix}"
 
-    def _sort_by_column(self, column_id: int):
+    def _sort_by_column(self, column_id: int) -> None:
         ascending = self._sort_ascending.get(column_id, True)
         if column_id == 1:
             self._model.sort_by_name(ascending)
@@ -332,7 +332,7 @@ class ColliderListWindow:
             self._model.sort_by_vertices(ascending)
         self._sort_ascending[column_id] = not ascending
 
-    def _remove_collider(self, item: ColliderItem):
+    def _remove_collider(self, item: ColliderItem) -> None:
         """Remove CollisionAPI from the prim and refresh the list."""
         self._suppress_listener = True
         try:
@@ -341,7 +341,7 @@ class ColliderListWindow:
             self._suppress_listener = False
         self._update_count_label()
 
-    def _toggle_collider(self, item: ColliderItem):
+    def _toggle_collider(self, item: ColliderItem) -> None:
         """Toggle collider enabled state — bulk-applies to all selected rows."""
         new_state = not item.enabled
 
@@ -361,7 +361,7 @@ class ColliderListWindow:
         defer_call(self._rebuild_tree_widgets)
         self._update_count_label()
 
-    def _change_collider_type(self, item: ColliderItem, new_type: str):
+    def _change_collider_type(self, item: ColliderItem, new_type: str) -> None:
         """Change the collider approximation type — bulk-applies to all selected rows."""
         selected_paths = self._delegate.selected_paths
         bulk = item.prim_path in selected_paths
@@ -427,7 +427,7 @@ class ColliderListWindow:
     # Selection sync
     # ------------------------------------------------------------------
 
-    def _on_selection_changed(self, selection: list):
+    def _on_selection_changed(self, selection: list) -> None:
         """Called by TreeView when native selection changes (row click)."""
         if self._syncing_selection:
             return
@@ -480,7 +480,7 @@ class ColliderListWindow:
         if self._is_collision_relevant(notice):
             self._request_refresh()
 
-    def _is_collision_relevant(self, notice) -> bool:
+    def _is_collision_relevant(self, notice: Usd.Notice.ObjectsChanged) -> bool:
         """True if the notice touches a collider (so the list must refresh)."""
         stage = omni.usd.get_context().get_stage()
         known = {item.prim_path for item in self._model.items}
@@ -568,8 +568,8 @@ class ColliderListWindow:
 
 @dataclass
 class ColliderListWindowSubscription:
-    collider_list_window: ColliderListWindow = None
-    menu_subscriptions: list = None
+    collider_list_window: ColliderListWindow | None = None
+    menu_subscriptions: list | None = None
 
     def __del__(self):
         if self.collider_list_window:
@@ -592,8 +592,9 @@ def register_collider_list_window():
         win_ref: Callable[[], ColliderListWindow | None] = weakref.ref(
             collider_list_window
         ),
-    ):
-        return win_ref().window.visible if win_ref() else False
+    ) -> bool:
+        current_window = win_ref()
+        return current_window.window.visible if current_window else False
 
     ext_id = EXTENSION_ID
     name = "Collider List"

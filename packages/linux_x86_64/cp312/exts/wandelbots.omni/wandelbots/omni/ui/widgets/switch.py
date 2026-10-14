@@ -22,8 +22,8 @@ class Switch:
         self,
         height: int = 30,
         model: ui.SimpleBoolModel = None,
-        style: dict = None,
-        tooltip: str = None,
+        style: dict | None = None,
+        tooltip: str | None = None,
         enabled: bool = True,
     ):
         self._tooltip = tooltip
@@ -142,7 +142,7 @@ class Switch:
         self._switch_selected.visible = self.model.get_value_as_bool()
         self._switch_base.visible = not self.model.get_value_as_bool()
 
-    def _mouse_hover(self, over: bool):
+    def _mouse_hover(self, over: bool) -> None:
         # self._switch_base.visible = not over
         self._switch_base_hover.visible = over and self._enabled
 

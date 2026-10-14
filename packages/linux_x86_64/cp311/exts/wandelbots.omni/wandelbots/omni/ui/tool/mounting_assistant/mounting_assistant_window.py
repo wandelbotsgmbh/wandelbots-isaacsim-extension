@@ -7,6 +7,7 @@ import weakref
 from typing import TYPE_CHECKING, Optional
 
 import carb
+import carb.events
 import omni.kit.menu.utils
 import omni.kit.notification_manager as nm
 import omni.ui as ui
@@ -29,6 +30,7 @@ from wandelbots.omni.reachability.reachability_service import (
     get_reachability_service,
 )
 from wandelbots.omni.ui.colors import NOVAColor, float_array_to_hex, hex_to_float_array
+from wandelbots.omni.ui.utils import weak_cb
 from wandelbots.omni.ui.widgets.collapsible_section import CollapsibleSection
 from wandelbots.omni.ui.tool.mounting_assistant.grid_utils import generate_grid_pattern
 from wandelbots.omni.ui.tool.mounting_assistant.mounting_preview import (
@@ -107,11 +109,7 @@ class MountingAssistantWindow:
         self._selected_idx: int | None = None
 
         self._preview = MountingPreview()
-        self._preview.set_on_select(
-            lambda idx, ws=weakref.ref(self): (
-                ws()._on_sphere_selected(idx) if ws() else None
-            )
-        )
+        self._preview.set_on_select(weak_cb(self, "_on_sphere_selected"))
         self._analysis_task: asyncio.Task | None = None
         self._is_analyzing: bool = False
 
@@ -192,7 +190,7 @@ class MountingAssistantWindow:
         # closing the window via its title-bar X would leave the tick stale.
         omni.kit.menu.utils.refresh_menu_items(_WINDOW_MENU_ROOT)
 
-    def _on_stage_event(self, event) -> None:
+    def _on_stage_event(self, event: carb.events.IEvent) -> None:
         if event.type == int(omni.usd.StageEventType.OPENED):
             self._stage = omni.usd.get_context().get_stage()
             self._reset()
@@ -253,19 +251,11 @@ class MountingAssistantWindow:
 
         self._pickers_section = PrimPickersSection(
             stage=self._stage,
-            on_motion_group_picked=lambda prim, ws=weakref.ref(self): (
-                ws()._on_motion_group_picked(prim) if ws() else None
-            ),
-            on_center_picked=lambda prim, ws=weakref.ref(self): (
-                ws()._on_center_picked(prim) if ws() else None
-            ),
-            on_targets_picked=lambda prims, ws=weakref.ref(self): (
-                ws()._on_targets_picked(prims) if ws() else None
-            ),
+            on_motion_group_picked=weak_cb(self, "_on_motion_group_picked"),
+            on_center_picked=weak_cb(self, "_on_center_picked"),
+            on_targets_picked=weak_cb(self, "_on_targets_picked"),
             motion_group_filter_fn=is_prim_motion_group,
-            pose_filter_fn=lambda p, ws=weakref.ref(self): (
-                ws()._pose_filter(p) if ws() else False
-            ),
+            pose_filter_fn=weak_cb(self, "_pose_filter"),
         )
 
     def _build_action_row(self) -> None:
@@ -335,14 +325,10 @@ class MountingAssistantWindow:
                 ui.Spacer(width=10)
                 with ui.Frame(margin=5):
                     self._grid_settings = GridSettings(
-                        on_filter_changed=lambda ws=weakref.ref(self): (
-                            ws()._apply_display_filter() if ws() else None
-                        ),
-                        on_any_prim_changed=lambda enabled, ws=weakref.ref(self): (
-                            ws()._on_any_prim_changed(enabled) if ws() else None
-                        ),
-                        on_overlay_color_changed=lambda color, ws=weakref.ref(self): (
-                            ws()._on_overlay_color_changed(color) if ws() else None
+                        on_filter_changed=weak_cb(self, "_apply_display_filter"),
+                        on_any_prim_changed=weak_cb(self, "_on_any_prim_changed"),
+                        on_overlay_color_changed=weak_cb(
+                            self, "_on_overlay_color_changed"
                         ),
                         initial_overlay_color=self._overlay_color,
                     )
@@ -358,19 +344,11 @@ class MountingAssistantWindow:
                 ui.Spacer(width=10)
                 with ui.Frame(margin=5):
                     self._candidate_detail = CandidateDetail(
-                        on_move_clicked=lambda ws=weakref.ref(self): (
-                            ws()._on_move_robot_clicked() if ws() else None
+                        on_move_clicked=weak_cb(self, "_on_move_robot_clicked"),
+                        on_pose_visibility_changed=weak_cb(
+                            self, "_on_pose_visibility_changed"
                         ),
-                        on_pose_visibility_changed=lambda pose_idx, visible, ws=weakref.ref(self): (
-                            ws()._on_pose_visibility_changed(pose_idx, visible)
-                            if ws()
-                            else None
-                        ),
-                        on_pose_config_changed=lambda pose_idx, config_idx, ws=weakref.ref(self): (
-                            ws()._on_pose_config_changed(pose_idx, config_idx)
-                            if ws()
-                            else None
-                        ),
+                        on_pose_config_changed=weak_cb(self, "_on_pose_config_changed"),
                     )
 
     def _build_status_bar(self) -> None:
@@ -607,7 +585,7 @@ class MountingAssistantWindow:
     def _on_any_prim_changed(self, enabled: bool) -> None:
         pass  # filter is resolved dynamically in _pose_filter
 
-    def _pose_filter(self, prim) -> bool:
+    def _pose_filter(self, prim: Usd.Prim) -> bool:
         if self._grid_settings is not None and self._grid_settings.any_prim:
             return True
         if GhostObjectUtils.is_ghost_object(prim):
@@ -744,18 +722,24 @@ class MountingAssistantWindow:
     async def _run_analysis(self) -> None:
         service = get_reachability_service()
         try:
-            center_pose = service.extract_mounting_pose_from_prim(
-                self._center_prim_path
-            )
+            # The Analyze button stays disabled until a robot base prim is
+            # picked, and the settings section lives as long as the window, so
+            # neither of these is None in practice.
+            center_prim_path = self._center_prim_path
+            grid_settings = self._grid_settings
+            if center_prim_path is None or grid_settings is None:
+                return
+
+            center_pose = service.extract_mounting_pose_from_prim(center_prim_path)
             center_mm = center_pose.pose[:3]
 
             target_poses = service.extract_target_poses_from_prims(
                 self._target_prim_paths
             )
 
-            spacing_mm = max(1.0, self._grid_settings.spacing)
-            range_mm = max(spacing_mm, self._grid_settings.range)
-            axes = self._grid_settings.get_axes()
+            spacing_mm = max(1.0, grid_settings.spacing)
+            range_mm = max(spacing_mm, grid_settings.range)
+            axes = grid_settings.get_axes()
 
             candidates = generate_grid_pattern(center_mm, spacing_mm, range_mm, axes)
             if not candidates:

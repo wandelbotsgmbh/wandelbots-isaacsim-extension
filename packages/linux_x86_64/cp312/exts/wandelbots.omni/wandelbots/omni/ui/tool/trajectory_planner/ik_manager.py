@@ -19,21 +19,38 @@ from wandelbots.omni.ui.tool.trajectory_planner.pose_tree_widget import (
     PoseModel,
 )
 from wandelbots.omni.ui.tool.trajectory_planner.service import (
+    IKResult,
     get_trajectory_planner_service,
 )
 from wandelbots.omni.utils.api import ApiConfiguration
-from wandelbots.omni.utils.teaching import GhostObjectUtils
+from wandelbots.omni.utils.kinematics import find_preferred_configuration_index
+from wandelbots.omni.utils.teaching import GhostObjectUtils, PreferredConfiguration
 
 import omni.usd
 
 
-def _read_preferred_from_prim(item: PoseItem) -> list[float] | None:
-    """Read preferred joint values persisted on the pose's USD prim, if any."""
+def _read_preferred_from_prim(item: PoseItem) -> PreferredConfiguration:
+    """Read the selection persisted on the pose's USD prim, if any."""
     stage = omni.usd.get_context().get_stage()
     if not stage:
-        return None
+        return PreferredConfiguration()
     prim = stage.GetPrimAtPath(item.prim_path)
-    return GhostObjectUtils.get_preferred_joint_values(prim)
+    return GhostObjectUtils.read_preferred_configuration(prim)
+
+
+def _apply_ik_result(
+    item: PoseItem, result: IKResult, preferred: PreferredConfiguration
+) -> None:
+    """Store the solutions on the item and re-select the persisted configuration."""
+    item.set_ik_solutions(result.joint_configs, result.kinematic_configurations)
+    index = find_preferred_configuration_index(
+        item.joint_configs,
+        item.kinematic_configurations,
+        preferred.joint_values,
+        preferred.kinematic_configuration,
+    )
+    item.selected_config_idx = index if index is not None else 0
+    item.reachable = bool(result.joint_configs)
 
 
 class IKManager:
@@ -114,8 +131,7 @@ class IKManager:
         run_coroutine(self._do_fetch_ik(item, apply_preferred=apply_preferred))
 
     def refresh_ik_for_pose(self, item: PoseItem) -> None:
-        item.joint_configs = []
-        item.selected_config_idx = 0
+        item.clear_ik_solutions()
         self.fetch_ik_for_pose(item)
 
     def refresh_all_ik(self) -> None:
@@ -132,8 +148,7 @@ class IKManager:
         carb.log_info(f"refresh_all_ik: batch IK for {len(items)} poses")
         carb.log_verbose(f"refresh_all_ik: params={params}")
         for item in items:
-            item.joint_configs = []
-            item.selected_config_idx = 0
+            item.clear_ik_solutions()
             item.ik_loading = True
         self._ik_pending_count = len(items)
         self._notify_progress()
@@ -171,7 +186,7 @@ class IKManager:
                 f"_do_fetch_ik: aborted for '{item.name_model.get_value_as_string()}' — "
                 f"api_config={bool(api_config)}, params={params}"
             )
-            item.joint_configs = []
+            item.clear_ik_solutions()
             self._ik_pending_count = max(0, self._ik_pending_count - 1)
             self._notify_progress()
             return
@@ -197,16 +212,12 @@ class IKManager:
                 tcp_name=tcp,
                 collision_setup_name=self._get_collision_setup(),
             )
-            item.joint_configs = result.joint_configs
-            preferred = _read_preferred_from_prim(item) if apply_preferred else None
-            if result.joint_configs and preferred:
-                idx = GhostObjectUtils.find_preferred_config_index(
-                    result.joint_configs, preferred
-                )
-                item.selected_config_idx = idx if idx is not None else 0
-            else:
-                item.selected_config_idx = 0
-            item.reachable = bool(result.joint_configs)
+            preferred = (
+                _read_preferred_from_prim(item)
+                if apply_preferred
+                else PreferredConfiguration()
+            )
+            _apply_ik_result(item, result, preferred)
             carb.log_info(
                 f"IK result for '{item.name_model.get_value_as_string()}': "
                 f"{len(result.joint_configs)} config(s)"
@@ -227,7 +238,7 @@ class IKManager:
                 f"IK failed for '{item.name_model.get_value_as_string()}': {exc}\n"
                 f"{traceback.format_exc()}"
             )
-            item.joint_configs = []
+            item.clear_ik_solutions()
             item.reachable = False
             nm.post_notification(
                 f"IK failed for '{item.name_model.get_value_as_string()}': no solution found.",
@@ -250,7 +261,7 @@ class IKManager:
             )
             for item in items:
                 item.ik_loading = False
-                item.joint_configs = []
+                item.clear_ik_solutions()
             self._ik_pending_count = 0
             self._notify_progress()
             return
@@ -276,18 +287,9 @@ class IKManager:
                 group_poses = [item.pose for item in group_items]
 
                 def _make_group_callback(g_items):
-                    def _cb(idx: int, result) -> None:
+                    def _cb(idx: int, result: IKResult) -> None:
                         it = g_items[idx]
-                        it.joint_configs = result.joint_configs
-                        preferred = _read_preferred_from_prim(it)
-                        if result.joint_configs and preferred:
-                            idx = GhostObjectUtils.find_preferred_config_index(
-                                result.joint_configs, preferred
-                            )
-                            it.selected_config_idx = idx if idx is not None else 0
-                        else:
-                            it.selected_config_idx = 0
-                        it.reachable = bool(result.joint_configs)
+                        _apply_ik_result(it, result, _read_preferred_from_prim(it))
                         it.ik_loading = False
                         self._ik_pending_count = max(0, self._ik_pending_count - 1)
                         self._notify_progress()
@@ -323,7 +325,7 @@ class IKManager:
             for item in items:
                 if item.ik_loading:
                     item.ik_loading = False
-                    item.joint_configs = []
+                    item.clear_ik_solutions()
                     item.reachable = False
                     self._events.ik_complete.emit(item)
             self._ik_pending_count = 0
@@ -349,8 +351,10 @@ class IKManager:
             tcp = self._tcp_for_item(item)
             tcp_groups.setdefault(tcp, []).append((idx, item))
 
-        def _make_reachability_callback(group_items: list[PoseItem]):
-            def _cb(idx: int, result) -> None:
+        def _make_reachability_callback(
+            group_items: list[PoseItem],
+        ) -> Callable[[int, IKResult], None]:
+            def _cb(idx: int, result: IKResult) -> None:
                 it = group_items[idx]
                 it.reachable = bool(result.joint_configs)
                 self._pose_model.notify_item_changed(it)

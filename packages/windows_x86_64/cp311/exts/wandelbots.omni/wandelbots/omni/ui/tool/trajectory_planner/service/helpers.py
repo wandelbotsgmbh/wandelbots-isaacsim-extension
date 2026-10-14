@@ -19,7 +19,7 @@ import wandelbots_api_client.v2 as wb_v2
 import wandelbots_api_client.v2.models as wb_v2_models
 from wandelbots_api_client.v2.exceptions import OpenApiException
 
-from wandelbots.omni.core.collision.utils import (
+from wandelbots.omni.core.collision import (
     merge_link_chain_extras,
     validate_setup_matches_motion_group,
 )
@@ -68,15 +68,17 @@ class MotionGroupContext:
     mounting: wb_v2_models.Pose | None = None
 
 
-def _find_tcp_offset(description, tcp_name: str | None) -> wb_v2_models.Pose | None:
-    if not tcp_name:
+def _find_tcp_offset(
+    description: wb_v2_models.MotionGroupDescription, tcp_name: str | None
+) -> wb_v2_models.Pose | None:
+    if not tcp_name or not description.tcps:
         return None
     tcp_data = description.tcps.get(tcp_name)
     return tcp_data.pose if tcp_data else None
 
 
 async def _fetch_collision_setups(
-    api_client, cell: str, collision_setup_name: str
+    api_client: wb_v2.ApiClient, cell: str, collision_setup_name: str
 ) -> dict | None:
     """The stored collision setup by name, or None when the fetch failed."""
     try:
@@ -121,7 +123,7 @@ def _warn_on_foreign_collision_setup(
 
 
 async def _merge_canonical_link_chain(
-    api_client, collision_setups: dict, motion_group_model: str
+    api_client: wb_v2.ApiClient, collision_setups: dict, motion_group_model: str
 ) -> None:
     """Rebuild each setup's link chain from the canonical collision model with
     the stored link extras merged on top.
@@ -144,7 +146,7 @@ async def _merge_canonical_link_chain(
 
 
 async def fetch_motion_group_context(
-    api_client,
+    api_client: wb_v2.ApiClient,
     cell: str,
     controller: str,
     motion_group: str,
@@ -223,7 +225,7 @@ async def fetch_motion_group_context(
 
 
 def extract_joint_position_limits(
-    description,
+    description: wb_v2_models.MotionGroupDescription,
 ) -> list[wb_v2_models.LimitRange] | None:
     """Extract joint position limits from the motion group description's operation limits."""
     auto_limits = getattr(
@@ -242,12 +244,12 @@ def extract_joint_position_limits(
 
 
 def build_global_limits(
-    description,
+    description: wb_v2_models.MotionGroupDescription,
     tcp_velocity_limit: float | None,
     tcp_acceleration_limit: float | None,
 ) -> wb_v2_models.LimitSet | None:
     """Build a LimitSet for global_limits, starting from auto_limits and overriding TCP values."""
-    base_limits = description.operation_limits.auto_limits
+    base_limits: wb_v2_models.LimitSet | None = description.operation_limits.auto_limits
     has_override = (tcp_velocity_limit and tcp_velocity_limit > 0) or (
         tcp_acceleration_limit and tcp_acceleration_limit > 0
     )
@@ -280,7 +282,7 @@ def build_global_limits(
 
 
 def build_motion_group_setup(
-    description,
+    description: wb_v2_models.MotionGroupDescription,
     tcp_offset: wb_v2_models.Pose | None,
     tcp_velocity_limit: float | None = None,
     tcp_acceleration_limit: float | None = None,
@@ -296,10 +298,16 @@ def build_motion_group_setup(
     payload = None
     if payload_name and payload_mass is not None:
         payload = wb_v2_models.Payload(name=payload_name, payload=payload_mass)
+    # The API takes whole milliseconds; a fractional override would be rejected.
+    setup_cycle_time = int(cycle_time) if cycle_time else description.cycle_time
+    if setup_cycle_time is None:
+        raise ValueError(
+            f"No cycle time for motion group model {description.motion_group_model}"
+        )
 
     return wb_v2_models.MotionGroupSetup(
         motion_group_model=description.motion_group_model,
-        cycle_time=cycle_time if cycle_time else description.cycle_time,
+        cycle_time=setup_cycle_time,
         # The stage-derived base pose, not description.mounting: the stored
         # value anchors the base plate and can be stale, which shifted
         # executed motion into the ground in the past.

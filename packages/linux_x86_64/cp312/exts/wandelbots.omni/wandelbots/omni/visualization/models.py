@@ -11,12 +11,12 @@ class TrajectoryOptions(BaseModel):
     color: ColorInput = Field(
         default=[(206, 0, 88), (144, 59, 128), (83, 118, 167)],
         description="Color of the trajectory. Either a single RGB tuple for uniform color, or a list of RGB tuples for per-segment colors",
-        example=[[206, 0, 88], [144, 59, 128], [83, 118, 167]],
+        json_schema_extra={"example": [[206, 0, 88], [144, 59, 128], [83, 118, 167]]},
     )
     width: WidthInput = Field(
         default=[10.0, 30.0, 10.0],
         description="Width of the trajectory in mm. Either a single value for uniform width, or a list of values for per-segment widths",
-        example=[10.0, 30.0, 10.0],
+        json_schema_extra={"example": [10.0, 30.0, 10.0]},
     )
 
     @field_validator("color")
@@ -122,9 +122,11 @@ class TrajectoryData(BaseModel):
             width=[10.0, 30.0, 10.0],
         ),
         description="Additional options for the trajectory",
-        example={
-            "color": [[206, 0, 88], [144, 59, 128], [83, 118, 167]],
-            "width": [10.0, 30.0, 10.0],
+        json_schema_extra={
+            "example": {
+                "color": [[206, 0, 88], [144, 59, 128], [83, 118, 167]],
+                "width": [10.0, 30.0, 10.0],
+            }
         },
     )
     container_pose: Optional[list[float]] = Field(

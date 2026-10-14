@@ -1,6 +1,6 @@
 import functools
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, cast
 from carb.tokens import get_tokens_interface
 import wandelbots_api_client.v2 as wb_v2
 from wandelbots_api_client.v2.exceptions import ApiException
@@ -11,7 +11,7 @@ from wandelbots.omni.utils.base import get_current_version
 class ApiConfiguration:
     host: str
     secure_connection: bool = False
-    access_token: str = None
+    access_token: str | None = None
     version: Literal["v2"] = "v2"
 
     @property
@@ -36,7 +36,7 @@ class ApiConfiguration:
 
 def get_api_client(
     host: str,
-    secure=False,
+    secure: bool = False,
     token: str | None = None,
     version: Literal["v2"] = "v2",
 ) -> wb_v2.ApiClient:
@@ -76,8 +76,11 @@ def _get_user_agent() -> str:
     # per websocket connect) and showed up as ~8% of main-thread Python time
     # in a live py-spy profile. Neither the extension version nor the resolved
     # app/kit/platform tokens change while the app is running.
-    return get_tokens_interface().resolve(
-        f"isaac-sim-extension/{get_current_version()}; IsaacSim/${{app_version}}; Kit/${{kit_version_short}} ${{platform}}"
+    return cast(
+        str,
+        get_tokens_interface().resolve(
+            f"isaac-sim-extension/{get_current_version()}; IsaacSim/${{app_version}}; Kit/${{kit_version_short}} ${{platform}}"
+        ),
     )
 
 

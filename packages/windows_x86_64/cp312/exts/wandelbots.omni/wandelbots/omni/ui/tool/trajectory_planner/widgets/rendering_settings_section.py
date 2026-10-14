@@ -15,7 +15,7 @@ import carb
 import carb.settings
 import omni.ui as ui
 import omni.usd
-from pxr import UsdGeom
+from pxr import Usd, UsdGeom
 
 import wandelbots.omni.ui.colors as color_utils
 from wandelbots.omni.ui.colors import NOVAColor
@@ -161,7 +161,7 @@ class RenderingSettingsSection:
             )
             ui.Spacer(width=5)
 
-    def _on_overlay_color_changed(self, model) -> None:
+    def _on_overlay_color_changed(self, model: ui.AbstractItemModel) -> None:
         items = model.get_item_children()
         self.overlay_color = [
             model.get_item_value_model(items[i]).get_value_as_float() for i in range(3)
@@ -187,7 +187,7 @@ class RenderingSettingsSection:
             )
             ui.Spacer(width=5)
 
-    def _on_trajectory_color_changed(self, model) -> None:
+    def _on_trajectory_color_changed(self, model: ui.AbstractItemModel) -> None:
         items = model.get_item_children()
         self.trajectory_color = [
             model.get_item_value_model(items[i]).get_value_as_float() for i in range(3)
@@ -311,7 +311,7 @@ class RenderingSettingsSection:
                     )
             ui.Spacer(width=5)
 
-    def _on_reference_frame_picked(self, prim) -> None:
+    def _on_reference_frame_picked(self, prim: Usd.Prim | None) -> None:
         self.reference_frame_path = (
             prim.GetPath().pathString if (prim and prim.IsValid()) else None
         )

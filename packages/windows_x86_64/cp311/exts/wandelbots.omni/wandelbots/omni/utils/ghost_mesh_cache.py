@@ -8,14 +8,15 @@ module usable/testable without the ghost-object schema layer in teaching.py.
 
 import asyncio
 import hashlib
+import uuid
 from typing import NamedTuple
 
 import carb
 import numpy as np
 import omni.usd
-from pxr import Gf, Usd, UsdGeom
+from pxr import Gf, Usd, UsdGeom, Vt
 
-from wandelbots.omni.utils.mesh import MeshUtils
+from wandelbots.omni.utils.mesh import GHOST_MESH_BUILD_TOKEN_KEY, MeshUtils
 
 # customData flag: True while a ghost mesh is still being built in the
 # background. Set on the prim itself (not just in-memory) so it survives a
@@ -40,7 +41,9 @@ class GhostMeshCache:
     mesh instead of rebuilding. Entries: (source_path, stamp, offset 4x4,
     mesh data)."""
 
-    _mesh_cache: list = []
+    _mesh_cache: list[
+        tuple[str, str, np.ndarray, tuple[Vt.Vec3fArray, Vt.IntArray, Vt.IntArray]]
+    ] = []
     # Approximate offset match: rotation entries and translation in stage units
     ROTATION_TOLERANCE = 1e-4
     TRANSLATION_TOLERANCE = 1e-2
@@ -107,7 +110,9 @@ class GhostMeshCache:
         return rotation_close and translation_close
 
     @staticmethod
-    def find_mesh(source_path: str, tcp_offset: Gf.Matrix4d, source_stamp: str):
+    def find_mesh(
+        source_path: str, tcp_offset: Gf.Matrix4d, source_stamp: str
+    ) -> tuple[Vt.Vec3fArray, Vt.IntArray, Vt.IntArray] | None:
         """Approximate cache lookup: same source prim with unchanged geometry
         and a source-to-TCP offset within the rotation/translation
         tolerances."""
@@ -154,9 +159,34 @@ class GhostMeshCache:
             mesh_prim.GetFaceVertexIndicesAttr().Get(),
             mesh_prim.GetFaceVertexCountsAttr().Get(),
         )
+        # A prim deleted between the build's last check and this call reads
+        # back empty. Caching that hands an empty mesh to every later ghost
+        # of the same tool, for the life of the stage.
+        if any(component is None or len(component) == 0 for component in mesh_data):
+            carb.log_warn(
+                f"Ghost mesh for {source_path} read back empty; not caching it."
+            )
+            return
         GhostMeshCache._mesh_cache.append(
             (source_path, source_stamp, np.asarray(tcp_offset), mesh_data)
         )
+
+    @staticmethod
+    def cancel_deleted_builds(stage: Usd.Stage) -> None:
+        """Cancel and drop the builds whose ghost is gone.
+
+        A build only rechecks its target between worker runs, and a
+        refinement run can take the better part of an hour. Until then the
+        entry makes is_building() true for a prim that no longer exists,
+        get_next_free_path hands that same path straight back out to the
+        next ghost, and that ghost's own build queues behind the orphaned
+        one.
+        """
+        for target_path, pending in list(GhostMeshCache._pending_builds.items()):
+            if stage.GetPrimAtPath(target_path):
+                continue
+            GhostMeshCache._pending_builds.pop(target_path, None)
+            pending.task.cancel()
 
     @staticmethod
     def is_pending(prim: Usd.Prim) -> bool:
@@ -184,26 +214,54 @@ class GhostMeshCache:
         the cache, and drops the registry entry.
         """
         stage: Usd.Stage = source_prim.GetStage()
-        stage.GetPrimAtPath(target_path).SetCustomDataByKey(
-            GHOST_MESH_PENDING_KEY, True
-        )
+        target_prim = stage.GetPrimAtPath(target_path)
+        target_prim.SetCustomDataByKey(GHOST_MESH_PENDING_KEY, True)
+        # This build's claim on the path. A ghost path is freed on delete and
+        # handed straight back out to the next ghost, which gets a token of
+        # its own, so the token is what tells the two apart - the path alone
+        # cannot. Written on the prim rather than kept in memory so a Kit
+        # Duplicate carries it along, same as the pending marker.
+        build_token = uuid.uuid4().hex
+        target_prim.SetCustomDataByKey(GHOST_MESH_BUILD_TOKEN_KEY, build_token)
         carb.log_info(
             f"Optimizing ghost object mesh for {target_path} in the background."
         )
         task = MeshUtils.fill_ghost_mesh_progressively(
             source_prim=source_prim,
             target_path=target_path,
+            build_token=build_token,
             mesh_offset_transform=mesh_offset_transform,
         )
+        orphaned = GhostMeshCache._pending_builds.pop(target_path, None)
+        if orphaned is not None:
+            # The path is only free again because its ghost was deleted, and
+            # the new ghost took it before that deletion reached
+            # cancel_deleted_builds.
+            orphaned.task.cancel()
         GhostMeshCache._pending_builds[target_path] = _PendingBuild(
             task, source_path, source_stamp, np.asarray(relative_tcp_transform)
         )
 
         def _on_build_done(task: asyncio.Task) -> None:
+            # The path may belong to a different ghost by now: it is freed on
+            # delete and handed straight back out by get_next_free_path. Only
+            # touch the tracking entry and the prim while they still carry
+            # this build's task and this build's token.
+            tracked = GhostMeshCache._pending_builds.get(target_path)
+            if tracked is None or tracked.task is not task:
+                return
             GhostMeshCache._pending_builds.pop(target_path, None)
             prim = stage.GetPrimAtPath(target_path)
-            if prim:
+            # A later ghost standing at the path is mid-build itself: its
+            # markers are not ours to clear and its geometry is not ours to
+            # cache.
+            still_ours = bool(
+                prim
+                and prim.GetCustomDataByKey(GHOST_MESH_BUILD_TOKEN_KEY) == build_token
+            )
+            if still_ours:
                 prim.ClearCustomDataByKey(GHOST_MESH_PENDING_KEY)
+                prim.ClearCustomDataByKey(GHOST_MESH_BUILD_TOKEN_KEY)
             if task.cancelled():
                 return
             error = task.exception()
@@ -211,7 +269,7 @@ class GhostMeshCache:
                 carb.log_warn(f"Ghost mesh build for {target_path} failed: {error}")
                 return
             refined_mesh = task.result()
-            if refined_mesh is not None:
+            if still_ours and refined_mesh is not None:
                 GhostMeshCache.store_mesh(
                     source_path, source_stamp, relative_tcp_transform, refined_mesh
                 )
@@ -221,14 +279,13 @@ class GhostMeshCache:
 
     @staticmethod
     def clear() -> None:
-        """Drop all cached ghost meshes and in-flight build tracking.
+        """Drop all cached ghost meshes and cancel the in-flight builds.
 
         Must be called on stage changes: both key on prim paths, and a new
         stage may carry a different tool at the same path. In-stage tool
-        edits are detected via the geometry stamp at lookup time. Tracked
-        build tasks are not cancelled - they already guard against a closed
-        stage before writing (see MeshUtils.fill_ghost_mesh_progressively)
-        and just no-op.
+        edits are detected via the geometry stamp at lookup time.
         """
         GhostMeshCache._mesh_cache.clear()
+        for pending in GhostMeshCache._pending_builds.values():
+            pending.task.cancel()
         GhostMeshCache._pending_builds.clear()

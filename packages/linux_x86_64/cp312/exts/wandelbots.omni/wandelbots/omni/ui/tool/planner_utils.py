@@ -3,25 +3,23 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import dataclass, replace
-from typing import Callable
+from typing import Callable, TypeGuard
 
 import carb
 import wandelbots_api_client.v2 as wb
 import wandelbots_api_client.v2.models as wb_models
 
-from wandelbots.omni.datatypes import WSPose, JointPositions
+from wandelbots.omni.datatypes import WSPose
 from wandelbots.omni.manipulators import MotionStreamConfiguration
 from wandelbots.omni.utils.api import ApiConfiguration, get_api_client_from_config
-from wandelbots.omni.utils.kinematics import build_collision_free_algorithm
-
-
-MotionCommand = (
-    wb_models.PathCartesianPTP
-    | wb_models.PathCircle
-    | wb_models.PathCubicSpline
-    | wb_models.PathJointPTP
-    | wb_models.PathLine
+from wandelbots.omni.utils.kinematics import (
+    build_collision_free_algorithm,
+    format_error_feedback,
 )
+
+
+# The planning endpoint takes whole motion commands, not bare path definitions.
+MotionCommand = wb_models.MotionCommand
 
 
 @dataclass(frozen=True)
@@ -50,7 +48,7 @@ PlanResult = PlanSuccess | PlanFailure
 async def get_motion_group_pose(
     motion_stream_config: MotionStreamConfiguration,
     tcp_offset: wb_models.TcpOffset,
-) -> tuple[WSPose, JointPositions]:
+) -> tuple[WSPose, list[float | int]]:
     async with motion_stream_config.get_api_client() as api:
         motion_group_description = await wb.MotionGroupApi(
             api
@@ -80,21 +78,21 @@ async def get_motion_group_pose(
             )
         ).tcp_poses[0]
 
+        position = motion_group_pose.position
+        orientation = motion_group_pose.orientation
+        if position is None or orientation is None:
+            raise ValueError(
+                "Forward kinematics returned a pose without position or orientation"
+            )
+
         return WSPose(
-            pose=[
-                motion_group_pose.position[0],
-                motion_group_pose.position[1],
-                motion_group_pose.position[2],
-                motion_group_pose.orientation[0],
-                motion_group_pose.orientation[1],
-                motion_group_pose.orientation[2],
-            ]
+            pose=[*position[:3], *orientation[:3]]
         ), motion_group_state.joint_position
 
 
 async def get_tcp_offset_by_name(
     motion_stream_config: MotionStreamConfiguration, tcp_name: str
-) -> wb_models.TcpOffset:
+) -> wb_models.TcpOffset | None:
     async with get_api_client_from_config(
         motion_stream_config.get_api_configuration()
     ) as api:
@@ -106,7 +104,7 @@ async def get_tcp_offset_by_name(
             motion_group=motion_stream_config.motion_group,
         )
 
-        for tcp_id, tcp_offset in motion_group_description.tcps.items():
+        for tcp_id, tcp_offset in (motion_group_description.tcps or {}).items():
             if tcp_id == tcp_name:
                 return tcp_offset
     return None
@@ -116,7 +114,7 @@ async def pose_to_joint_positions(
     motion_stream_configuration: MotionStreamConfiguration,
     tcp_offset: wb_models.TcpOffset,
     target_pose: WSPose,
-) -> list[list[float | int]]:
+) -> list[list[list[float | int]]]:
     async with get_api_client_from_config(
         motion_stream_configuration.get_api_configuration()
     ) as api:
@@ -128,12 +126,16 @@ async def pose_to_joint_positions(
             )
         )
 
+        global_limits = motion_group_description.operation_limits.auto_limits
         motion_group_setup = wb_models.MotionGroupSetup(
             motion_group_model=motion_group_description.motion_group_model,
             tcp_offset=tcp_offset.pose,
             cycle_time=8,
-            global_limits=motion_group_description.operation_limits.auto_limits,
+            global_limits=global_limits,
         )
+
+        joint_limits = (global_limits.joints or []) if global_limits else []
+        position_limits = [joint.position for joint in joint_limits if joint.position]
 
         kinematics_api = wb.KinematicsApi(api)
         inverse_kinematic_request = wb_models.InverseKinematicsRequest(
@@ -141,9 +143,11 @@ async def pose_to_joint_positions(
             motion_group_model=motion_group_setup.motion_group_model,
             tcp_offset=motion_group_setup.tcp_offset,
             mounting=motion_group_setup.mounting,
-            joint_position_limits=[
-                limit.position for limit in motion_group_setup.global_limits.joints
-            ],
+            # A joint without a position limit would shift the limits that follow
+            # onto the wrong joints, so send none at all rather than a short list.
+            joint_position_limits=position_limits
+            if len(position_limits) == len(joint_limits)
+            else None,
         )
         return (
             await kinematics_api.inverse_kinematics(
@@ -172,7 +176,7 @@ async def get_operation_limits(
 async def plan_motion_group_move_to(
     motion_stream_configuration: MotionStreamConfiguration,
     tcp_offset: wb_models.TcpOffset,
-    start_joints: JointPositions,
+    start_joints: list[float | int],
     global_limits: wb_models.LimitSet,
     motion_commands: list[MotionCommand],
     cycle_time: int = 8,
@@ -226,15 +230,21 @@ async def plan_motion_group_move_to(
         if planning_response_raw.status != 200:
             carb.log_warn(f"Planning failed: {planning_response_raw.status} - {data}")
             raise RuntimeError("Planning failed, see log for more info.")
-        return wb_models.JointTrajectory.from_dict(data["response"])
+        joint_trajectory = wb_models.JointTrajectory.from_dict(data["response"])
+        if joint_trajectory is None:
+            raise RuntimeError("Planning response held no joint trajectory.")
+        return joint_trajectory
 
 
 async def create_joint_p2p_command_from_pose(
     motion_stream_configuration: MotionStreamConfiguration,
     tcp: str,
     target_pose: WSPose,
-) -> MotionCommand:
+) -> MotionCommand | None:
     tcp_offset = await get_tcp_offset_by_name(motion_stream_configuration, tcp)
+    if tcp_offset is None:
+        carb.log_error(f"Could not find TCP {tcp} on the motion group")
+        return None
 
     target_joint_positions = await pose_to_joint_positions(
         motion_stream_configuration,
@@ -259,7 +269,7 @@ async def create_joint_p2p_command_from_pose(
 _REQUEST_TIMEOUT = 120.0
 
 
-def _load_response_dict(raw_json: bytes | str) -> dict | None:
+def _load_response_dict(raw_json: bytes | str) -> dict[str, object] | None:
     try:
         data = json.loads(raw_json)
     except (json.JSONDecodeError, TypeError):
@@ -289,33 +299,10 @@ def _parse_error_from_raw(raw_json: bytes | str) -> str | None:
             parts.append(f"joint_position={error_feedback['joint_position']}")
         return " | ".join(parts)
 
-    return response.get("error_feedback_name", "Planning failed (unknown error)")
-
-
-def _format_error_feedback(result_inner: object) -> str:
-    if result_inner is None:
-        return (
-            "Planning response did not match any known result schema "
-            "(JointTrajectory or PlanTrajectoryFailedResponse). This may indicate a "
-            "version mismatch between the installed wandelbots-api-client and the "
-            "NOVA server."
-        )
-    feedback = getattr(result_inner, "error_feedback", None)
-    if feedback is None:
-        return f"{type(result_inner).__name__} response contained no error feedback: {result_inner!r}"
-
-    actual = getattr(feedback, "actual_instance", feedback)
-    name = getattr(actual, "error_feedback_name", None) or type(actual).__name__
-    parts = [name]
-
-    if hasattr(actual, "invalid_tcp_pose") and actual.invalid_tcp_pose:
-        pose = actual.invalid_tcp_pose
-        pos = list(pose.position) if pose.position else None
-        parts.append(f"pose.position={pos}")
-    if hasattr(actual, "joint_index") and actual.joint_index is not None:
-        parts.append(f"joint_index={actual.joint_index}")
-
-    return " | ".join(parts)
+    error_feedback_name = response.get("error_feedback_name")
+    if isinstance(error_feedback_name, str):
+        return error_feedback_name
+    return "Planning failed (unknown error)"
 
 
 # Feedback fields that carry the violating joint configuration, in order of
@@ -323,13 +310,13 @@ def _format_error_feedback(result_inner: object) -> str:
 _FEEDBACK_JOINT_FIELDS = ("joint_position", "singular_joint_position")
 
 
-def _is_joint_vector(value: object) -> bool:
+def _is_joint_vector(value: object) -> TypeGuard[list[float]]:
     if not isinstance(value, list) or not value:
         return False
     return all(isinstance(v, (int, float)) for v in value)
 
 
-def _is_waypoint_list(value: object) -> bool:
+def _is_waypoint_list(value: object) -> TypeGuard[list[list[float]]]:
     if not isinstance(value, list) or not value:
         return False
     return all(_is_joint_vector(waypoint) for waypoint in value)
@@ -395,7 +382,7 @@ def _plan_failure(response: object, error: str) -> PlanFailure:
 
 def plan_failure_from_response(result_inner: object) -> PlanFailure:
     """Build a PlanFailure from a typed PlanTrajectoryFailedResponse."""
-    return _plan_failure(result_inner, _format_error_feedback(result_inner))
+    return _plan_failure(result_inner, format_error_feedback(result_inner))
 
 
 def plan_failure_from_raw(raw_json: bytes | str) -> PlanFailure | None:
@@ -662,7 +649,7 @@ async def plan_trajectory_segments(
         for tcp in {seg.tcp_name for seg in segments}:
             if tcp == default_tcp:
                 tcp_offset = ctx.tcp_offset
-            elif tcp and getattr(description, "tcps", None):
+            elif tcp and description.tcps:
                 tcp_data = description.tcps.get(tcp)
                 tcp_offset = tcp_data.pose if tcp_data else None
             else:
@@ -917,7 +904,7 @@ async def plan_collision_free(
                             f"failed: {last_error_msg}"
                         )
                     else:
-                        last_error_msg = _format_error_feedback(result_inner)
+                        last_error_msg = format_error_feedback(result_inner)
                         await _status(
                             f"Segment {i} attempt {attempt}/{total_attempts} "
                             f"failed: {last_error_msg}"

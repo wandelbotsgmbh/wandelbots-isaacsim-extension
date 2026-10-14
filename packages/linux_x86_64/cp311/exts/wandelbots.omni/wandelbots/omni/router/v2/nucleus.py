@@ -31,7 +31,7 @@ class NucleusTokenModel(BaseModel):
 @nucleus_router.post("/server", status_code=204)
 async def add_nucleus_server(
     server: NucleusServerModel, nucleus_service: NucleusServiceDep
-):
+) -> Response:
     nucleus_service.add_nucleus_server(server)
     return Response(status_code=204)
 
@@ -46,7 +46,7 @@ async def list_nucleus_servers(
 @nucleus_router.post("/server/token", status_code=204)
 async def add_nucleus_api_token(
     token: NucleusTokenModel, nucleus_service: NucleusServiceDep
-):
+) -> Response:
     server = nucleus_service.list_nucleus_servers().get(token.name)
     if server is None:
         return Response(
@@ -59,7 +59,7 @@ async def add_nucleus_api_token(
 @nucleus_router.delete("/server/token", status_code=204)
 async def remove_nucleus_api_token(
     name: Annotated[str, Query()], nucleus_service: NucleusServiceDep
-):
+) -> Response:
     server = nucleus_service.list_nucleus_servers().get(name)
     if server is None:
         return Response(content=f"Nucleus server {name} not found", status_code=404)
@@ -68,6 +68,6 @@ async def remove_nucleus_api_token(
 
 
 @nucleus_router.delete("/server/tokens", status_code=204)
-async def remove_all_nucleus_api_tokens(nucleus_service: NucleusServiceDep):
+async def remove_all_nucleus_api_tokens(nucleus_service: NucleusServiceDep) -> Response:
     nucleus_service.remove_all_api_tokens()
     return Response(status_code=204)

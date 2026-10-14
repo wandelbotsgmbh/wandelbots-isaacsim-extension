@@ -100,7 +100,7 @@ class NOVAInstancesService:
         # config, whose host was stripped of its scheme.
         wanted = normalize_host(host)
 
-        def _custom():
+        def _custom() -> Optional[NOVAInstance]:
             return next(
                 (
                     i
@@ -110,7 +110,7 @@ class NOVAInstancesService:
                 None,
             )
 
-        def _cloud():
+        def _cloud() -> Optional[NOVAInstance]:
             return next(
                 (
                     i
@@ -136,11 +136,11 @@ class NOVAInstancesService:
     def get_selected_articulation(self, identifier: str) -> Optional[str]:
         return self._selected_articulations.get(identifier, None)
 
-    def set_selected_articulation(self, identifier: str, prim_path: str):
+    def set_selected_articulation(self, identifier: str, prim_path: str) -> None:
         self._selected_articulations[identifier] = prim_path
         carb.log_verbose(f"Selected articulation for {identifier} set to {prim_path}")
 
-    def remove_selected_articulation(self, identifier: str):
+    def remove_selected_articulation(self, identifier: str) -> None:
         if identifier in self._selected_articulations:
             del self._selected_articulations[identifier]
             carb.log_verbose(f"Removed selected articulation for {identifier}")
@@ -151,7 +151,7 @@ class NOVAInstancesService:
 
     def get_connected_motion_group(
         self, identifier: str
-    ) -> Optional[MotionStreamConfiguration]:
+    ) -> Optional[MotionGroupConfiguration]:
         return self._connected_motion_groups.get(identifier, None)
 
     def clear_connected_motion_groups(self):
@@ -160,7 +160,7 @@ class NOVAInstancesService:
 
     def add_to_connected_motion_groups(
         self, identifier: str, motion_group_config: MotionGroupConfiguration
-    ):
+    ) -> None:
         if identifier in self._connected_motion_groups:
             carb.log_verbose(
                 f"Motion group with identifier {identifier} already exists, updating configuration."
@@ -170,7 +170,7 @@ class NOVAInstancesService:
             f"Connected motion group added: {identifier} at {motion_group_config.prim_path}"
         )
 
-    def remove_from_connected_motion_group(self, identifier: str):
+    def remove_from_connected_motion_group(self, identifier: str) -> None:
         if identifier in self._connected_motion_groups:
             del self._connected_motion_groups[identifier]
             carb.log_info(f"Disconnected motion group: {identifier}")
@@ -179,15 +179,18 @@ class NOVAInstancesService:
                 f"Motion group with identifier {identifier} not found for disconnection."
             )
 
-    def add_custom_instance(self, instance: NOVACustomInstance):
+    def add_custom_instance(self, instance: NOVACustomInstance) -> None:
         instance_store.store_instance(instance)
         carb.log_verbose(f"Custom instance added: {instance.host}")
 
-    def sign_out(self, auth_config_id: str, callback: Optional[callable] = None):
+    def sign_out(
+        self, auth_config_id: str, callback: Optional[Callable[[], None]] = None
+    ) -> None:
         carb.log_verbose("Signing out user - invalidating auth token")
         invalidate_auth_token(auth_config_id)
         self._cloud_instances.clear()
-        callback()
+        if callback:
+            callback()
 
     def is_signed_in(self, auth_config_id: str) -> bool:
         auth_token = get_auth_token(auth_config_id)
@@ -196,27 +199,31 @@ class NOVAInstancesService:
         return auth_token != "" and auth_token is not None
 
     def remove_instance(
-        self, instance: NOVACustomInstance, on_complete_fn: Optional[callable] = None
-    ):
+        self,
+        instance: NOVACustomInstance,
+        on_complete_fn: Optional[Callable[[], None]] = None,
+    ) -> None:
         carb.log_verbose(f"Removing instance: {instance.name}")
 
         if instance.status == "running":
 
-            def _done(_: asyncio.Future):
+            def _done(_: asyncio.Future) -> None:
                 carb.log_verbose(
                     f"Instance {instance.name} stopped. Proceeding to disconnect motion groups."
                 )
                 instance_store.remove_instance(instance.instance_id)
-                on_complete_fn()
+                if on_complete_fn:
+                    on_complete_fn()
 
             run_coroutine(self._disconnect_motion_groups(instance)).add_done_callback(
                 _done
             )
         else:
             instance_store.remove_instance(instance.instance_id)
-            on_complete_fn()
+            if on_complete_fn:
+                on_complete_fn()
 
-    async def _disconnect_motion_groups(self, instance: NOVAInstance):
+    async def _disconnect_motion_groups(self, instance: NOVAInstance) -> None:
         motion_group_service = get_motion_group_service()
         prim_paths = motion_group_service.get_all_motion_group_prim_paths()
         carb.log_verbose(f"Prim paths for motion groups: {prim_paths}")
@@ -248,7 +255,7 @@ class NOVAInstancesService:
         self,
         motion_group_config: MotionGroupConfiguration,
         callback: Optional[Callable[[bool], None]] = None,
-    ):
+    ) -> None:
         try:
 
             async def remove_motion_group_async():
@@ -293,24 +300,28 @@ class NOVAInstancesService:
         motion_group_name: str,
         prim_path: str,
         use_external_joint_stream: Optional[bool] = None,
-        callback: Optional[callable] = None,
-    ):
+        callback: Optional[Callable[..., None]] = None,
+    ) -> None:
         """Point the prim at the given motion group and open its stream.
 
         Pass ``use_external_joint_stream`` only when the user picked a joint
         stream source; leaving it out keeps the one the prim already carries.
+        The callback is called with the outcome, and on failure with the reason
+        as a second argument.
         """
         prim: Usd.Prim = stage_utils.get_current_stage().GetPrimAtPath(prim_path)
         try:
             if not prim_path:
                 carb.log_warn("No articulation path provided for motion group creation")
-                callback(False)
+                if callback:
+                    callback(False)
                 return
 
             motion_group_service = get_motion_group_service()
             if not motion_group_service:
                 carb.log_error("Motion group service not available")
-                callback(False)
+                if callback:
+                    callback(False)
                 return
 
             carb.log_verbose(
@@ -345,14 +356,16 @@ class NOVAInstancesService:
                     carb.log_verbose(
                         f"Successfully connected {identifier} to {prim_path}"
                     )
-                    callback(True)
+                    if callback:
+                        callback(True)
                 except Exception as e:
                     # Non-fatal: callers (e.g. the create-and-connect flow) retry
                     # this because a freshly created controller is briefly not
                     # pingable. Log as a warning and surface the real reason so an
                     # exhausted retry can show a meaningful message.
                     carb.log_warn(f"Failed to connect {identifier} to {prim_path}: {e}")
-                    callback(False, f"Failed to connect: {e}")
+                    if callback:
+                        callback(False, f"Failed to connect: {e}")
 
             loop = asyncio.get_event_loop()
             asyncio.ensure_future(create_motion_group_async(), loop=loop)
@@ -400,7 +413,7 @@ class NOVAInstancesService:
         auth_config_id: str,
         instance: NOVACloudInstance,
         callback: Callable[[], None] | None = None,
-    ):
+    ) -> None:
         # The status change is a blocking portal PUT (up to 10s); run it off the
         # Kit main thread so clicking start/stop doesn't freeze the UI, then invoke
         # the callback on completion.
@@ -423,12 +436,12 @@ class NOVAInstancesService:
 
     def find_connected_motion_group_by(
         self,
-        prim_path: str = None,
-        host: str = None,
-        secured: bool = None,
-        cell: str = None,
-        controller: str = None,
-        motion_group: str = None,
+        prim_path: Optional[str] = None,
+        host: Optional[str] = None,
+        secured: Optional[bool] = None,
+        cell: Optional[str] = None,
+        controller: Optional[str] = None,
+        motion_group: Optional[str] = None,
     ) -> list[MotionGroupConfiguration]:
         results = []
         for connected_motion_group in self._connected_motion_groups.values():

@@ -1,5 +1,6 @@
 import asyncio
 import weakref
+from dataclasses import dataclass
 from typing import Callable, cast
 
 import carb
@@ -9,18 +10,18 @@ import omni.client
 import omni.kit.commands
 import omni.usd
 import omni.usd.commands
+import wandelbots_api_client.v2.models as wb_models
 from omni.kit.property.usd import prim_selection_payload
 from omni.usd.commands import DeletePrimsCommand
 from pxr import Sdf, Usd, UsdGeom, UsdPhysics, UsdShade, Vt
 
-import wandelbots.usd as wb_schema  # type: ignore
+import wandelbots.usd as wb_schema
 from wandelbots.omni.datatypes import (
     GHOST_MATERIAL_MDL_EXT_FILE,
     GHOST_MATERIAL_MDL_PROJECT_FILE,
     SHADER_IDENTIFIER,
     GhostObject,
     GhostObjectSource,
-    Pose,
     TCPSource,
     WSPose,
 )
@@ -30,12 +31,22 @@ from wandelbots.omni.utils.ghost_mesh_cache import (
     GHOST_MESH_PENDING_KEY,
     GhostMeshCache,
 )
+from wandelbots.omni.utils.mesh import GHOST_MESH_BUILD_TOKEN_KEY
 from wandelbots.omni.utils.prims import PrimPoseWatcher, PrimUtils, RelativePoseMode
 
 
 CARB_SETTINGS_PREFIX = "/persistent/exts/wandelbots.omni/ghost_teaching"
 
 PREFERRED_JOINT_VALUES_ATTR = "preferredJointValues"
+PREFERRED_KINEMATIC_CONFIGURATION_ATTR = "preferredKinematicConfiguration"
+
+
+@dataclass
+class PreferredConfiguration:
+    """The IK solution a user picked for a pose prim: joint vector plus NOVA branch."""
+
+    joint_values: list[float] | None = None
+    kinematic_configuration: wb_models.KinematicConfiguration | None = None
 
 
 class GhostObjectUtils:
@@ -55,9 +66,12 @@ class GhostObjectUtils:
         run on stage HIERARCHY_CHANGED - cheap unless a pending ghost is
         actually found, and a Duplicate is exactly a hierarchy change.
         """
-        stage = omni.usd.get_context().get_stage()
+        # The stage the ghost paths below are collected from.
+        stage = stage_utils.get_current_stage()
         if stage is None:
             return
+        # A deletion is a hierarchy change too, whichever route it came by.
+        GhostMeshCache.cancel_deleted_builds(stage)
         for prim_path in GhostObjectUtils.get_ghost_object_prim_paths():
             if GhostMeshCache.is_building(prim_path):
                 continue
@@ -103,6 +117,9 @@ class GhostObjectUtils:
             mesh.CreateFaceVertexIndicesAttr().Set(face_indices)
             mesh.CreateFaceVertexCountsAttr().Set(face_counts)
             ghost_prim.ClearCustomDataByKey(GHOST_MESH_PENDING_KEY)
+            # A duplicate was cloned with the original's build token; drop it
+            # so no build can mistake this prim for its own target.
+            ghost_prim.ClearCustomDataByKey(GHOST_MESH_BUILD_TOKEN_KEY)
             carb.log_info(
                 f"Repaired ghost object mesh for {target_path} from the cache."
             )
@@ -149,14 +166,14 @@ class GhostObjectUtils:
                 GhostObjectUtils.refresh_ghost_material(prim)
 
     @staticmethod
-    def refresh_ghost_material(prim: Usd.Prim):
+    def refresh_ghost_material(prim: Usd.Prim) -> None:
         omni.usd.commands.DeletePrimsCommand(
             [prim.GetPath().pathString + "/Looks"], destructive=False
         ).do()
         GhostObjectUtils.add_material_to_prim(prim)
 
     @staticmethod
-    def add_material_to_prim(prim: Usd.Prim):
+    def add_material_to_prim(prim: Usd.Prim) -> None:
         """
         Applies ghost material and shader to the prim given its path
         """
@@ -200,10 +217,11 @@ class GhostObjectUtils:
 
     @staticmethod
     def is_ghost_object(prim: Usd.Prim) -> bool:
-        return prim.HasAPI(wb_schema.GhostObjectAPI)
+        has_ghost_object_api: bool = prim.HasAPI(wb_schema.GhostObjectAPI)
+        return has_ghost_object_api
 
     @staticmethod
-    def register_ghost_object(prim: Usd.Prim, tcp_prim: Usd.Prim):
+    def register_ghost_object(prim: Usd.Prim, tcp_prim: Usd.Prim) -> None:
         """
         Registers custom data to ghost object to make them discoverable
         """
@@ -225,13 +243,14 @@ class GhostObjectUtils:
             if prim.HasAPI(wb_schema.ToolAPI)
         ]
 
+    @staticmethod
     async def add_ghost_object(
         source_prim: Usd.Prim,
-        tcp_world_pose: WSPose,
-        target_path: str = None,
+        tcp_world_pose: WSPose | None,
+        target_path: str | None = None,
         tcp_prim: Usd.Prim = None,
         wait_for_mesh: bool = False,
-    ):
+    ) -> None:
         """Create a ghost object for source_prim at target_path.
 
         The ghost prim is set up and posable immediately; its mesh is built
@@ -300,6 +319,7 @@ class GhostObjectUtils:
 
             PrimUtils.set_prim_pose(ghost_prim.GetPrimPath().pathString, local_pose)
 
+    @staticmethod
     def get_linked_motion_group_to_ghost_object_prim(
         ghost_prim: Usd.Prim,
     ) -> Usd.Prim | None:
@@ -339,8 +359,9 @@ class GhostObjectUtils:
             return None
         return SchemaUtils.find_parent_motion_group(flange_tcp)
 
+    @staticmethod
     def get_ghost_object_from_prim(
-        ghost_prim: Usd.Prim, relative_to_prim: str = None
+        ghost_prim: Usd.Prim, relative_to_prim: str | None = None
     ) -> GhostObject | None:
         if not GhostObjectUtils.is_ghost_object(ghost_prim):
             return None
@@ -357,17 +378,22 @@ class GhostObjectUtils:
             relative_to_prim if relative_to_prim else robot_prim_path, path
         )
 
+        preferred = GhostObjectUtils.read_preferred_configuration(ghost_prim)
         return GhostObject(
             name=ghost_prim.GetName(),
             prim_path=ghost_prim.GetPath().pathString,
             robot_prim_path=robot_prim_path,
             pose=ws_pose,
-            preferred_joint_values=GhostObjectUtils.get_preferred_joint_values(
-                ghost_prim
+            preferred_joint_values=preferred.joint_values,
+            preferred_kinematic_configuration=(
+                preferred.kinematic_configuration.to_dict()
+                if preferred.kinematic_configuration is not None
+                else None
             ),
         )
 
-    def get_ghost_objects(relative_to_prim: str = None) -> list[GhostObject]:
+    @staticmethod
+    def get_ghost_objects(relative_to_prim: str | None = None) -> list[GhostObject]:
         ghost_objects: list[GhostObject] = []
         prim: Usd.Prim
 
@@ -385,6 +411,7 @@ class GhostObjectUtils:
             ghost_objects.append(ghost_prim)
         return ghost_objects
 
+    @staticmethod
     def get_ghost_object_prim_paths() -> list[str]:
         """Enumerate ghost-object prim paths without touching physics.
 
@@ -404,12 +431,14 @@ class GhostObjectUtils:
             if GhostObjectUtils.is_ghost_object(prim)
         ]
 
+    @staticmethod
     def delete_ghost_objects(prim_paths: list[str]) -> None:
         ghost_paths = set(GhostObjectUtils.get_ghost_object_prim_paths())
         valid_paths = ghost_paths.intersection(prim_paths)
         for path in valid_paths:
             prims_utils.delete_prim(path)
 
+    @staticmethod
     def remove_physics_attributes(prim):
         # If this is a joint prim, remove it and stop further recursion
         if prim.GetTypeName() in ["PhysicsPrismaticJoint", "PhysicsFixedJoint"]:
@@ -426,6 +455,7 @@ class GhostObjectUtils:
         for child in prim.GetChildren():
             GhostObjectUtils.remove_physics_attributes(child)
 
+    @staticmethod
     def get_all_tcp_sources(tool_prim: Usd.Prim = None) -> list[TCPSource]:
         """
         Return the prim paths of all tcps that are defined in the scene which follows a strict predicate `tcp_` or 'TCP_'
@@ -461,10 +491,11 @@ class GhostObjectUtils:
                 prim_path, flange_prim.GetPrimPath().pathString
             )
             tcp_sources.append(
-                TCPSource(name=name, prim_path=prim_path, value=rel_pose, mode="normal")
+                TCPSource(name=name, prim_path=prim_path, value=rel_pose)
             )
         return tcp_sources
 
+    @staticmethod
     async def _convert_prim_to_ghost_prim(
         source_prim: Usd.Prim,
         tcp_prim_path: str,
@@ -533,6 +564,7 @@ class GhostObjectUtils:
             await mesh_build_task
         return ghost_mesh_prim.GetPrim()
 
+    @staticmethod
     def get_ghost_object_tcp_offset(ghost_prim: Usd.Prim) -> WSPose | None:
         stage: Usd.Stage = ghost_prim.GetStage()
         if not GhostObjectUtils.is_ghost_object(ghost_prim):
@@ -569,9 +601,10 @@ class GhostObjectUtils:
         )
         return offset
 
+    @staticmethod
     def create_ghost_object_pose_watcher(
-        ghost_object_prim: Usd.Prim, pose_changed_fn: Callable[[Pose], None]
-    ):
+        ghost_object_prim: Usd.Prim, pose_changed_fn: Callable[[WSPose], None]
+    ) -> PrimPoseWatcher | None:
         motion_group_prim = (
             GhostObjectUtils.get_linked_motion_group_to_ghost_object_prim(
                 ghost_object_prim
@@ -617,20 +650,92 @@ class GhostObjectUtils:
         return list(attr.Get())
 
     @staticmethod
-    def set_preferred_joint_values(prim: Usd.Prim, joint_values: list[float]) -> None:
-        """Persist ``preferredJointValues`` on a prim (ghost object or plain pose)."""
+    def get_preferred_kinematic_configuration(
+        prim: Usd.Prim,
+    ) -> wb_models.KinematicConfiguration | None:
+        """Read ``preferredKinematicConfiguration`` (NOVA branch and turns) from a prim."""
+        if not prim or not prim.IsValid():
+            return None
+        attr = prim.GetAttribute(PREFERRED_KINEMATIC_CONFIGURATION_ATTR)
+        if not attr or not attr.HasValue():
+            return None
+        try:
+            return wb_models.KinematicConfiguration.from_json(attr.Get())
+        except (ValueError, TypeError) as error:
+            carb.log_warn(
+                f"Ignoring unreadable {PREFERRED_KINEMATIC_CONFIGURATION_ATTR} "
+                f"on {prim.GetPath()}: {error}"
+            )
+            return None
+
+    @staticmethod
+    def read_preferred_configuration(prim: Usd.Prim) -> PreferredConfiguration:
+        return PreferredConfiguration(
+            joint_values=GhostObjectUtils.get_preferred_joint_values(prim),
+            kinematic_configuration=(
+                GhostObjectUtils.get_preferred_kinematic_configuration(prim)
+            ),
+        )
+
+    @staticmethod
+    def set_preferred_joint_values(
+        prim: Usd.Prim,
+        joint_values: list[float],
+        kinematic_configuration: wb_models.KinematicConfiguration | None = None,
+    ) -> None:
+        """Persist the chosen IK solution on a prim (ghost object or plain pose).
+
+        The joint vector always goes to ``preferredJointValues``; the NOVA
+        kinematic configuration goes to ``preferredKinematicConfiguration`` and
+        is removed when the solution has none, so both attributes describe the
+        same selection.
+        """
         if not prim or not prim.IsValid():
             return
-        attr = prim.GetAttribute(PREFERRED_JOINT_VALUES_ATTR)
+        # One change block so listeners see both attributes updated together.
+        with Sdf.ChangeBlock():
+            attr = prim.GetAttribute(PREFERRED_JOINT_VALUES_ATTR)
+            if not attr:
+                attr = prim.CreateAttribute(
+                    PREFERRED_JOINT_VALUES_ATTR, Sdf.ValueTypeNames.FloatArray
+                )
+            attr.Set(Vt.FloatArray(joint_values))
+            GhostObjectUtils._set_preferred_kinematic_configuration(
+                prim, kinematic_configuration
+            )
+
+    @staticmethod
+    def _set_preferred_kinematic_configuration(
+        prim: Usd.Prim,
+        kinematic_configuration: wb_models.KinematicConfiguration | None,
+    ) -> None:
+        if kinematic_configuration is None:
+            GhostObjectUtils._remove_attribute(
+                prim, PREFERRED_KINEMATIC_CONFIGURATION_ATTR
+            )
+            return
+        attr = prim.GetAttribute(PREFERRED_KINEMATIC_CONFIGURATION_ATTR)
         if not attr:
             attr = prim.CreateAttribute(
-                PREFERRED_JOINT_VALUES_ATTR, Sdf.ValueTypeNames.FloatArray
+                PREFERRED_KINEMATIC_CONFIGURATION_ATTR, Sdf.ValueTypeNames.String
             )
-        attr.Set(Vt.FloatArray(joint_values))
+        attr.Set(kinematic_configuration.to_json())
+
+    @staticmethod
+    def write_preferred_configuration(
+        prim: Usd.Prim, preferred: PreferredConfiguration
+    ) -> None:
+        """Restore a snapshot from ``read_preferred_configuration``; clears when empty."""
+        if preferred.joint_values is None:
+            GhostObjectUtils.clear_preferred_joint_values(prim)
+            return
+        GhostObjectUtils.set_preferred_joint_values(
+            prim, preferred.joint_values, preferred.kinematic_configuration
+        )
 
     @staticmethod
     def clear_preferred_joint_values(prim: Usd.Prim) -> None:
-        """Remove a persisted ``preferredJointValues`` from a prim, if present.
+        """Remove the persisted selection from a prim, if present.
 
         Used when a genuine pose edit invalidates a previously manual-selected
         config: without this, a later batch IK refresh, stage reload, or
@@ -639,24 +744,13 @@ class GhostObjectUtils:
         """
         if not prim or not prim.IsValid():
             return
-        if prim.HasAttribute(PREFERRED_JOINT_VALUES_ATTR):
-            prim.RemoveProperty(PREFERRED_JOINT_VALUES_ATTR)
+        GhostObjectUtils._remove_attribute(prim, PREFERRED_JOINT_VALUES_ATTR)
+        GhostObjectUtils._remove_attribute(prim, PREFERRED_KINEMATIC_CONFIGURATION_ATTR)
 
     @staticmethod
-    def find_preferred_config_index(
-        joint_configs: list[list[float]],
-        preferred: list[float],
-        tolerance: float = 1e-4,
-    ) -> int | None:
-        """Return the index in *joint_configs* whose values match *preferred*
-        within *tolerance* (per-joint absolute tolerance), or ``None`` if no match.
-        """
-        for i, cfg in enumerate(joint_configs):
-            if len(cfg) == len(preferred) and all(
-                abs(a - b) < tolerance for a, b in zip(cfg, preferred)
-            ):
-                return i
-        return None
+    def _remove_attribute(prim: Usd.Prim, attribute_name: str) -> None:
+        if prim.HasAttribute(attribute_name):
+            prim.RemoveProperty(attribute_name)
 
     @staticmethod
     def get_nova_tcp_name(ghost_prim: Usd.Prim) -> str | None:
@@ -673,7 +767,7 @@ class GhostObjectUtils:
             targets = ghost_api.GetSourceTcpRel().GetForwardedTargets()
             if not targets:
                 return None
-            prim_name = targets[0].name
+            prim_name: str = targets[0].name
             if prim_name.startswith("tcp_"):
                 return prim_name[4:]
         except Exception:
@@ -696,7 +790,7 @@ def make_ghost_tcp_matcher(ghost_prim: Usd.Prim) -> Callable[[dict], str | None]
 
     _TOLERANCE = 1e-4
 
-    def _pose_matches(nova_pose, ws_pose: WSPose) -> bool:
+    def _pose_matches(nova_pose: wb_models.Pose, ws_pose: WSPose) -> bool:
         pos = getattr(nova_pose, "position", None) or []
         ori = getattr(nova_pose, "orientation", None) or []
         if len(pos) != 3 or len(ori) != 3:
@@ -710,7 +804,7 @@ def make_ghost_tcp_matcher(ghost_prim: Usd.Prim) -> Callable[[dict], str | None]
             return candidate_name
         if ghost_offset is None:
             return candidate_name
-        matches = [
+        matches: list[str] = [
             name
             for name, tcp_offset in nova_tcps.items()
             if hasattr(tcp_offset, "pose")

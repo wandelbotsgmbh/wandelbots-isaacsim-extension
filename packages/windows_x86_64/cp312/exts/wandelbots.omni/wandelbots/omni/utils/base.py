@@ -1,8 +1,15 @@
 import sys
 from pathlib import Path
+from typing import TypedDict
 
 import carb.tokens
 import omni
+
+
+class ExtensionInfo(TypedDict):
+    name: str
+    version: str
+    enabled: bool
 
 
 def get_extension_root() -> Path:
@@ -41,7 +48,7 @@ def get_kit_python_executable() -> str:
     raise RuntimeError("no Python interpreter matching the Kit runtime found")
 
 
-def get_versions_of_enabled_extensions() -> dict[str, dict[str, str | bool]]:
+def get_versions_of_enabled_extensions() -> dict[str, ExtensionInfo]:
     """
     Retrieves versions of all enabled extensions.
 
@@ -52,7 +59,7 @@ def get_versions_of_enabled_extensions() -> dict[str, dict[str, str | bool]]:
     ext_manager = app.get_extension_manager()
     extensions = ext_manager.get_extensions()
 
-    versions = {}
+    versions: dict[str, ExtensionInfo] = {}
     for ext in extensions:
         if not ext.get("enabled"):
             continue

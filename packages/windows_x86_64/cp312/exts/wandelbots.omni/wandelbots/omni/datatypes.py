@@ -1,7 +1,7 @@
 import pathlib
 from enum import Enum
 from typing import Literal, Union
-from pydantic import BaseModel, Field, conlist
+from pydantic import BaseModel, Field
 import wandelbots_api_client.v2.models as nova_models
 
 DEFAULT_AUTH0_IDENTIFIER = "default"
@@ -23,8 +23,11 @@ class JointPositions(BaseModel):
 
 
 class WSPose(BaseModel):
-    pose: conlist(float, min_length=6, max_length=6) = Field(
-        [0, 0, 0, 0, 0, 0], description="Pose in rotation vector format (WS)"
+    pose: list[float] = Field(
+        [0, 0, 0, 0, 0, 0],
+        min_length=6,
+        max_length=6,
+        description="Pose in rotation vector format (WS)",
     )
 
     def to_nova_pose(self) -> nova_models.Pose:
@@ -38,8 +41,11 @@ class WSPose(BaseModel):
 
 
 class QuatPose(BaseModel):
-    pose: conlist(float, min_length=7, max_length=7) = Field(
-        [0, 0, 0, 1, 0, 0, 0], description="Pose in quaternion vector format (WS)"
+    pose: list[float] = Field(
+        [0, 0, 0, 1, 0, 0, 0],
+        min_length=7,
+        max_length=7,
+        description="Pose in quaternion vector format (WS)",
     )
 
     def __str__(self):
@@ -96,6 +102,8 @@ class GhostObject(BaseModel):
     robot_prim_path: str | None
     pose: WSPose
     preferred_joint_values: list[float] | None = None
+    # Serialized NOVA KinematicConfiguration (branch and axis turn windows).
+    preferred_kinematic_configuration: dict | None = None
 
 
 Pose = Union[WSPose, QuatPose]

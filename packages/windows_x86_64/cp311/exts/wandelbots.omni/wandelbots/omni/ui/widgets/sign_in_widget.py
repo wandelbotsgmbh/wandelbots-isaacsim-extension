@@ -100,12 +100,12 @@ class SignInWidget:
                     )
                     ui.Spacer(width=FORM_SIDE_MARGIN)
 
-    def _on_sign_in(self, auth_config_id: str):
+    def _on_sign_in(self, auth_config_id: str) -> None:
         if self._instances_service.is_signed_in(auth_config_id):
             carb.log_info(f"Already signed in for config: {auth_config_id}")
             return
 
-        def sign_in_callback(success: bool):
+        def sign_in_callback(success: bool) -> None:
             defer_call(self._build_ui)
             if success:
                 carb.log_info(f"Successfully signed in for config: {auth_config_id}")

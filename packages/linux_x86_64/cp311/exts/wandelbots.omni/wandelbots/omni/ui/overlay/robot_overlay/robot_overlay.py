@@ -6,6 +6,7 @@ from omni.kit.viewport.window import ViewportWindow
 
 from wandelbots.omni.ui.overlay.manipulators import (
     MotionGroupMesh,
+    collider_pose_values,
     create_from_collider,
     ManipulatorMesh,
 )
@@ -37,7 +38,7 @@ class RobotOverlay(ViewportOverlay):
         self._mesh_colors: dict[str, list[float]] = {}
         self._tool_meshes: dict[str, list[ManipulatorMesh]] = {}
 
-    def attach_to_viewport(self, viewport: ViewportWindow):
+    def attach_to_viewport(self, viewport: ViewportWindow) -> None:
         self._viewport = viewport
         if not self._viewport:
             carb.log_warn(
@@ -134,17 +135,17 @@ class RobotOverlay(ViewportOverlay):
     ) -> None:
         # Clear old tool meshes
         old_tool_meshes = self._tool_meshes.pop(motion_group_prim_path, [])
-        for tool_mesh in old_tool_meshes:
-            tool_mesh.visible = False
+        for old_tool_mesh in old_tool_meshes:
+            old_tool_mesh.visible = False
 
-        if not tool_colliders or not mesh.motion_group_description:
+        dh_parameters = mesh.dh_parameters
+        if not tool_colliders or not dh_parameters:
             return
         if self._scene_view is None:
             return
 
         stage_units = SceneUtils.get_stage_units()
         unit_factor = SceneUtils.millimeters_to_stage_value(1.0)
-        dh_parameters = mesh.motion_group_description.dh_parameters
 
         fk_chain = [
             numpy_to_scene_matrix44(m)
@@ -165,11 +166,7 @@ class RobotOverlay(ViewportOverlay):
         new_tool_meshes: list[ManipulatorMesh] = []
         with self._scene_view.scene:
             for collider_id, collider in tool_colliders.items():
-                collider_pose = list(collider.pose.position) + list(
-                    collider.pose.orientation
-                    if collider.pose.orientation
-                    else [0, 0, 0]
-                )
+                collider_pose = collider_pose_values(collider)
                 local_transform = nova_pose_to_scene_matrix(
                     collider_pose, stage_units
                 ) * ui_scene.Matrix44.get_scale_matrix(

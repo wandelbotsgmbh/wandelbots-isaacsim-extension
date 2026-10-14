@@ -19,19 +19,19 @@ from pxr import Gf, Usd, UsdGeom, Vt
 
 import wandelbots.omni.ui.colors as color_utils
 import wandelbots.omni.ui.overlay as overlay
-from wandelbots.omni.core.collision.collision_export_service import (
-    get_collision_export_service,
-)
+from wandelbots.omni.core.collision import get_collision_export_service
 from wandelbots.omni.datatypes import Pose, WSPose
 from wandelbots.omni.ui.overlay.manipulators import MotionGroupMesh
 from wandelbots.omni.ui.overlay.overlay import ViewportOverlay
 from wandelbots.omni.utils.kinematics import (
     InverseKinematicsResult,
     fetch_joint_configs_for_pose,
-    sort_joint_configs_by_proximity,
+    find_preferred_configuration_index,
+    sort_solutions_by_proximity,
 )
 from wandelbots.omni.utils.api import get_api_client_from_config
 from wandelbots.omni.manipulators import (
+    MotionStreamConfiguration,
     get_motion_group_current_joint_positions,
     get_motion_group_configuration_from_prim,
 )
@@ -42,6 +42,7 @@ from wandelbots.omni.instances.events import (
 from wandelbots.omni.utils.teaching import (
     CARB_SETTINGS_PREFIX,
     PREFERRED_JOINT_VALUES_ATTR,
+    PREFERRED_KINEMATIC_CONFIGURATION_ATTR,
     GhostObject,
     GhostObjectUtils,
 )
@@ -69,9 +70,14 @@ class GhostTeachingOverlay(ViewportOverlay):
         )
         self._cached_joints: list[list[float]] = []
         self._cached_joint_limits: list[tuple[float, float]] = []
+        self._cached_kinematic_configurations: list[
+            wb.models.KinematicConfiguration | None
+        ] = []
+        # Pose changes overlap while dragging; only the newest request may paint.
+        self._pose_request_sequence = 0
         self._cached_description: wb.models.MotionGroupDescription | None = None
         self._active_colliders: list[MotionGroupMesh] = []
-        self._stream_config = None
+        self._stream_config: MotionStreamConfiguration | None = None
         self._motion_group_prim_path: str | None = None
         self._tcp_offset: WSPose | None = None
         # When the Trajectory Planner window is open it shows its own preview
@@ -101,10 +107,12 @@ class GhostTeachingOverlay(ViewportOverlay):
         def on_visibility_changed(
             value: bool,
             change_type: carb.settings.ChangeEventType,
-            weak_self=weakref.ref(self),
-        ):
+            weak_self: "weakref.ref[GhostTeachingOverlay]" = weakref.ref(self),
+        ) -> None:
             self_instance = weak_self()
             if not self_instance:
+                return
+            if self_instance._scene_view is None:
                 return
             if change_type == carb.settings.ChangeEventType.CHANGED:
                 self_instance._scene_view.visible = value
@@ -117,8 +125,8 @@ class GhostTeachingOverlay(ViewportOverlay):
         def on_color_changed(
             value: carb.dictionary.Item,
             change_type: carb.settings.ChangeEventType,
-            weak_self=weakref.ref(self),
-        ):
+            weak_self: "weakref.ref[GhostTeachingOverlay]" = weakref.ref(self),
+        ) -> None:
             self_instance = weak_self()
             if not self_instance:
                 return
@@ -159,27 +167,27 @@ class GhostTeachingOverlay(ViewportOverlay):
         else:
             return
         self._motion_group_colliders.clear()
-        self._cached_joints.clear()
-        self._cached_joint_limits.clear()
+        self._clear_cached_solutions()
         self._cached_description = None
         self._stream_config = None
         if self.joint_configs_changed_fn:
-            self.joint_configs_changed_fn(
-                InverseKinematicsResult(joint_configs=[], joint_limits=[])
-            )
+            self.joint_configs_changed_fn(InverseKinematicsResult())
         if payload.get("action") == "connected":
             self._schedule_load_scene_models()
 
     def _schedule_load_scene_models(self) -> None:
+        self._cancel_load()
+        self._load_task = run_coroutine(self.load_scene_models())
+
+    def _cancel_load(self) -> None:
         if self._load_task and not self._load_task.done():
             self._load_task.cancel()
-        self._load_task = run_coroutine(self.load_scene_models())
 
     @property
     def is_loading(self) -> bool:
         return self._load_task is not None and not self._load_task.done()
 
-    def attach_to_viewport(self, viewport: ViewportWindow):
+    def attach_to_viewport(self, viewport: ViewportWindow) -> None:
         self._viewport = viewport
         if not self._viewport:
             carb.log_warn(
@@ -188,22 +196,34 @@ class GhostTeachingOverlay(ViewportOverlay):
             return
         carb.log_info(f"Overlay '{self.name}' attached to viewport.")
 
-        self.initialize_scene()
+        self.initialize_scene(viewport)
         self._schedule_load_scene_models()
 
-    def initialize_scene(self):
-        with self._viewport.get_frame(self.name):
+    def initialize_scene(self, viewport: ViewportWindow) -> None:
+        with viewport.get_frame(self.name):
             self._view_vstack = ui.VStack(content_clipping=False)
             with self._view_vstack:
                 self._scene_view = ui_scene.SceneView()
                 with self._scene_view.scene:
                     pass
         self._scene_view.visible = self.visible
-        self._viewport.viewport_api.add_scene_view(self._scene_view)
+        viewport.viewport_api.add_scene_view(self._scene_view)
 
     async def load_scene_models(self):
         if self._selected_ghost_object is None:
             return
+        # The watcher of the previous ghost may point at a deleted prim, and
+        # current_pose raises on that; nothing may read it while this loads.
+        self._pose_watcher = None
+
+        # A stage selection can schedule a load before the overlay is attached
+        # to a viewport, and there is nothing to draw into until then.
+        if self._scene_view is None:
+            carb.log_verbose(
+                f"Overlay '{self.name}' is not attached to a viewport yet."
+            )
+            return
+
         stage: Usd.Stage = omni.usd.get_context().get_stage()
 
         motion_group_prim = (
@@ -233,10 +253,11 @@ class GhostTeachingOverlay(ViewportOverlay):
             )
             return
 
-        if not self._selected_ghost_object or not self._selected_ghost_object.IsValid():
-            carb.log_warn(
-                f"Could not find ghost object prim at {self._selected_ghost_object.GetPath()}"
-            )
+        ghost_prim = self._selected_ghost_object
+        if ghost_prim is None or not ghost_prim.IsValid():
+            # Deleted during the connection check, before the hierarchy
+            # change that cancels this load has been delivered.
+            carb.log_verbose("Ghost object went away while its overlay loaded.")
             return
 
         ghost_object: GhostObject | None = GhostObjectUtils.get_ghost_object_from_prim(
@@ -314,22 +335,26 @@ class GhostTeachingOverlay(ViewportOverlay):
 
         self._collision_setups = {}
         if EXPERIMENTAL_COLLISION_SETUP_INTEGRATION:
-            collision_world_overlay: overlay.CollisionWorldOverlay = (
-                overlay.get_overlay_registry().get_overlay(
-                    overlay.COLLISION_WORLD_OVERLAY_NAME
-                )
+            collision_world_overlay = overlay.get_overlay_registry().get_overlay(
+                overlay.COLLISION_WORLD_OVERLAY_NAME
             )
-            if collision_world_overlay.selection:
-                selection = collision_world_overlay.selection
-                self._collision_setups[
-                    "ghost_teaching"
-                ] = await get_collision_export_service().get_collision_setup_by_cell(
-                    cell=selection.cell,
-                    api_configuration=selection.api_configuration,
-                    setup_name=selection.collision_setup_name,
+            selection = (
+                collision_world_overlay.selection
+                if isinstance(collision_world_overlay, overlay.CollisionWorldOverlay)
+                else None
+            )
+            if selection:
+                collision_setup = (
+                    await get_collision_export_service().get_collision_setup_by_cell(
+                        cell=selection.cell,
+                        api_configuration=selection.api_configuration,
+                        setup_name=selection.collision_setup_name,
+                    )
                 )
+                if collision_setup:
+                    self._collision_setups["ghost_teaching"] = collision_setup
 
-        self._cached_joints.clear()
+        self._clear_cached_solutions()
 
         self._preferred_values_sub = get_watcher().subscribe_to_change_info_path(
             self._selected_ghost_object.GetPath(),
@@ -347,14 +372,24 @@ class GhostTeachingOverlay(ViewportOverlay):
             ),
         )
 
+        # The watcher outlives this overlay, so it must not hold a strong
+        # reference back to it.
+        def on_pose_changed(
+            pose: Pose,
+            weak_self: "weakref.ref[GhostTeachingOverlay]" = weakref.ref(self),
+        ) -> None:
+            self_instance = weak_self()
+            if self_instance is None:
+                return
+            run_coroutine(self_instance._on_pose_changed(pose))
+
         self._pose_watcher = GhostObjectUtils.create_ghost_object_pose_watcher(
             ghost_object_prim=self._selected_ghost_object,
-            pose_changed_fn=lambda pose, weak_self=weakref.ref(self): (
-                run_coroutine(weak_self()._on_pose_changed(pose))
-                if weak_self()
-                else None
-            ),
+            pose_changed_fn=on_pose_changed,
         )
+        if self._pose_watcher is None:
+            # The ghost went away during the fetches above.
+            return
 
         await self._on_pose_changed(self._pose_watcher.current_pose)
 
@@ -368,16 +403,50 @@ class GhostTeachingOverlay(ViewportOverlay):
             carb.log_warn(f"TCP '{tcp_name}' not found in motion group description")
             return
         pose = tcp_offset_obj.pose
-        self._tcp_offset = WSPose(pose=[*pose.position, *pose.orientation])
-        if self._pose_watcher:
-            await self._on_pose_changed(self._pose_watcher.current_pose)
-
-    async def _on_pose_changed(self, pose: Pose):
-        if not self._stream_config:
+        if pose.position is None or pose.orientation is None:
+            carb.log_warn(f"TCP '{tcp_name}' has no complete pose in NOVA")
             return
-        preferred = GhostObjectUtils.get_preferred_joint_values(
-            self._selected_ghost_object
+        self._tcp_offset = WSPose(
+            pose=[float(value) for value in [*pose.position, *pose.orientation]]
         )
+        # The toolbar calls this from its TCP list, which does not know whether
+        # the ghost still exists; a deleted ghost leaves a watcher whose
+        # current_pose raises.
+        if self._pose_watcher is None or not self._pose_watcher.is_valid:
+            return
+        await self._on_pose_changed(self._pose_watcher.current_pose)
+
+    def _clear_cached_solutions(self) -> None:
+        self._cached_joints.clear()
+        self._cached_joint_limits.clear()
+        self._cached_kinematic_configurations.clear()
+
+    def _cached_result(self) -> InverseKinematicsResult:
+        return InverseKinematicsResult(
+            joint_configs=list(self._cached_joints),
+            joint_limits=list(self._cached_joint_limits),
+            kinematic_configurations=list(self._cached_kinematic_configurations),
+        )
+
+    def _is_still_selected(self, ghost_prim: Usd.Prim) -> bool:
+        # A new selection, even of the same path, stores a new prim object. A
+        # deleted ghost is still the selected object until the hierarchy
+        # change reaches the overlay, so it has to be checked on its own.
+        return bool(ghost_prim.IsValid()) and self._selected_ghost_object is ghost_prim
+
+    async def _on_pose_changed(self, pose: Pose) -> None:
+        ghost_prim = self._selected_ghost_object
+        if not self._stream_config or ghost_prim is None:
+            return
+        # The pose watcher reports world poses as rotation vectors, which is
+        # what NOVA's inverse kinematics takes; a quaternion pose would have to
+        # be converted first.
+        if not isinstance(pose, WSPose):
+            carb.log_warn(f"Ignoring ghost pose in an unsupported format: {pose}")
+            return
+        self._pose_request_sequence += 1
+        request_sequence = self._pose_request_sequence
+        preferred = GhostObjectUtils.get_preferred_joint_values(ghost_prim)
 
         description = self._cached_description
         if description is not None and (
@@ -397,13 +466,16 @@ class GhostTeachingOverlay(ViewportOverlay):
                 self._cached_description = description
             except Exception as e:
                 carb.log_verbose(f"Could not refresh motion group description: {e}")
+            # Watcher-driven updates run as their own tasks, which a reset
+            # does not cancel.
+            if not self._is_still_selected(ghost_prim):
+                return
 
         # Always read the flange -> gripper-grip TCP relative pose fresh and send it
         # as the IK tcp_offset, so IK is solved for the actual gripper TCP (never the
         # bare flange). Falls back to the cached offset if it can't be resolved.
         tcp_offset = (
-            GhostObjectUtils.get_ghost_object_tcp_offset(self._selected_ghost_object)
-            or self._tcp_offset
+            GhostObjectUtils.get_ghost_object_tcp_offset(ghost_prim) or self._tcp_offset
         )
 
         ik_result = await fetch_joint_configs_for_pose(
@@ -414,15 +486,21 @@ class GhostTeachingOverlay(ViewportOverlay):
             collision_setups=self._collision_setups or None,
             description=description,
         )
+        # A newer pose request supersedes this one; its result would overwrite
+        # the fresher solutions.
+        if request_sequence != self._pose_request_sequence:
+            return
+        if not self._is_still_selected(ghost_prim):
+            return
 
         # Colour the ghost object by reachability: green if the gripper TCP can reach
-        # this pose, red if not — updated live as the object is dragged.
+        # this pose, red if not - updated live as the object is dragged.
         self._set_ghost_reachability_color(reachable=len(ik_result.joint_configs) > 0)
 
         if len(ik_result.joint_configs) == 0:
             carb.log_warn(
                 "No inverse kinematics solution found for ghost object "
-                f"'{self._selected_ghost_object.GetPath()}' at pose {pose} — the "
+                f"'{ghost_prim.GetPath()}' at pose {pose} - the "
                 "pose may be unreachable with the linked TCP, or the motion group "
                 "description was not ready yet."
             )
@@ -435,9 +513,9 @@ class GhostTeachingOverlay(ViewportOverlay):
                 f"IK returned {len(ik_result.joint_configs)} configs but only {len(self._active_colliders)} meshes available."
             )
 
-        self._cached_joints.clear()
-        self._cached_joints.extend(ik_result.joint_configs)
-        self._cached_joint_limits = ik_result.joint_limits
+        self._cached_joints[:] = ik_result.joint_configs
+        self._cached_joint_limits = list(ik_result.joint_limits)
+        self._cached_kinematic_configurations[:] = ik_result.kinematic_configurations
 
         if self._motion_group_prim_path:
             mg_prim = (
@@ -446,18 +524,18 @@ class GhostTeachingOverlay(ViewportOverlay):
                 .GetPrimAtPath(self._motion_group_prim_path)
             )
             current_positions = get_motion_group_current_joint_positions(mg_prim)
-            self._cached_joints[:] = sort_joint_configs_by_proximity(
-                self._cached_joints, current_positions
+            (
+                self._cached_joints[:],
+                self._cached_kinematic_configurations[:],
+            ) = sort_solutions_by_proximity(
+                self._cached_joints,
+                self._cached_kinematic_configurations,
+                current_positions,
             )
 
         self._apply_joint_configs()
         if self.joint_configs_changed_fn:
-            self.joint_configs_changed_fn(
-                InverseKinematicsResult(
-                    joint_configs=list(self._cached_joints),
-                    joint_limits=list(self._cached_joint_limits),
-                )
-            )
+            self.joint_configs_changed_fn(self._cached_result())
 
     # Reachability tint. Green when the gripper TCP can reach the current pose, red
     # when it cannot. Applied as primvars:displayColor on every Gprim under the ghost
@@ -480,16 +558,17 @@ class GhostTeachingOverlay(ViewportOverlay):
             carb.log_verbose(f"Could not set ghost reachability color: {e}")
 
     def _on_ghost_prim_changed(self, path=None):
-        if not path or PREFERRED_JOINT_VALUES_ATTR not in path.pathString:
+        if not path:
+            return
+        preferred_attributes = (
+            PREFERRED_JOINT_VALUES_ATTR,
+            PREFERRED_KINEMATIC_CONFIGURATION_ATTR,
+        )
+        if not any(name in path.pathString for name in preferred_attributes):
             return
         self._apply_joint_configs()
         if self.joint_configs_changed_fn:
-            self.joint_configs_changed_fn(
-                InverseKinematicsResult(
-                    joint_configs=list(self._cached_joints),
-                    joint_limits=list(self._cached_joint_limits),
-                )
-            )
+            self.joint_configs_changed_fn(self._cached_result())
 
     def set_suppressed(self, suppressed: bool) -> None:
         """Hide (or restore) the ghost overlay while another overlay owns the view.
@@ -524,17 +603,15 @@ class GhostTeachingOverlay(ViewportOverlay):
         max_display = (
             carb.settings.get_settings().get_as_int(CARB_MAX_JOINT_CONFIGS) or 9
         )
-        stored_preferred = GhostObjectUtils.get_preferred_joint_values(
+        preferred = GhostObjectUtils.read_preferred_configuration(
             self._selected_ghost_object
         )
-        preferred_idx = None
-        if stored_preferred is not None:
-            for i, config in enumerate(joints):
-                if len(config) == len(stored_preferred) and all(
-                    abs(a - b) < 1e-4 for a, b in zip(config, stored_preferred)
-                ):
-                    preferred_idx = i
-                    break
+        preferred_idx = find_preferred_configuration_index(
+            joints,
+            self._cached_kinematic_configurations,
+            preferred.joint_values,
+            preferred.kinematic_configuration,
+        )
         base_color = color_utils.hex_to_float_array(self.overlay_color)
 
         usable_count = min(len(joints), len(colliders), max_display)
@@ -596,11 +673,14 @@ class GhostTeachingOverlay(ViewportOverlay):
             self._scene_view = None
 
     def _reset_selection(self):
+        # A load still running for the old selection would resume on a
+        # selection that is gone.
+        self._cancel_load()
         self._selected_ghost_object = None
+        self._pose_watcher = None
         self._cached_description = None
         self._stream_config = None
-        self._cached_joints.clear()
-        self._cached_joint_limits.clear()
+        self._clear_cached_solutions()
         for meshes in self._motion_group_colliders.values():
             for mesh in meshes:
                 mesh.visible = False
@@ -625,7 +705,7 @@ class GhostTeachingOverlay(ViewportOverlay):
             return None
         return ghost_objects[0]
 
-    def _on_stage_event(self, event: carb.events.IEvent):
+    def _on_stage_event(self, event: carb.events.IEvent) -> None:
         if event.type == int(omni.usd.StageEventType.SELECTION_CHANGED):
             prim = self._get_selected_ghost_object_prim()
             if not prim:
@@ -633,6 +713,14 @@ class GhostTeachingOverlay(ViewportOverlay):
                 return
             self._selected_ghost_object = prim
             self._schedule_load_scene_models()
+        elif event.type == int(omni.usd.StageEventType.HIERARCHY_CHANGED):
+            # Once the selected ghost is deleted there is nothing left to
+            # show, whether or not a selection change follows.
+            if (
+                self._selected_ghost_object is not None
+                and not self._selected_ghost_object.IsValid()
+            ):
+                self._reset_selection()
         elif event.type == int(omni.usd.StageEventType.CLOSED):
             self._reset_selection()
         elif event.type == int(omni.usd.StageEventType.OPENED):
@@ -647,16 +735,23 @@ class GhostTeachingOverlay(ViewportOverlay):
         return list(self._cached_joint_limits)
 
     @property
+    def cached_kinematic_configurations(
+        self,
+    ) -> list[wb.models.KinematicConfiguration | None]:
+        return list(self._cached_kinematic_configurations)
+
+    @property
     def visible(self) -> bool:
         settings: carb.settings.ISettings = carb.settings.get_settings()
         if settings.get(CARB_OVERLAY_VISIBLE) is None:
             return True
-        return settings.get_as_bool(CARB_OVERLAY_VISIBLE)
+        setting_visible: bool = settings.get_as_bool(CARB_OVERLAY_VISIBLE)
+        return setting_visible
 
     @property
     def overlay_color(self) -> str:
         settings: carb.settings.ISettings = carb.settings.get_settings()
-        setting_color = settings.get_as_string(CARB_OVERLAY_COLOR)
+        setting_color: str = settings.get_as_string(CARB_OVERLAY_COLOR)
         if not setting_color or setting_color == "":
             return "#A936DA16"
         return setting_color

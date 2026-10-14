@@ -327,12 +327,13 @@ async def create_virtual_controller(
     return new_motion_group_id
 
 
-def preset_manufacturer_from_prim(prim) -> str | None:
+def preset_manufacturer_from_prim(prim: Usd.Prim) -> str | None:
     """Manufacturer stored in the robot prim's custom data, if any."""
-    return find_robot_prim(prim).GetCustomData().get("manufacturer")
+    manufacturer: str | None = find_robot_prim(prim).GetCustomData().get("manufacturer")
+    return manufacturer
 
 
-def preset_configuration_from_prim(prim) -> tuple[str, str] | None:
+def preset_configuration_from_prim(prim: Usd.Prim) -> tuple[str, str] | None:
     """(manufacturer, robot configuration) stored in the robot prim's custom data.
 
     Both are needed to create a controller without asking the user, so a prim
@@ -347,7 +348,7 @@ def preset_configuration_from_prim(prim) -> tuple[str, str] | None:
 
 
 async def resolve_robot_configuration(
-    instance: NOVAInstance, prim, model_name: str
+    instance: NOVAInstance, prim: Usd.Prim, model_name: str
 ) -> tuple[str, str] | None:
     """(manufacturer, robot configuration) for *prim*.
 
@@ -369,7 +370,7 @@ async def create_virtual_controller_for_prim(
     controller_name: str,
     robot_configuration: str,
     manufacturer_str: str,
-    prim,
+    prim: Usd.Prim,
     define_mounting: bool,
     on_progress: ProgressCallback | None = None,
 ) -> str:
@@ -420,7 +421,9 @@ async def connect_motion_group_with_retry(
     for attempt in range(attempts):
         future: asyncio.Future = asyncio.get_event_loop().create_future()
 
-        def _on_complete(success: bool, message: str = "", _future=future):
+        def _on_complete(
+            success: bool, message: str = "", _future: asyncio.Future = future
+        ) -> None:
             if not _future.done():
                 _future.set_result((success, message))
 
@@ -444,7 +447,7 @@ async def connect_motion_group_with_retry(
 async def create_and_connect_virtual_controller(
     instances_service: NOVAInstancesService,
     instance: NOVAInstance,
-    prim,
+    prim: Usd.Prim,
     cell: str,
     controller_name: str,
     robot_configuration: str,
@@ -539,7 +542,7 @@ async def _create_tcps(
                     name=tcp.name,
                     position=tcp.position,
                     orientation=tcp.orientation,
-                    orientation_type="ROTATION_VECTOR",
+                    orientation_type=wb_models.OrientationType.ROTATION_VECTOR,
                 ),
             )
             carb.log_info(f"TCP '{tcp.name}' created on virtual controller.")
@@ -549,7 +552,7 @@ async def _create_tcps(
     return created
 
 
-def collect_tcps_from_prim(prim, flange_path: str) -> list[TcpDefinition]:
+def collect_tcps_from_prim(prim: Usd.Prim, flange_path: str) -> list[TcpDefinition]:
     from wandelbots.omni.usd.schema_utils import SchemaUtils
     from wandelbots.omni.usd.tcp_utils import TcpUtils
 

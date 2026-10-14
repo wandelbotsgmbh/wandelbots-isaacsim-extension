@@ -1,4 +1,4 @@
-from typing import cast
+from typing import Callable, cast
 import weakref
 import carb
 import omni.ui as ui
@@ -11,12 +11,12 @@ from omni.kit.async_engine import run_coroutine
 
 
 class GhostObjectItem(ui.AbstractItem):
-    def __init__(self, ghost_object: GhostObject, display_name: str = None):
+    def __init__(self, ghost_object: GhostObject, display_name: str | None = None):
         super().__init__()
         self.ghost_object = ghost_object
-        self.display_name = display_name
-        if self.display_name is None:
-            self.display_name = ghost_object.prim_path
+        self.display_name = (
+            display_name if display_name is not None else ghost_object.prim_path
+        )
         self.model = ui.SimpleStringModel(self.display_name)
 
 
@@ -28,13 +28,13 @@ class GhostObjectModel(ui.AbstractItemModel):
     ):
         super().__init__()
 
-        ghost_object_name_count = {}
+        ghost_object_name_count: dict[str, int] = {}
         for ghost_object in ghost_objects:
             ghost_object_name_count[ghost_object.name] = (
                 ghost_object_name_count.get(ghost_object.name, 0) + 1
             )
 
-        def get_display_name(ghost_object: GhostObject):
+        def get_display_name(ghost_object: GhostObject) -> str:
             count = ghost_object_name_count[ghost_object.name]
             name = ghost_object.name
             if count > 1:
@@ -57,12 +57,14 @@ class GhostObjectModel(ui.AbstractItemModel):
     def get_item_children(self, item):
         return self._items
 
-    def get_item_value_model(self, item: GhostObjectItem, column_id):
+    def get_item_value_model(
+        self, item: GhostObjectItem | None, column_id: int
+    ) -> ui.AbstractValueModel:
         if not item:
             return self._current_index
         return item.model
 
-    def select_prim_path(self, prim_path: str):
+    def select_prim_path(self, prim_path: str) -> None:
         for index, item in enumerate(self._items):
             if item.ghost_object.prim_path == prim_path:
                 self._current_index.set_value(index)
@@ -70,11 +72,10 @@ class GhostObjectModel(ui.AbstractItemModel):
 
     @property
     def selected_ghost_object(self) -> GhostObject | None:
-        if self._current_index.as_int < 0 or self._current_index.as_int >= len(
-            self._items
-        ):
+        selected_index: int = self._current_index.as_int
+        if selected_index < 0 or selected_index >= len(self._items):
             return None
-        return self._items[self._current_index.as_int].ghost_object
+        return self._items[selected_index].ghost_object
 
 
 class GhostObjectSelector:
@@ -82,7 +83,7 @@ class GhostObjectSelector:
         self,
         ghost_objects: list[GhostObject],
         selected_ghost_object: GhostObject | None = None,
-        ghost_object_changed_fn=None,
+        ghost_object_changed_fn: Callable[[GhostObject], None] | None = None,
         can_select_in_scene: bool = False,
         can_select_from_scene: bool = False,
     ):
@@ -126,7 +127,7 @@ class GhostObjectSelector:
 
         run_coroutine(wait_one_frame_and_build())
 
-    def _on_stage_event(self, event: carb.events.IEvent):
+    def _on_stage_event(self, event: carb.events.IEvent) -> None:
         if event.type == int(omni.usd.StageEventType.SELECTION_CHANGED):
             self._select_ghost_object_from_stage_selection()
 
@@ -159,8 +160,11 @@ class GhostObjectSelector:
         self.ghost_objects_model.select_prim_path(selected_prim.GetPath().pathString)
         self._deferred_build_ui()
 
-    def _assign_ghost_object(self, model: GhostObjectModel, item: GhostObjectItem):
-        self._ghost_object_changed_fn(item.ghost_object)
+    def _assign_ghost_object(
+        self, model: GhostObjectModel, item: GhostObjectItem
+    ) -> None:
+        if self._ghost_object_changed_fn is not None:
+            self._ghost_object_changed_fn(item.ghost_object)
 
         if not self.can_select_in_scene:
             return
@@ -185,7 +189,7 @@ class GhostObjectSelector:
         )
 
     @property
-    def selected_ghost_object(self) -> GhostObjectItem | None:
+    def selected_ghost_object(self) -> GhostObject | None:
         return self.ghost_objects_model.selected_ghost_object
 
     @property
@@ -193,7 +197,7 @@ class GhostObjectSelector:
         return self._can_select_from_scene
 
     @can_select_from_scene.setter
-    def can_select_from_scene(self, value: bool):
+    def can_select_from_scene(self, value: bool) -> None:
         self._can_select_from_scene = value
         if self._can_select_from_scene:
             self._subscribe_to_stage_selection()

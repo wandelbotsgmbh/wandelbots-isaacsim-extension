@@ -8,7 +8,7 @@ class BaseUIBuilder:
     """Base class for Wandelbots UI components"""
 
     def __init__(self, title: str, width: int = 800, height: int = 600):
-        self._window = None
+        self._window: ui.Window | None = None
         self._title = title
         self._width = width
         self._height = height

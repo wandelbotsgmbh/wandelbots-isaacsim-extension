@@ -22,8 +22,10 @@ from __future__ import annotations
 
 import asyncio
 import math
+from collections.abc import Callable, Sequence
 
 import carb
+import carb.events
 from dataclasses import dataclass
 
 import numpy as np
@@ -34,11 +36,18 @@ import omni.kit.app
 import omni.usd
 from omni.kit.async_engine import run_coroutine
 from omni.kit.viewport.utility import get_active_viewport_window
+from omni.kit.viewport.window import ViewportWindow
 from omni.usd import get_watcher
 from pxr import Sdf, Usd, UsdGeom
+import wandelbots_api_client.v2.models as wb_models
 
 from wandelbots.omni.manipulators.utils import get_link_0_from_motion_group_prim
-from wandelbots.omni.reachability.envelope_service import get_envelope_service
+from wandelbots.omni.reachability.envelope_service import (
+    Envelope,
+    EnvelopeContext,
+    EnvelopeService,
+    get_envelope_service,
+)
 from wandelbots.omni.ui.overlay.overlay import ViewportOverlay
 from wandelbots.omni.utils.math import numpy_to_scene_matrix44
 from wandelbots.omni.utils.prims import (
@@ -95,7 +104,7 @@ GRADIENT_HIGH = (0.15, 0.9, 0.25)  # plenty of joint freedom here (l=1)
 GRADIENT_LOW = (1.0, 0.55, 0.05)  # close to a joint limit (m=0)
 
 
-def rotvec_matches(a, b) -> bool:
+def rotvec_matches(a: Sequence[float], b: Sequence[float]) -> bool:
     """Whether two rotation vectors are the same to within the redraw epsilon."""
     left = np.asarray(a, dtype=np.float64)
     right = np.asarray(b, dtype=np.float64)
@@ -197,7 +206,8 @@ class ReachabilityEnvelopeOverlay(ViewportOverlay):
         self._samples = samples_for_density(DEFAULT_DENSITY)
         self._graded = True
         self._reachable_color = [0.15, 0.9, 0.25]  # solid colour when not graded
-        self._status_fn = None  # callback(dict) for the tool window
+        # Status listener of the tool window.
+        self._status_fn: Callable[[dict], None] | None = None
         self._busy = False  # a recompute is in flight
         self._recompute_task: asyncio.Task | None = None
         # Orientation the drawn envelope was computed at, and the pose's own -
@@ -215,16 +225,16 @@ class ReachabilityEnvelopeOverlay(ViewportOverlay):
         self._pose_path: str | None = None
         # Mounting used for the envelope's IK batches. The tool window pushes
         # the (user-editable, API-prefilled) value; None = API description's.
-        self._mounting = None
+        self._mounting: wb_models.Pose | None = None
 
         self._mg_prim: Usd.Prim | None = None
         self._base_path: str | None = None
-        self._ctx = None
+        self._ctx: EnvelopeContext | None = None
         # The context (description + API client) only depends on motion group /
         # TCP / mounting - reuse it until one of those changes instead of
         # re-fetching the description per recompute.
         self._ctx_dirty = True
-        self._envelope = None  # Envelope
+        self._envelope: Envelope | None = None
         # Cached (positions, colors) of the drawn voxels; see _points().
         self._point_cache: tuple[list, list] | None = None
         # Last recompute failure, surfaced through get_status().
@@ -236,7 +246,7 @@ class ReachabilityEnvelopeOverlay(ViewportOverlay):
         self._pose_plannable: bool | None = None
 
     # -- ViewportOverlay ---------------------------------------------------
-    def attach_to_viewport(self, viewport_window) -> None:
+    def attach_to_viewport(self, viewport_window: ViewportWindow | None) -> None:
         self._viewport = viewport_window or get_active_viewport_window()
         carb.log_info(
             f"[Envelope] attach_to_viewport (viewport={'yes' if self._viewport else 'NONE'})"
@@ -361,7 +371,7 @@ class ReachabilityEnvelopeOverlay(ViewportOverlay):
         carb.log_info(f"[Envelope] pose = {self._pose_path}")
         self._refresh_targets()
 
-    def set_mounting(self, mounting) -> None:
+    def set_mounting(self, mounting: wb_models.Pose | None) -> None:
         """Mounting (NOVA Pose) to use in the envelope's IK requests.
         None = use the API description's own mounting."""
         if mounting == self._mounting:
@@ -427,7 +437,7 @@ class ReachabilityEnvelopeOverlay(ViewportOverlay):
         self._invalidate_points()
         self._redraw()
 
-    def set_status_callback(self, fn) -> None:
+    def set_status_callback(self, fn: Callable[[dict], None] | None) -> None:
         self._status_fn = fn
 
     def recompute(self) -> bool:
@@ -527,7 +537,9 @@ class ReachabilityEnvelopeOverlay(ViewportOverlay):
             self._busy = False
             self._emit_status()
 
-    async def _nearest_reachable_voxel(self, ctx, service, base) -> np.ndarray | None:
+    async def _nearest_reachable_voxel(
+        self, ctx: EnvelopeContext, service: EnvelopeService, base: list[float]
+    ) -> np.ndarray | None:
         """Far-field fallback: the nearest drawn voxel that IK confirms.
 
         The drawn cloud is only a starting list here, never the answer: it was
@@ -546,7 +558,7 @@ class ReachabilityEnvelopeOverlay(ViewportOverlay):
             centres - np.asarray(base[:3], np.float32)[None, :], axis=1
         )
         nearest = np.argsort(distances)[:_SNAP_VOXEL_CANDIDATES]
-        target = await service.first_reachable_point(
+        target: np.ndarray | None = await service.first_reachable_point(
             ctx, centres[nearest], list(base[3:])
         )
         if target is None:
@@ -585,31 +597,35 @@ class ReachabilityEnvelopeOverlay(ViewportOverlay):
         keeping its current world orientation."""
         from wandelbots.omni.utils.math import pose_to_matrix
 
+        base_path, pose_path = self._base_path, self._pose_path
+        if base_path is None or pose_path is None:
+            return
         # target world position = base_world * target (base-frame mm)
         base = PrimUtils.get_prim_pose(
-            self._base_path, coordinate_system="world", rotation_type="cartesian"
+            base_path, coordinate_system="world", rotation_type="cartesian"
         )
         base_matrix = pose_to_matrix(list(base.pose))
         world_pos = (base_matrix @ np.array([*target_base_mm, 1.0]))[:3]
 
         # keep the pose's current world orientation
         cur_world = PrimUtils.get_prim_pose(
-            self._pose_path, coordinate_system="world", rotation_type="cartesian"
+            pose_path, coordinate_system="world", rotation_type="cartesian"
         )
         target_world = [*world_pos.tolist(), *list(cur_world.pose[3:])]
 
-        self._set_pose_world(target_world)
+        self._set_pose_world(pose_path, target_world)
         self._pose_pos_mm = np.asarray(target_base_mm, dtype=np.float32)
         self._redraw()
         carb.log_info(f"Envelope: snapped {self._pose_path} to nearest reachable point")
 
-    def _set_pose_world(self, world_pose_ws: list[float]) -> None:
+    @staticmethod
+    def _set_pose_world(pose_path: str, world_pose_ws: list[float]) -> None:
         """Set the pose prim so its WORLD pose equals ``world_pose_ws`` (mm, rotvec),
         accounting for any parent transform."""
         from wandelbots.omni.datatypes import WSPose
         from wandelbots.omni.utils.math import matrix_to_pose, pose_to_matrix
 
-        parent_path = self._pose_path.rsplit("/", 1)[0] or "/World"
+        parent_path = pose_path.rsplit("/", 1)[0] or "/World"
         world_mat = pose_to_matrix(world_pose_ws)
         try:
             parent = PrimUtils.get_prim_pose(
@@ -620,9 +636,7 @@ class ReachabilityEnvelopeOverlay(ViewportOverlay):
             local_ws = matrix_to_pose(local_mat)
         except Exception:
             local_ws = world_pose_ws
-        PrimUtils.set_prim_pose(
-            prim_path=self._pose_path, input_pose=WSPose(pose=local_ws)
-        )
+        PrimUtils.set_prim_pose(prim_path=pose_path, input_pose=WSPose(pose=local_ws))
 
     # -- scene setup -------------------------------------------------------
     def _ensure_scene(self) -> bool:
@@ -667,7 +681,10 @@ class ReachabilityEnvelopeOverlay(ViewportOverlay):
         # which is link_0 where the asset has one. Measured on the MANUS arms:
         # every DH frame of the chain lands exactly on its USD link through
         # link_0, and ~416 mm beside it through the motion group prim.
-        self._base_path = get_link_0_from_motion_group_prim(mg).GetPath().pathString
+        link_0 = get_link_0_from_motion_group_prim(mg)
+        if link_0 is None:
+            return False
+        self._base_path = link_0.GetPath().pathString
         return True
 
     async def _ensure_ctx(self):
@@ -700,7 +717,7 @@ class ReachabilityEnvelopeOverlay(ViewportOverlay):
         """
         if not self._enabled:
             return
-        if not self._resolve_targets():
+        if not self._resolve_targets() or self._pose_path is None:
             if self._targets_ready():
                 carb.log_warn(
                     f"[Envelope] invalid selection (motion group={self._mg_path}, "
@@ -722,7 +739,7 @@ class ReachabilityEnvelopeOverlay(ViewportOverlay):
         self._start_recompute()
 
     # -- pose watching -----------------------------------------------------
-    def _subscribe_pose_watch(self, path: str):
+    def _subscribe_pose_watch(self, path: str) -> None:
         if path == self._watched_path and self._pose_watch_sub is not None:
             return
         self._unsubscribe_pose_watch()
@@ -755,7 +772,7 @@ class ReachabilityEnvelopeOverlay(ViewportOverlay):
         self._camera_watch_sub = None
         self._camera_watch_frames = 0
 
-    def _on_camera_watch(self, _event) -> None:
+    def _on_camera_watch(self, _event: carb.events.IEvent) -> None:
         self._camera_watch_frames += 1
         if self._camera_watch_frames % _CAMERA_WATCH_FRAMES:
             return
@@ -814,7 +831,7 @@ class ReachabilityEnvelopeOverlay(ViewportOverlay):
             self._pose_watch_sub = None
         self._watched_path = None
 
-    def _on_pose_changed(self, path: Sdf.Path = None):
+    def _on_pose_changed(self, path: Sdf.Path = None) -> None:
         if not is_pose_xform_op(path):
             return
         if not self._refresh_marker_position():
@@ -974,7 +991,7 @@ class ReachabilityEnvelopeOverlay(ViewportOverlay):
         if not self._enabled:
             carb.log_verbose("[Envelope] _redraw skipped: disabled")
             return
-        if not self._ensure_scene():
+        if not self._ensure_scene() or self._scene_view is None:
             carb.log_warn("[Envelope] _redraw skipped: no scene view")
             return
         if self._base_path is None:
@@ -1035,7 +1052,7 @@ class ReachabilityEnvelopeOverlay(ViewportOverlay):
         self._point_cache = (positions, colors)
         return self._point_cache
 
-    def _draw_points(self, positions: list[tuple], colors: list[list[float]]):
+    def _draw_points(self, positions: list[tuple], colors: list[list[float]]) -> None:
         if not positions:
             carb.log_info("[Envelope] draw_points: nothing to draw (0 points)")
             return
@@ -1068,7 +1085,7 @@ class ReachabilityEnvelopeOverlay(ViewportOverlay):
             f"[Envelope] drew {drawn} points via sc.Line fallback (of {len(positions)})"
         )
 
-    def _draw_marker(self, scale: float):
+    def _draw_marker(self, scale: float) -> None:
         if self._pose_pos_mm is None:
             return
         position = self._pose_pos_mm * scale

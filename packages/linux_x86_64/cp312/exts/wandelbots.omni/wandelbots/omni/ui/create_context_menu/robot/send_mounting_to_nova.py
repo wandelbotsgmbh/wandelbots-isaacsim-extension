@@ -21,12 +21,20 @@ def can_create_mounting_from_payload(payload: dict) -> bool:
     return True
 
 
-async def create_nova_mounting_from_payload(payload: dict):
+async def create_nova_mounting_from_payload(payload: dict) -> None:
     prim_list: list[Usd.Prim] = payload.get("prim_list", [])
     robot_prim = prim_list[0]
 
     motion_group_config = get_motion_group_configuration_from_prim(robot_prim)
-    host = motion_group_config.motion_stream_configuration.host
+    if motion_group_config is None:
+        nm.post_notification(
+            "The selected prim carries no motion group configuration.",
+            duration=5.0,
+            status=nm.NotificationStatus.WARNING,
+        )
+        return
+    motion_stream_configuration = motion_group_config.motion_stream_configuration
+    host = motion_stream_configuration.host
 
     instance = NOVAInstancesService().find_instance_by_host(host)
     if instance is None:
@@ -46,13 +54,13 @@ async def create_nova_mounting_from_payload(payload: dict):
 
     prim_pose_world = PrimUtils.get_prim_pose(robot_prim.GetPath())
     async with get_api_client_from_config(
-        motion_group_config.motion_stream_configuration.get_api_configuration()
+        motion_stream_configuration.get_api_configuration()
     ) as api_client:
         virtual_controller_api = wb_v2.VirtualControllerApi(api_client)
         await virtual_controller_api.set_virtual_controller_mounting(
-            cell=motion_group_config.motion_stream_configuration.cell,
-            controller=motion_group_config.motion_stream_configuration.controller,
-            motion_group=motion_group_config.motion_stream_configuration.motion_group,
+            cell=motion_stream_configuration.cell,
+            controller=motion_stream_configuration.controller,
+            motion_group=motion_stream_configuration.motion_group,
             coordinate_system=wb_models.CoordinateSystem(
                 coordinate_system=robot_prim.GetPath().pathString,
                 reference_coordinate_system="world",

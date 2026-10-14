@@ -17,7 +17,7 @@ class RobotOverlayVisibility(BaseModel):
     motion_group_prim_path: str = Field(
         ...,
         description="USD prim path of the motion group.",
-        example="/World/Robot/motion_group_0",
+        json_schema_extra={"example": "/World/Robot/motion_group_0"},
     )
     visible: bool = Field(
         ...,
@@ -50,16 +50,17 @@ async def set_robot_overlay_visibility(
             status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Robot overlay not available",
         )
-    if robot_visibility_data.visible and robot_visibility_data.joint_positions is None:
+    if not robot_visibility_data.visible:
+        overlay.hide(robot_visibility_data.motion_group_prim_path)
+        return
+
+    if robot_visibility_data.joint_positions is None:
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST,
             detail="joint_positions is required when visible is true",
         )
 
-    if robot_visibility_data.visible:
-        await overlay.show(
-            robot_visibility_data.motion_group_prim_path,
-            robot_visibility_data.joint_positions,
-        )
-    else:
-        overlay.hide(robot_visibility_data.motion_group_prim_path)
+    await overlay.show(
+        robot_visibility_data.motion_group_prim_path,
+        robot_visibility_data.joint_positions,
+    )

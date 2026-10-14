@@ -7,14 +7,14 @@ class DialogWindow:
         self,
         title: str,
         text: str,
-        ok_button_text="OK",
-        cancel_button_text: str = None,
-        middle_button_text: str = None,
-        ok_button_fn: Callable[[], None] = None,
-        cancel_button_fn: Callable[[], None] = None,
-        middle_button_fn: Callable[[], None] = None,
-        modal=False,
-    ):
+        ok_button_text: str = "OK",
+        cancel_button_text: str | None = None,
+        middle_button_text: str | None = None,
+        ok_button_fn: Callable[[], None] | None = None,
+        cancel_button_fn: Callable[[], None] | None = None,
+        middle_button_fn: Callable[[], None] | None = None,
+        modal: bool = False,
+    ) -> None:
         self._title = title
         self._text = text
         self._cancel_button_text = cancel_button_text

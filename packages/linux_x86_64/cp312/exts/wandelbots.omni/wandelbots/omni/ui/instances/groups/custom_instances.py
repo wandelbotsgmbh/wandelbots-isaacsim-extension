@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 import omni.ui as ui
 
@@ -22,8 +22,8 @@ class CustomInstances(ui.VStack):
         on_remove: Optional[Callable[[NOVACustomInstance], None]] = None,
         on_refresh: Optional[Callable[[], None]] = None,
         on_connection_changed: Optional[Callable[[], None]] = None,
-        **kwargs,
-    ):
+        **kwargs: Any,
+    ) -> None:
         kwargs.setdefault("height", 0)
         super().__init__(**kwargs)
 
@@ -48,7 +48,7 @@ class CustomInstances(ui.VStack):
                     self._build_instance(instance)
                 ui.Spacer(height=10)
 
-    def _build_instance(self, instance: NOVAInstance):
+    def _build_instance(self, instance: NOVACustomInstance) -> None:
         widget = InstanceWidget(
             instance=instance,
             instances_service=self._instances_service,
@@ -58,8 +58,11 @@ class CustomInstances(ui.VStack):
         )
         self._instance_widgets.append(widget)
 
-    def _remove_callback_for(self, instance: NOVAInstance):
+    def _remove_callback_for(
+        self, instance: NOVACustomInstance
+    ) -> Optional[Callable[[NOVAInstance], None]]:
+        on_remove = self._on_remove
         # Stage-only (orphan) instances are not removable from the panel.
-        if instance.host in self._orphan_hosts or not self._on_remove:
+        if instance.host in self._orphan_hosts or not on_remove:
             return None
-        return lambda inst, _self=self: _self._on_remove(inst)
+        return lambda _: on_remove(instance)

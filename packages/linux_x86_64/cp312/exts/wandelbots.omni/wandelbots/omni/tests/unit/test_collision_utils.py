@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import omni.kit.test
 
-from wandelbots.omni.core.collision.utils import merge_link_chain_extras
+from wandelbots.omni.core.collision import merge_link_chain_extras
 
 
 class TestMergeLinkChainExtras(omni.kit.test.AsyncTestCase):

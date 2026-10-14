@@ -49,7 +49,7 @@ class PrimPicker:
         if self._stage is None:
             return
 
-        def _on_prim_selected(future: asyncio.Future[list[str] | None]):
+        def _on_prim_selected(future: asyncio.Future[list[Usd.Prim] | None]) -> None:
             prims = future.result()
             self._prim = prims[0] if prims and len(prims) > 0 else None
             self._deferred_build_ui()
@@ -149,7 +149,7 @@ class MultiPrimPicker:
         self,
         stage: Usd.Stage,
         prims_picked_fn: Callable[[list[Usd.Prim]], None],
-        prims: list[Usd.Prim] = None,
+        prims: list[Usd.Prim] | None = None,
         dialog_properties: PrimPickerDialogProperties = PrimPickerDialogProperties(),
         show_selection_summary: bool = True,
     ):
@@ -167,7 +167,9 @@ class MultiPrimPicker:
         self._stage = stage
 
     def _pick_prims(self):
-        def _on_prims_selected(future: asyncio.Future[list[Usd.Prim] | None]):
+        def _on_prims_selected(
+            future: asyncio.Future[list[Usd.Prim] | None],
+        ) -> None:
             prims = future.result()
             self._prims = prims if prims else []
             self._deferred_build_ui()

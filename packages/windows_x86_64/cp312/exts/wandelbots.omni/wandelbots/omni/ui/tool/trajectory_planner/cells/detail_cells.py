@@ -6,6 +6,7 @@ from typing import Callable
 
 import omni.ui as ui
 import omni.usd
+import wandelbots_api_client.v2.models as wb_models
 
 from wandelbots.omni.datatypes import WSPose
 from wandelbots.omni.ui.colors import NOVAColor
@@ -19,7 +20,10 @@ from wandelbots.omni.ui.tool.ghost_teaching.widgets.joint_config_selector import
     JointConfigSelector,
 )
 from wandelbots.omni.ui.utils import copy_to_clipboard
-from wandelbots.omni.utils.kinematics import joint_config_signs
+from wandelbots.omni.utils.kinematics import (
+    padded_kinematic_configurations,
+    solution_label,
+)
 
 _DETAIL_ROW_HEIGHT = 28
 
@@ -73,7 +77,7 @@ def build_tcp_detail(pose: WSPose, tcp_label: str) -> None:
 
 
 def build_joint_config_detail(
-    joint_configs: list,
+    joint_configs: list[list[float]],
     selected_config_idx: int,
     ik_loading: bool,
 ) -> None:
@@ -99,8 +103,8 @@ def build_joint_config_detail(
                 },
             )
         else:
-            cfg = joint_configs[selected_config_idx]
-            text = f"[{', '.join(f'{v:.2f}' for v in cfg)}]"
+            joint_config = joint_configs[selected_config_idx]
+            text = f"[{', '.join(f'{v:.2f}' for v in joint_config)}]"
             ui.Label(
                 text,
                 alignment=ui.Alignment.LEFT_CENTER,
@@ -127,7 +131,7 @@ def build_joint_config_detail(
 
 
 def build_joint_config_selector(
-    joint_configs: list,
+    joint_configs: list[list[float]],
     selected_config_idx: int,
     is_ghost_object: bool,
     ik_loading: bool,
@@ -137,18 +141,28 @@ def build_joint_config_selector(
     subs_out: list,
     row_height: int = 44,
     editable: bool = True,
+    kinematic_configurations: (
+        list[wb_models.KinematicConfiguration | None] | None
+    ) = None,
 ) -> None:
+    kinematic_configurations = padded_kinematic_configurations(
+        kinematic_configurations, len(joint_configs)
+    )
     with ui.VStack(height=row_height):
         ui.Spacer()
         with ui.HStack(height=0, spacing=4):
             if not editable:
                 _build_joint_config_label(
-                    joint_configs, selected_config_idx, ik_loading
+                    joint_configs,
+                    kinematic_configurations,
+                    selected_config_idx,
+                    ik_loading,
                 )
             elif is_ghost_object:
                 _build_ghost_config_selector(
                     prim_path,
                     joint_configs,
+                    kinematic_configurations,
                     selected_config_idx,
                     on_config_changed,
                     widgets_out,
@@ -173,8 +187,8 @@ def build_joint_config_selector(
                 )
             else:
                 config_labels = [
-                    f"{i + 1} {joint_config_signs(cfg, None)}"
-                    for i, cfg in enumerate(joint_configs)
+                    solution_label(index, joint_configs, kinematic_configurations)
+                    for index in range(len(joint_configs))
                 ]
                 clamped_idx = max(0, min(selected_config_idx, len(config_labels) - 1))
                 combo = ui.ComboBox(
@@ -194,7 +208,8 @@ def build_joint_config_selector(
 
 
 def _build_joint_config_label(
-    joint_configs: list,
+    joint_configs: list[list[float]],
+    kinematic_configurations: list[wb_models.KinematicConfiguration | None],
     selected_config_idx: int,
     ik_loading: bool,
 ) -> None:
@@ -202,9 +217,11 @@ def _build_joint_config_label(
     if ik_loading:
         text, tooltip = "...", ""
     elif joint_configs and 0 <= selected_config_idx < len(joint_configs):
-        cfg = joint_configs[selected_config_idx]
-        text = f"{selected_config_idx + 1} {joint_config_signs(cfg)}"
-        tooltip = ", ".join(f"{v:.3f}" for v in cfg)
+        joint_config = joint_configs[selected_config_idx]
+        text = solution_label(
+            selected_config_idx, joint_configs, kinematic_configurations
+        )
+        tooltip = ", ".join(f"{v:.3f}" for v in joint_config)
     else:
         text, tooltip = "-", ""
     # No popup at all when there is nothing to show (an empty build_tooltip
@@ -226,7 +243,8 @@ def _build_joint_config_label(
 
 def _build_ghost_config_selector(
     prim_path: str,
-    joint_configs: list,
+    joint_configs: list[list[float]],
+    kinematic_configurations: list[wb_models.KinematicConfiguration | None],
     selected_config_idx: int,
     on_config_changed: Callable[[int], None] | None,
     widgets_out: list,
@@ -246,6 +264,7 @@ def _build_ghost_config_selector(
     selector = JointConfigSelector(
         ghost_object_prim=prim,
         initial_joint_configs=joint_configs,
+        initial_kinematic_configurations=kinematic_configurations,
         joint_config_changed_fn=on_config_changed,
         write_to_prim=False,
         selected_index=selected_config_idx if joint_configs else None,

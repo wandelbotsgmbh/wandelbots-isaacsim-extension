@@ -147,8 +147,11 @@ async def connect_to_nats(
         )
 
         connection = await nats.connect(**connect_kwargs)
+        connected_url = connection.connected_url
         carb.log_verbose(
-            f"Connected to NATS at {connection.connected_url.netloc} (context: {context_name})"
+            f"Connected to NATS at "
+            f"{connected_url.netloc if connected_url else nats_url} "
+            f"(context: {context_name})"
         )
         return connection
 

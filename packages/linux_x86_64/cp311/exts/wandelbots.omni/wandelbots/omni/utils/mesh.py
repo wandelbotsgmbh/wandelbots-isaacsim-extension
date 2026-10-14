@@ -1,7 +1,9 @@
 import asyncio
+import contextlib
 import os
 import tempfile
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import carb
@@ -24,11 +26,20 @@ Edge = tuple[Vertex, Vertex]
 Triangle = tuple[Vertex, Vertex, Vertex]
 Face = list[Vertex]
 
-# Each worker subprocess spawns its own CoACD process pool sized to nearly
-# all cores (see watertight_mesh._decompose_concave_shells), so two builds
-# running at once oversubscribe the CPU and are both slower than queued -
-# this serializes every ghost mesh build (preview and refine alike) across
-# the whole extension, one worker subprocess at a time.
+# customData key holding the unique token of the build that owns a ghost
+# mesh prim. Written by GhostMeshCache.start_build and read back here before
+# every write: ghost paths are reused, so a build has to tell its own target
+# from a later ghost standing at the same path. Lives in this module because
+# ghost_mesh_cache imports mesh, not the other way round.
+GHOST_MESH_BUILD_TOKEN_KEY = "wandelbots:ghostMeshBuildToken"
+
+# A refinement worker runs CoACD on nearly all cores (see
+# watertight_mesh._decompose_concave_shells), so two refinements at once
+# oversubscribe the CPU and are both slower than queued - this serializes
+# the refinements across the whole extension, one worker at a time. The
+# hull-only preview takes about a second and does not queue: a refinement
+# of a large tool runs for the better part of an hour, and a ghost created
+# meanwhile would have no body at all until it finished.
 _mesh_build_slot = asyncio.Semaphore(1)
 
 
@@ -50,7 +61,8 @@ async def _build_watertight_in_subprocess(
         output_path = str(Path(exchange_dir) / "output.npz")
         watertight_mesh.write_submeshes(input_path, submeshes, decompose=decompose)
 
-        async with _mesh_build_slot:
+        build_slot = _mesh_build_slot if decompose else contextlib.nullcontext()
+        async with build_slot:
             process = await asyncio.create_subprocess_exec(
                 get_kit_python_executable(),
                 # -P: do not prepend the script dir to sys.path - this package
@@ -78,7 +90,16 @@ async def _build_watertight_in_subprocess(
                 }
                 | {"WANDELBOTS_MESH_WORKER_DEPS": dependency_path},
             )
-            _, stderr = await process.communicate()
+            try:
+                _, stderr = await process.communicate()
+            except asyncio.CancelledError:
+                # The ghost this build was for is gone. Left alone, the
+                # worker keeps the CPU and the slot until its CoACD run ends,
+                # which can take the better part of an hour.
+                with contextlib.suppress(ProcessLookupError):
+                    process.kill()
+                await process.wait()
+                raise
 
         if process.returncode != 0:
             raise RuntimeError(
@@ -94,7 +115,9 @@ async def _build_watertight_in_subprocess(
 
 class MeshUtils:
     @staticmethod
-    def iter_source_meshes(source_prim: Usd.Prim):
+    def iter_source_meshes(
+        source_prim: Usd.Prim,
+    ) -> Iterator[tuple[Usd.Prim, Vt.Vec3fArray, Vt.IntArray, Vt.IntArray]]:
         """Yield (prim, points, indices, counts) for every UsdGeom.Mesh with
         valid geometry under source_prim.
 
@@ -160,6 +183,7 @@ class MeshUtils:
     def fill_ghost_mesh_progressively(
         source_prim: Usd.Prim,
         target_path: str,
+        build_token: str,
         mesh_offset_transform: Gf.Matrix4d = Gf.Matrix4d().SetIdentity(),
     ) -> asyncio.Task:
         """Fill the mesh prim at target_path in two background passes.
@@ -171,28 +195,54 @@ class MeshUtils:
         computed from the same frame's world transforms - so the baked
         result is immune to the robot moving while the builds run.
 
+        build_token is the caller's claim on target_path, stamped on the prim
+        under GHOST_MESH_BUILD_TOKEN_KEY; the build stops as soon as the prim
+        stops carrying it.
+
         The returned task resolves to the refined UsdGeom.Mesh, or None when
-        the scene changed, the preview fell back to the verbatim merge, or
+        the target was lost, the preview fell back to the verbatim merge, or
         the refinement failed (the preview then stays).
         """
         submeshes = MeshUtils._collect_triangulated_submeshes(
             source_prim, mesh_offset_transform
         )
-        return run_coroutine(
+        refinement_task: asyncio.Task = run_coroutine(
             MeshUtils._fill_ghost_mesh(
-                source_prim, target_path, mesh_offset_transform, submeshes
+                source_prim, target_path, build_token, mesh_offset_transform, submeshes
             )
         )
+        return refinement_task
 
     @staticmethod
     async def _fill_ghost_mesh(
         source_prim: Usd.Prim,
         target_path: str,
+        build_token: str,
         mesh_offset_transform: Gf.Matrix4d,
         submeshes: list[SubMesh],
     ) -> UsdGeom.Mesh | None:
         stage = source_prim.GetStage()
+
+        def owns_target() -> bool:
+            """Whether target_path still holds the prim this build was started
+            for.
+
+            Existence is not enough: a deleted ghost frees its path and the
+            next ghost is handed the same one, with a token of its own. Every
+            write below is preceded by this check, with no await in between.
+            """
+            if stage.expired:
+                return False
+            target_prim = stage.GetPrimAtPath(target_path)
+            if not target_prim:
+                return False
+            token = target_prim.GetCustomDataByKey(GHOST_MESH_BUILD_TOKEN_KEY)
+            return bool(token == build_token)
+
         if not submeshes:
+            if not owns_target():
+                carb.log_verbose(f"{target_path} is no longer ours; aborting.")
+                return None
             carb.log_warn(
                 f"No mesh geometry found under {source_prim.GetPath()}; "
                 f"filling {target_path} with the verbatim merge."
@@ -202,9 +252,6 @@ class MeshUtils:
 
         source_vertex_count = sum(len(vertices) for vertices, _ in submeshes)
 
-        def scene_changed() -> bool:
-            return stage.expired or not stage.GetPrimAtPath(target_path)
-
         # Preview pass: hulls only, so the ghost has a body within seconds.
         started = time.monotonic()
         try:
@@ -212,8 +259,10 @@ class MeshUtils:
         except Exception as error:  # includes worker startup failures
             carb.log_warn(f"Ghost mesh preview for {target_path} failed: {error}")
             preview = None
-        if scene_changed():
-            carb.log_verbose(f"Scene changed while building {target_path}; aborting.")
+        if not owns_target():
+            carb.log_verbose(
+                f"{target_path} is no longer ours after the preview; aborting."
+            )
             return None
         if preview is None:
             if source_prim:
@@ -238,8 +287,10 @@ class MeshUtils:
                 f"keeping the preview mesh."
             )
             return None
-        if scene_changed():
-            carb.log_verbose(f"Scene changed while refining {target_path}; aborting.")
+        if not owns_target():
+            carb.log_verbose(
+                f"{target_path} is no longer ours after the refinement; aborting."
+            )
             return None
         if refined is None:
             carb.log_warn(
@@ -288,11 +339,14 @@ class MeshUtils:
         all_indices = []
         all_face_vertex_counts = []
 
-        def children_of(prim: Usd.Prim):
+        def children_of(prim: Usd.Prim) -> list[Usd.Prim]:
             # Instance proxies, because GetChildren stops at an instance and the
             # meshes of an instanced tool live in its prototype. Without this an
             # instanced tool merges to an empty mesh.
-            return prim.GetFilteredChildren(Usd.TraverseInstanceProxies())
+            children: list[Usd.Prim] = prim.GetFilteredChildren(
+                Usd.TraverseInstanceProxies()
+            )
+            return children
 
         def collect_mesh_data(prim: Usd.Prim, vertex_offset: int) -> int:
             """Recursively collect mesh data and return updated vertex offset"""
@@ -456,7 +510,23 @@ class MeshUtils:
         # Reshape flat list to triangles: [v0, v1, v2, v3, ...] -> [(v0,v1,v2), (v3,v4,v5), ...]
         # Array shape: (num_vertices,) -> (num_triangles, 3 vertices, 3 coords)
         arr = np.array(vertices, dtype=np.float64).reshape(-1, 3, 3)
-        return [tuple(tuple(v) for v in tri) for tri in arr]
+        return [
+            ((a[0], a[1], a[2]), (b[0], b[1], b[2]), (c[0], c[1], c[2]))
+            for a, b, c in arr
+        ]
+
+    @staticmethod
+    def _triangle_edges(triangle: Triangle) -> list[Edge]:
+        """The triangle's three edges, each with its two vertices in sorted
+        order so the same edge seen from two adjacent triangles is one key."""
+        return [
+            (a, b) if a <= b else (b, a)
+            for a, b in (
+                (triangle[0], triangle[1]),
+                (triangle[1], triangle[2]),
+                (triangle[2], triangle[0]),
+            )
+        ]
 
     @staticmethod
     def _calculate_triangle_normals(
@@ -490,12 +560,7 @@ class MeshUtils:
         """Build mapping from edges to triangle indices that share them."""
         edge_to_triangles: dict[Edge, list[int]] = {}
         for tri_idx, tri in enumerate(triangles):
-            edges = [
-                tuple(sorted([tri[0], tri[1]])),
-                tuple(sorted([tri[1], tri[2]])),
-                tuple(sorted([tri[2], tri[0]])),
-            ]
-            for edge in edges:
+            for edge in MeshUtils._triangle_edges(tri):
                 if edge not in edge_to_triangles:
                     edge_to_triangles[edge] = []
                 edge_to_triangles[edge].append(tri_idx)
@@ -527,14 +592,7 @@ class MeshUtils:
                 current_normal = triangle_normals[current_idx]
                 current_tri = triangles[current_idx]
 
-                # Check all edges of current triangle
-                edges = [
-                    tuple(sorted([current_tri[0], current_tri[1]])),
-                    tuple(sorted([current_tri[1], current_tri[2]])),
-                    tuple(sorted([current_tri[2], current_tri[0]])),
-                ]
-
-                for edge in edges:
+                for edge in MeshUtils._triangle_edges(current_tri):
                     # Find triangles sharing this edge
                     for neighbor_idx in edge_to_triangles[edge]:
                         if neighbor_idx == current_idx or neighbor_idx in used:
@@ -587,14 +645,7 @@ class MeshUtils:
         for tri_idx in group:
             tri = triangles[tri_idx]
 
-            # Create edges
-            edges = [
-                tuple(sorted([tri[0], tri[1]])),
-                tuple(sorted([tri[1], tri[2]])),
-                tuple(sorted([tri[2], tri[0]])),
-            ]
-
-            for edge in edges:
+            for edge in MeshUtils._triangle_edges(tri):
                 edge_count[edge] = edge_count.get(edge, 0) + 1
 
         # Boundary edges are those that appear only once

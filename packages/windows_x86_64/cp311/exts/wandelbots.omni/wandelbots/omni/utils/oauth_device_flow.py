@@ -3,7 +3,7 @@
 import aiohttp
 import asyncio
 import carb
-from typing import Optional
+from typing import Any, Optional, cast
 from abc import ABC, abstractmethod
 
 
@@ -34,7 +34,7 @@ class DeviceCodeAuth(ABC):
         self.client_id = client_id
         self.scope = scope
 
-    async def request_device_code(self) -> dict[str, any]:
+    async def request_device_code(self) -> dict[str, Any]:
         """
         Request device code from the authorization server.
 
@@ -54,7 +54,7 @@ class DeviceCodeAuth(ABC):
                     carb.log_error(f"Device code request failed: {error_text}")
                     response.raise_for_status()
 
-                return await response.json()
+                return cast(dict[str, Any], await response.json())
 
     @abstractmethod
     async def _build_device_code_request(self) -> dict[str, str]:
@@ -91,7 +91,8 @@ class DeviceCodeAuth(ABC):
                     headers={"Content-Type": "application/x-www-form-urlencoded"},
                 ) as response:
                     if response.status == 200:
-                        return await response.json()
+                        token_response: dict[str, str] = await response.json()
+                        return token_response
 
                     error_data = await response.json()
                     error = error_data.get("error")
@@ -131,7 +132,8 @@ class DeviceCodeAuth(ABC):
                     carb.log_error(f"Token refresh failed: {error_text}")
                     response.raise_for_status()
 
-                return await response.json()
+                refreshed_token: dict[str, str] = await response.json()
+                return refreshed_token
 
 
 class EntraIDAuth(DeviceCodeAuth):

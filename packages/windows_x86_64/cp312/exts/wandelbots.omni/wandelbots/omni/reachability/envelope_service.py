@@ -36,7 +36,7 @@ from wandelbots.omni.reachability.ik_probe import (
     encode_ik_request,
 )
 from wandelbots.omni.utils.math import pose_to_matrix
-from wandelbots.omni.utils.kinematics import base_pose_to_world
+from wandelbots.omni.utils.kinematics import base_pose_to_world, mounting_matrix
 
 # Mid-range + base-joint-rotation seeds, mirroring utils/kinematics.py: the NOVA
 # IK solver is local + single-seed, so we union a few seeds per batch.
@@ -95,7 +95,9 @@ class IkRequestFailed(RuntimeError):
     """
 
 
-def auto_joint_limits(operation_limits) -> list | None:
+def auto_joint_limits(
+    operation_limits: wb_v2_models.OperationLimits | None,
+) -> list | None:
     """Per-joint position limits for automatic mode, or None.
 
     The same set ``fetch_joint_configs_for_pose`` solves the placed pose
@@ -130,7 +132,7 @@ def _sphere_directions(n: int) -> np.ndarray:
     i = np.arange(n, dtype=np.float64) + 0.5
     phi = np.arccos(1.0 - 2.0 * i / n)
     theta = np.pi * (1.0 + 5.0**0.5) * i
-    dirs = np.stack(
+    dirs: np.ndarray = np.stack(
         [np.sin(phi) * np.cos(theta), np.sin(phi) * np.sin(theta), np.cos(phi)],
         axis=1,
     )
@@ -208,7 +210,7 @@ class EnvelopeService:
     async def prepare(
         self,
         motion_group_prim: Usd.Prim,
-        tcp_name=None,
+        tcp_name: str | None = None,
         mounting_override: wb_v2_models.Pose | None = None,
     ) -> EnvelopeContext | None:
         """Fetch the description + build the DH chain / TCP / IK client.
@@ -265,12 +267,21 @@ class EnvelopeService:
 
         available_tcps = list(desc.tcps.keys()) if desc.tcps else []
         nova_tcp_offset = None
+        tcp_offset_values: list[float] | None = None
         tcp_offset_mm = None
         active_tcp = None
         if tcp_name and desc.tcps and tcp_name in desc.tcps:
-            nova_tcp_offset = desc.tcps[tcp_name].pose
-            active_tcp = tcp_name
-            carb.log_info(f"Envelope: using description TCP '{tcp_name}'")
+            tcp_pose = desc.tcps[tcp_name].pose
+            if tcp_pose.position is None or tcp_pose.orientation is None:
+                carb.log_warn(
+                    f"Envelope: TCP '{tcp_name}' has an incomplete pose, "
+                    f"using the flange instead"
+                )
+            else:
+                nova_tcp_offset = tcp_pose
+                tcp_offset_values = [*tcp_pose.position, *tcp_pose.orientation]
+                active_tcp = tcp_name
+                carb.log_info(f"Envelope: using description TCP '{tcp_name}'")
         # NOVA's chain is [DH end] -> flange_offset -> [flange] -> tcp_offset,
         # so the local FK sweep must prepend flange_offset to the TCP matrix
         # or a rotated flange with a translated TCP misplaces every sample.
@@ -280,10 +291,8 @@ class EnvelopeService:
             if flange_offset is not None
             else None
         )
-        if nova_tcp_offset is not None:
-            tcp_offset_mm = pose_to_matrix(
-                [*nova_tcp_offset.position, *nova_tcp_offset.orientation]
-            )
+        if tcp_offset_values is not None:
+            tcp_offset_mm = pose_to_matrix(tcp_offset_values)
             if flange_mm is not None:
                 tcp_offset_mm = flange_mm @ tcp_offset_mm
             tcp_offset_mm = tcp_offset_mm.astype(np.float32)
@@ -427,7 +436,7 @@ class EnvelopeService:
     async def find_nearest_reachable(
         self,
         ctx: EnvelopeContext,
-        position_mm,
+        position_mm: list[float],
         orientation_rotvec: list[float],
         max_radius_mm: float = 500.0,
         min_radius_mm: float = _SNAP_MIN_RADIUS_MM,
@@ -479,7 +488,8 @@ class EnvelopeService:
                         continue
                     if shell_idx == 0:
                         carb.log_info("Envelope snap: the pose itself is reachable")
-                        return pts[i]
+                        reachable_point: np.ndarray = pts[i]
+                        return reachable_point
                     hit_radius = float(radii[shell_idx - 1])
                     inner = float(radii[shell_idx - 2]) if shell_idx >= 2 else 0.0
                     point, radius = await self._refine_snap_radius(
@@ -509,7 +519,7 @@ class EnvelopeService:
     async def first_reachable_point(
         self,
         ctx: EnvelopeContext,
-        points_mm,
+        points_mm: np.ndarray,
         orientation_rotvec: list[float],
         seeds: int = 2,
     ) -> np.ndarray | None:
@@ -543,7 +553,7 @@ class EnvelopeService:
 
     @staticmethod
     def _in_nova_frame(
-        ctx: EnvelopeContext, points, orientation_rotvec: list[float]
+        ctx: EnvelopeContext, points: np.ndarray, orientation_rotvec: list[float]
     ) -> tuple[np.ndarray, list[float]]:
         """Base-frame *points* at one orientation, moved into NOVA's frame.
 
@@ -554,9 +564,7 @@ class EnvelopeService:
         orientation = [float(v) for v in orientation_rotvec]
         if ctx.mounting is None:
             return positions, orientation
-        mount = pose_to_matrix(
-            list(ctx.mounting.position) + list(ctx.mounting.orientation)
-        )
+        mount = mounting_matrix(ctx.mounting)
         positions = positions @ mount[:3, :3].T + mount[:3, 3]
         orientation = base_pose_to_world([0.0, 0.0, 0.0, *orientation], ctx.mounting)
         return positions, orientation[3:]
@@ -567,7 +575,7 @@ class EnvelopeService:
         p0: np.ndarray,
         direction: np.ndarray,
         orientation_rotvec: list[float],
-        seed_vec,
+        seed_vec: list[float],
         inner_mm: float,
         outer_mm: float,
         steps: int,
@@ -613,7 +621,7 @@ class EnvelopeService:
         return None if margins is None else np.isfinite(margins)
 
     @staticmethod
-    def _request_fields(ctx: EnvelopeContext, seed_vec) -> dict:
+    def _request_fields(ctx: EnvelopeContext, seed_vec: list[float]) -> dict:
         return wb_v2_models.InverseKinematicsRequest(
             motion_group_model=ctx.model_name,
             tcp_poses=[],
@@ -623,7 +631,7 @@ class EnvelopeService:
             reference_joint_position=seed_vec,
         ).to_dict()
 
-    async def _request_ik(self, ctx, body: str) -> np.ndarray | None:
+    async def _request_ik(self, ctx: EnvelopeContext, body: str) -> np.ndarray | None:
         try:
             return await asyncio.wait_for(
                 ctx.inverse_kinematics.joint_margins(
@@ -650,7 +658,7 @@ class EnvelopeService:
         return out[: max(1, seeds)]
 
     @staticmethod
-    async def _close_client(api_client) -> None:
+    async def _close_client(api_client: wb_v2.ApiClient) -> None:
         try:
             close = getattr(api_client, "close", None)
             if close is not None:
@@ -669,7 +677,7 @@ class EnvelopeService:
                 if run:
                     import omni.kit.async_engine as ae
 
-                    ae.run_coroutine(ctx._api_client.close())
+                    ae.run_coroutine(run())
             except Exception:
                 pass
             ctx._api_client = None

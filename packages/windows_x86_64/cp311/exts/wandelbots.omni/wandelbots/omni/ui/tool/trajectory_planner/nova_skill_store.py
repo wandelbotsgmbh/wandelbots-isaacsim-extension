@@ -25,7 +25,7 @@ from wandelbots.omni.ui.tool.trajectory_planner.trajectory_planner_store import 
 )
 
 
-def _config_from_payload(raw: bytes) -> TrajectoryPlannerConfig | None:
+def _config_from_payload(raw: bytes | bytearray) -> TrajectoryPlannerConfig | None:
     """Parse a stored config payload into a TrajectoryPlannerConfig.
 
     The payload is the JSON ``{"version": ..., "config": {...}}`` written by
@@ -43,7 +43,7 @@ def _config_from_payload(raw: bytes) -> TrajectoryPlannerConfig | None:
 # otherwise it reconstructs a reduced-fidelity config from the exported skill.
 
 
-async def list_nova_plan_names(api_client, cell: str) -> list[str]:
+async def list_nova_plan_names(api_client: wb_v2.ApiClient, cell: str) -> list[str]:
     """Return the names of all exported plans (``trajectory-plan/*``), sorted.
 
     ``api_client`` is an open ``wandelbots_api_client.v2.ApiClient`` (the caller
@@ -63,7 +63,7 @@ async def list_nova_plan_names(api_client, cell: str) -> list[str]:
 
 
 async def load_nova_plan(
-    api_client, cell: str, name: str
+    api_client: wb_v2.ApiClient, cell: str, name: str
 ) -> tuple[dict | None, TrajectoryPlannerConfig | None]:
     """Fetch an exported plan and its companion config (either may be None).
 
@@ -105,7 +105,7 @@ def _representative_setup(skill_dict: dict) -> dict | None:
     return None
 
 
-def _representative_request(skill_dict: dict) -> dict | None:
+def _representative_request(skill_dict: dict | None) -> dict | None:
     """A representative PlanTrajectoryRequest dict (for start_joint_position)."""
     if not isinstance(skill_dict, dict):
         return None
@@ -139,7 +139,7 @@ def exported_skill_joint_count(skill_dict: dict) -> int | None:
     return None
 
 
-def _all_target_commands(skill_dict: dict) -> list:
+def _all_target_commands(skill_dict: dict | None) -> list:
     """Motion-command dicts aligned to the target poses (poses[1:]).
 
     Empty for collision-free skills (different request shape) or unknown formats.
@@ -187,7 +187,9 @@ def _parse_command(cmd: dict) -> tuple[list[float] | None, list[float] | None]:
     return tcp_pose, joint
 
 
-def extract_pose_rows(skill_dict: dict | None, config) -> list[dict]:
+def extract_pose_rows(
+    skill_dict: dict | None, config: TrajectoryPlannerConfig | None
+) -> list[dict]:
     """Per-pose info for the import preview.
 
     Returns dicts with ``prim_path``, ``tcp_pose`` (6 floats or None),
@@ -269,9 +271,9 @@ def config_from_exported_skill(skill_dict: dict) -> TrajectoryPlannerConfig:
         "motion_group_prim_path"
     )
     pose_paths = [
-        p.get("prim_path")
+        prim_path
         for p in (metadata.get("poses") or [])
-        if isinstance(p, dict) and p.get("prim_path")
+        if isinstance(p, dict) and (prim_path := p.get("prim_path"))
     ]
     poses = [PoseConfig(prim_path=path) for path in pose_paths]
 

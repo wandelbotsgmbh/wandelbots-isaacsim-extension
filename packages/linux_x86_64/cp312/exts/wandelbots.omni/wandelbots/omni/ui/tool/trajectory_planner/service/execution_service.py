@@ -55,7 +55,8 @@ class _CompletionState:
 
     last_location: float | None = None
     paused: bool = False
-    execution_recv_task: asyncio.Task | None = field(default=None, repr=False)
+    # Always live: it is restarted after every receive, never cleared.
+    execution_recv_task: asyncio.Task = field(repr=False, kw_only=True)
     state_recv_task: asyncio.Task | None = field(default=None, repr=False)
 
 
@@ -96,7 +97,7 @@ class ExecutionService:
             )
             poses = []
             for tcp_pose in response.tcp_poses:
-                position = tcp_pose.position
+                position = tcp_pose.position if tcp_pose.position else [0, 0, 0]
                 orientation = (
                     tcp_pose.orientation if tcp_pose.orientation else [0, 0, 0]
                 )
@@ -213,6 +214,10 @@ class ExecutionService:
                 raise RuntimeError(f"Failed to plan move-to-start: {error}")
 
             move_trajectory = wb_v2_models.JointTrajectory.from_dict(data["response"])
+            if move_trajectory is None:
+                raise RuntimeError(
+                    f"Move-to-start response held no joint trajectory: {data}"
+                )
             carb.log_info(
                 f"Move to start planned: {len(move_trajectory.joint_positions)} waypoints"
             )
@@ -409,8 +414,8 @@ class ExecutionService:
 
     async def _await_completion(
         self,
-        execution_ws,
-        state_stream_ws,
+        execution_ws: websockets.ClientConnection,
+        state_stream_ws: websockets.ClientConnection,
         timeout: float,
         total_location: float,
         callbacks: ExecutionCallbacks,
@@ -471,7 +476,8 @@ class ExecutionService:
                     if lifecycle.stop_event and lifecycle.stop_event.is_set():
                         raise asyncio.CancelledError("Execution stopped while paused")
                     if lifecycle.resume_event and lifecycle.resume_event.is_set():
-                        lifecycle.pause_event.clear()
+                        if lifecycle.pause_event:
+                            lifecycle.pause_event.clear()
                         lifecycle.resume_event.clear()
                         completion.paused = False
                         deadline += time.perf_counter() - pause_started_at
@@ -584,7 +590,7 @@ class ExecutionService:
 
     async def _send_pause_and_restart_recv(
         self,
-        execution_ws,
+        execution_ws: websockets.ClientConnection,
         execution_recv_task: asyncio.Task,
         pause_message: str,
     ) -> asyncio.Task:
@@ -613,7 +619,7 @@ class ExecutionService:
         websocket_kwargs: dict,
         initialize_message: str,
         stop_event: asyncio.Event | None,
-    ):
+    ) -> websockets.ClientConnection:
         """Connect, send InitializeMovementRequest, retry on control-claim failures."""
         delay = _INIT_RETRY_DELAY
         last_error: Exception | None = None
@@ -640,7 +646,8 @@ class ExecutionService:
                 )
                 await asyncio.sleep(delay)
                 delay *= 2
-        raise last_error  # pragma: no cover
+        # Unreachable: every attempt either returns or raises.
+        raise last_error or RuntimeError("InitializeMovement was never attempted")
 
     @staticmethod
     def _check_ws_response(response: dict, step_name: str) -> None:
@@ -663,11 +670,13 @@ class ExecutionService:
                     raise RuntimeError(f"{step_name} failed: {result['message']}")
 
     @staticmethod
-    async def _recv_ws_response(websocket, step_name: str) -> dict:
+    async def _recv_ws_response(
+        websocket: websockets.ClientConnection, step_name: str
+    ) -> dict:
         """Read websocket messages until we get a response with 'result' or 'error'."""
         while True:
             raw = await asyncio.wait_for(websocket.recv(), timeout=30.0)
-            response = json.loads(raw)
+            response: dict = json.loads(raw)
             carb.log_info(f"Execute {step_name} ws message: {response}")
             if "result" in response or "error" in response:
                 ExecutionService._check_ws_response(response, step_name)
@@ -694,16 +703,24 @@ def _parse_state_message(
     except (KeyError, ValueError, TypeError, json.JSONDecodeError):
         return False, None
 
+    if state is None:
+        return False, None
+
     end_of_trajectory = False
     location: float | None = None
 
-    if state.execute and state.execute.details:
-        trajectory_details = state.execute.details.actual_instance
+    details = state.execute.details if state.execute else None
+    trajectory_details = details.actual_instance if details else None
+    if trajectory_details is not None:
         if hasattr(trajectory_details, "location"):
             location = trajectory_details.location
         if hasattr(trajectory_details, "state") and trajectory_details.state:
             traj_state = trajectory_details.state.actual_instance
-            if hasattr(traj_state, "kind") and traj_state.kind == "END_OF_TRAJECTORY":
+            if (
+                traj_state is not None
+                and hasattr(traj_state, "kind")
+                and traj_state.kind == "END_OF_TRAJECTORY"
+            ):
                 end_of_trajectory = True
 
     if callbacks.on_joint_position and state.joint_position:

@@ -3,6 +3,7 @@ import os
 import time
 from dataclasses import dataclass, field
 from collections.abc import MutableMapping
+from typing import cast
 import carb
 from wandelbots.omni.instances.models import NOVACustomInstance
 
@@ -77,6 +78,7 @@ class InMemoryDatabase(MutableMapping):
             current_node = current_node[part]
         del current_node[parts[-1]]
 
+    @staticmethod
     def _is_dict_empty_or_none(value: dict) -> bool:
         return not value
 
@@ -112,7 +114,7 @@ class InstanceStore(BaseStore):
     def __init__(self):
         super().__init__(file_name="instances.json")
 
-    def store_instance(self, instance: NOVACustomInstance):
+    def store_instance(self, instance: NOVACustomInstance) -> None:
         if not isinstance(instance, NOVACustomInstance):
             raise TypeError("Expected instance to be of type NOVACustomInstance")
         if not instance.host:
@@ -123,7 +125,7 @@ class InstanceStore(BaseStore):
         )
         self.save_data()
 
-    def remove_instance(self, instance_id: str):
+    def remove_instance(self, instance_id: str) -> None:
         """
         Remove an instance by its ID.
 
@@ -192,7 +194,7 @@ class CredentialStore:
         token_json = self._settings.get(f"{path}/data")
         if token_json:
             try:
-                return json.loads(token_json)
+                return cast(dict, json.loads(token_json))
             except json.JSONDecodeError:
                 carb.log_error(
                     f"Failed to decode token data for auth config {auth_config_id}"
@@ -200,12 +202,14 @@ class CredentialStore:
                 return {}
         return {}
 
-    def _set_token_data(self, auth_config_id: str, data: dict):
+    def _set_token_data(self, auth_config_id: str, data: dict) -> None:
         """Set token data dict for an auth config."""
         path = self._get_config_path(auth_config_id)
         self._settings.set(f"{path}/data", json.dumps(data))
 
-    def store_token(self, auth_config_id: str, token: str, expires_in: int = None):
+    def store_token(
+        self, auth_config_id: str, token: str, expires_in: int | None = None
+    ) -> None:
         """Store access token for an auth config."""
         if not auth_config_id or not token:
             raise ValueError("Auth name and token must be provided.")
@@ -221,7 +225,7 @@ class CredentialStore:
         self._set_token_data(auth_config_id, data)
         carb.log_verbose(f"Stored access token for auth config: {auth_config_id}")
 
-    def store_refresh_token(self, auth_config_id: str, refresh_token: str):
+    def store_refresh_token(self, auth_config_id: str, refresh_token: str) -> None:
         """Store refresh token for an auth config."""
         if not auth_config_id or not refresh_token:
             raise ValueError("Auth name and refresh token must be provided.")
@@ -231,7 +235,7 @@ class CredentialStore:
         self._set_token_data(auth_config_id, data)
         carb.log_verbose(f"Stored refresh token for auth config: {auth_config_id}")
 
-    def get_token(self, auth_config_id: str) -> str:
+    def get_token(self, auth_config_id: str) -> str | None:
         """Get access token for an auth config."""
         if not auth_config_id:
             raise ValueError("Auth name must be provided.")
@@ -245,7 +249,7 @@ class CredentialStore:
 
         return data.get("access_token")
 
-    def get_refresh_token(self, auth_config_id: str) -> str:
+    def get_refresh_token(self, auth_config_id: str) -> str | None:
         """Get refresh token for an auth config."""
         if not auth_config_id:
             raise ValueError("Auth name must be provided.")
@@ -273,7 +277,7 @@ class CredentialStore:
         # Consider expired if current time + buffer >= expiration time
         return (time.time() + grace_period_in_seconds) >= expires_at
 
-    def remove_token(self, auth_config_id: str):
+    def remove_token(self, auth_config_id: str) -> None:
         """Remove all tokens for an auth config."""
         if not auth_config_id:
             raise ValueError("Auth name must be provided.")

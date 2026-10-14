@@ -4,7 +4,7 @@ import urllib.parse
 import uuid
 import weakref
 from enum import Enum
-from typing import Callable, Optional
+from typing import Callable, Optional, TypeAlias
 
 import carb
 import wandelbots_api_client.v2 as wb
@@ -40,14 +40,14 @@ def get_io_value(io_value: wb_models.IOValue) -> IOValue | None:
 
 
 class Subscription:
-    Id = str
+    Id: TypeAlias = uuid.UUID
 
     def __init__(
         self,
         ios: list[str],
         unsubscribe: Callable[[Id], None],
         on_change: OnChangeCallback,
-        get_value: Callable[[str], IOValue],
+        get_value: Callable[[str], IOValue | None],
         on_init: Optional[OnInitCallback] = None,
     ):
         self._ios = ios
@@ -82,13 +82,13 @@ class ControllerIOStreamService:
         self.cell = cell
         self.controller = controller
 
-        self.subscriptions: weakref.WeakKeyDictionary[Subscription.Id, Subscription] = (
-            weakref.WeakValueDictionary()
-        )
+        self.subscriptions: weakref.WeakValueDictionary[
+            Subscription.Id, Subscription
+        ] = weakref.WeakValueDictionary()
         self._subscription_lock = asyncio.Lock()
 
         self.io_cache: dict[str, IOValue] = {}
-        self.io_stream = None
+        self.io_stream: ReconnectingWebsocket | None = None
         self._io_stream_lock = asyncio.Lock()
         self.api_configuration = api_configuration
         if self.api_configuration.version != "v2":
@@ -117,19 +117,30 @@ class ControllerIOStreamService:
 
         async with self._subscription_lock:
 
-            def unsubscribe(id: Subscription.Id, weak_self=weakref.ref(self)):
+            def unsubscribe(
+                id: Subscription.Id,
+                weak_self: Callable[[], ControllerIOStreamService | None] = weakref.ref(
+                    self
+                ),
+            ) -> None:
                 weak_self_instance = weak_self()
                 if weak_self_instance is None:
                     return
                 weak_self_instance._unsubscribe_callback(id)
 
-            def get_io_value(io: str, weak_self=weakref.ref(self)) -> IOValue:
+            def get_io_value(
+                io: str,
+                weak_self: Callable[[], ControllerIOStreamService | None] = weakref.ref(
+                    self
+                ),
+            ) -> IOValue | None:
                 weak_self_instance = weak_self()
                 if weak_self_instance is None:
                     raise ValueError("IOStreamService has been deleted")
-                return asyncio.get_event_loop().run_until_complete(
+                value: IOValue | None = asyncio.get_event_loop().run_until_complete(
                     weak_self_instance.get_io_value(io)
                 )
+                return value
 
             subscription = Subscription(
                 ios=io_ids,
@@ -171,14 +182,14 @@ class ControllerIOStreamService:
             )
             return [io_description.io for io_description in io_descriptions]
 
-    def _unsubscribe_callback(self, subscription_id: Subscription.Id):
+    def _unsubscribe_callback(self, subscription_id: Subscription.Id) -> None:
         loop = asyncio.get_event_loop()
         if loop.is_running():
             loop.create_task(self._unsubscribe(subscription_id))
         else:
             loop.run_until_complete(self._unsubscribe(subscription_id))
 
-    async def _unsubscribe(self, subscription_id: Subscription.Id):
+    async def _unsubscribe(self, subscription_id: Subscription.Id) -> None:
         carb.log_verbose(f"{self.id} Unsubscribe {subscription_id}")
         async with self._subscription_lock:
             stream_running = self.io_stream is not None
@@ -190,7 +201,7 @@ class ControllerIOStreamService:
             if stream_running and len(self._cached_io_subscriptions.keys()) > 0:
                 await self.start_stream()
 
-    def _remove_subscription(self, subscription_id: Subscription.Id):
+    def _remove_subscription(self, subscription_id: Subscription.Id) -> None:
         # Subscriptions usually remove themselves on deletion but we might be faster than GC so we clean up fast before rebuilding the cache
         if subscription_id not in self.subscriptions:
             carb.log_verbose(
@@ -201,7 +212,7 @@ class ControllerIOStreamService:
             del self.subscriptions[subscription_id]
         self._rebuild_subscription_cache()
 
-    def _add_subscription(self, subscription: Subscription):
+    def _add_subscription(self, subscription: Subscription) -> None:
         if subscription.id in self.subscriptions:
             carb.log_error(
                 f"{self.id} Subscription {subscription.id} already exists in ControllerIOStreamService"
@@ -216,7 +227,7 @@ class ControllerIOStreamService:
         await self.stop_stream()
         await self.start_stream()
 
-    def _update_value(self, io: str, value: IOValue):
+    def _update_value(self, io: str, value: IOValue) -> None:
         if io not in self.io_cache:
             return
 
@@ -229,17 +240,22 @@ class ControllerIOStreamService:
             carb.log_verbose(f"{subscription.id} {io}={value}")
             subscription.on_change(io, value)
 
-    async def _receive_io_state(self, io_result_data: str):
+    async def _receive_io_state(self, io_result_data: str) -> None:
         try:
             result_response = json.loads(io_result_data)
             io_response = wb_models.StreamIOValuesResponse.from_dict(
                 result_response["result"]
             )
+            if io_response is None:
+                raise ValueError(f"{self.id} io_state is not a StreamIOValuesResponse")
             async with self._io_stream_lock:
                 for io_data in io_response.io_values:
-                    self._update_value(
-                        io=io_data.actual_instance.io, value=get_io_value(io_data)
-                    )
+                    value_instance = io_data.actual_instance
+                    value = get_io_value(io_data)
+                    # get_io_value already logged why it could not read the value.
+                    if value_instance is None or value is None:
+                        continue
+                    self._update_value(io=value_instance.io, value=value)
         except Exception as ex:
             carb.log_error(f"{self.id} Failed to read io_state. error={ex}")
 
@@ -265,15 +281,16 @@ class ControllerIOStreamService:
                         self.api_configuration
                     ) as api_client:
                         io_api = wb.ControllerInputsOutputsApi(api_client)
-                        self.io_cache[io] = get_io_value(
+                        io_value = get_io_value(
                             (
                                 await io_api.list_io_values(
                                     self.cell, self.controller, ios=[io]
                                 )
                             )[0]
                         )
-                    if self.io_cache[io] is None:
+                    if io_value is None:
                         raise ValueError(f"Value for {io} not supported")
+                    self.io_cache[io] = io_value
                     watched_ios.append(io)
                 except wb.exceptions.NotFoundException:
                     carb.log_warn(f"{self.id} IO {io} not found, will not be watched")
@@ -293,9 +310,13 @@ class ControllerIOStreamService:
                 subscription = self.subscriptions[subscription_id]
                 if not subscription.on_init:
                     continue
-                initial_subscription_values = dict(
-                    [(io, self.io_cache.get(io, None)) for io in subscription.ios]
-                )
+                # An IO that could not be read is left out rather than reported
+                # as a None value.
+                initial_subscription_values = {
+                    io: self.io_cache[io]
+                    for io in subscription.ios
+                    if io in self.io_cache
+                }
                 subscription.on_init(initial_subscription_values)
 
             carb.log_verbose(f"{self.id} Connecting")
@@ -340,8 +361,8 @@ class IOStreamService:
     """
 
     def __init__(self):
-        # Mapping of (cell, controller) :: controller streamer
-        self.controller_services: dict[(str, str), ControllerIOStreamService] = {}
+        # Mapping of controller key :: controller streamer
+        self.controller_services: dict[str, ControllerIOStreamService] = {}
         self._controller_services_lock = asyncio.Lock()
         self.started_all_streams = False
 
@@ -412,8 +433,8 @@ class IOStreamService:
         controller: str,
         io: str,
         value: IOValue,
-    ):
-        io_value: wb_models.IOValue = None
+    ) -> None:
+        io_value: wb_models.IOValue | None = None
 
         if isinstance(value, bool):
             io_value = wb_models.IOValue(
@@ -427,6 +448,8 @@ class IOStreamService:
             io_value = wb_models.IOValue(
                 wb_models.IOFloatValue(io=io, value=value, value_type="float")
             )
+        if io_value is None:
+            raise ValueError(f"Unsupported IO value type {type(value)} for {io}")
         carb.log_verbose(f"{cell}/{controller} Set IO  {io_value.actual_instance}")
 
         async with get_api_client_from_config(api_configuration) as api_client:
@@ -456,6 +479,7 @@ class IOStreamService:
             )
         return self.controller_services[controller_key]
 
+    @staticmethod
     def _controller_key(
         api_configuration: ApiConfiguration,
         cell: str,

@@ -119,6 +119,9 @@ class NOVAInstanceListUIBuilder(BaseUIBuilder):
         )
 
     def build_ui(self):
+        if self._window is None:
+            raise ValueError("build_ui needs the window setup() creates.")
+
         self._load_instances_data()
 
         # A flat ``background_color`` on the frame would cascade down and override
@@ -391,6 +394,15 @@ class NOVAInstanceListUIBuilder(BaseUIBuilder):
         # touching the surrounding window layout.
         if self._assigned_container is None:
             return
+
+        def build_header(
+            section: CollapsibleSection,
+            ws: weakref.ref[NOVAInstanceListUIBuilder] = weakref.ref(self),
+        ) -> None:
+            builder = ws()
+            if builder is not None:
+                builder._build_cloud_instances_header()
+
         self._assigned_container.clear()
         with self._assigned_container:
             section = CollapsibleSection(
@@ -399,9 +411,7 @@ class NOVAInstanceListUIBuilder(BaseUIBuilder):
                 header_color=NOVAColor.LAYER_BASE,
                 header_hover_color=NOVAColor.SURFACE_OVERLAY,
                 title_color=NOVAColor.TEXT_PRIMARY_CONTRAST,
-                build_header_fn=lambda sec, ws=weakref.ref(self): (
-                    ws()._build_cloud_instances_header() if ws() else None
-                ),
+                build_header_fn=build_header,
             )
             with section.body:
                 # spacing=0: the narrow divider owns its own symmetric 10px gaps
@@ -432,6 +442,8 @@ class NOVAInstanceListUIBuilder(BaseUIBuilder):
             self._display_cloud_instances()
 
     def _display_custom_instances(self):
+        if self._custom_instances_container is None:
+            return
         self._custom_instances_container.clear()
         with self._custom_instances_container:
             self._custom_instances_group = CustomInstances(
@@ -444,6 +456,8 @@ class NOVAInstanceListUIBuilder(BaseUIBuilder):
             )
 
     def _display_cloud_instances(self):
+        if self._cloud_instances_container is None:
+            return
         self._cloud_instances_container.clear()
         with self._cloud_instances_container:
             for container in self._cloud_instances.values():
@@ -564,7 +578,7 @@ class NOVAInstanceListUIBuilder(BaseUIBuilder):
                     instances.append(cloud_inst)
         return instances
 
-    def _on_sign_in(self, auth_config_id: str):
+    def _on_sign_in(self, auth_config_id: str) -> None:
         if auth_config_id not in self._cloud_instances:
             carb.log_error(
                 f"Auth config {auth_config_id} not found in cloud instances containers."
@@ -576,7 +590,7 @@ class NOVAInstanceListUIBuilder(BaseUIBuilder):
         # blocking portal request on the UI thread).
         self._start_cloud_load()
 
-    def _on_sign_out(self, auth_config_id: str = None):
+    def _on_sign_out(self, auth_config_id: str) -> None:
         def on_complete():
             defer_call(self._display_header)
             defer_call(self._refresh_data)
@@ -708,14 +722,20 @@ class NOVAInstanceListUIBuilder(BaseUIBuilder):
         self._on_connection_changed()
 
     def _get_auth_config_name(self, auth_config_id: str) -> str:
-        auth_configs = get_auth_configs()
-        return auth_configs.get(auth_config_id).name
+        auth_config = get_auth_configs().get(auth_config_id)
+        if auth_config is None:
+            raise ValueError(f"No auth config named {auth_config_id}.")
+        return auth_config.name
 
     def _on_host_submitted(self, model):
         self._on_add_custom_instance()
 
     def _on_add_custom_instance(self):
-        text_input = self._host_input.model.get_value_as_string().strip()
+        host_input = self._host_input
+        # The field only exists while the add-instance section shows it.
+        if host_input is None:
+            return
+        text_input = host_input.model.get_value_as_string().strip()
 
         try:
             host_address = self._instances_service.validate_host(text_input)
@@ -731,7 +751,7 @@ class NOVAInstanceListUIBuilder(BaseUIBuilder):
         try:
             custom_instance = NOVACustomInstance(host=host_address, name=host_address)
             self._instances_service.add_custom_instance(custom_instance)
-            self._host_input.model.set_value("")
+            host_input.model.set_value("")
             self._host_error_message = ""
             defer_call(self._refresh_data)
         except Exception as e:
@@ -739,7 +759,7 @@ class NOVAInstanceListUIBuilder(BaseUIBuilder):
             self._host_error_message = f"Failed to add custom instance: {e}"
             self._display_add_instance()
 
-    def _on_remove_custom_instance(self, instance: NOVACustomInstance):
+    def _on_remove_custom_instance(self, instance: NOVACustomInstance) -> None:
         carb.log_info(f"Removing instance: {instance.display_name}")
 
         def on_complete():

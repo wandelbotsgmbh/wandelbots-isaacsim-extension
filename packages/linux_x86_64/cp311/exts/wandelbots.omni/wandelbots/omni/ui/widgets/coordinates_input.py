@@ -26,7 +26,7 @@ class CoordinatesInput:
     def __init__(
         self,
         fields: list[CoordinateInputFieldModel],
-        height=LABEL_HEIGHT + 6,
+        height: int = LABEL_HEIGHT + 6,
         readonly: bool = False,
         gray_when_readonly: bool = False,
     ):

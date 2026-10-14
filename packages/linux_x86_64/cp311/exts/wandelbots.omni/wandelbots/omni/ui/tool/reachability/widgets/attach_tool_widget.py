@@ -97,13 +97,19 @@ class AttachToolWidget:
     # -- attach flow -----------------------------------------------------
 
     def _on_attach_clicked(self) -> None:
-        def _on_apply(filename: str, path: str, ws=weakref.proxy(self)) -> None:
-            ws._file_picker.hide()
+        def _on_apply(
+            filename: str, path: str, ws: AttachToolWidget = weakref.proxy(self)
+        ) -> None:
+            if ws._file_picker is not None:
+                ws._file_picker.hide()
             usd_path = join_location(path, filename) if path else filename
             run_coroutine(ws._attach_tool_async(usd_path))
 
-        def _on_cancel(filename: str, path: str, ws=weakref.proxy(self)) -> None:
-            ws._file_picker.hide()
+        def _on_cancel(
+            filename: str, path: str, ws: AttachToolWidget = weakref.proxy(self)
+        ) -> None:
+            if ws._file_picker is not None:
+                ws._file_picker.hide()
 
         self._file_picker = FilePickerDialog(
             "Select Tool USD",
@@ -249,7 +255,7 @@ class AttachToolWidget:
             if self._tool_usd_path is None:
                 self._build_none_ui()
             else:
-                self._build_attached_ui()
+                self._build_attached_ui(self._tool_usd_path)
         self._rebuild_tcp_row()
 
     def _build_none_ui(self) -> None:
@@ -262,8 +268,8 @@ class AttachToolWidget:
                 style={"margin": 0},
             )
 
-    def _build_attached_ui(self) -> None:
-        display_name = self._tool_usd_path.rsplit("/", 1)[-1]
+    def _build_attached_ui(self, tool_usd_path: str) -> None:
+        display_name = tool_usd_path.rsplit("/", 1)[-1]
         triangle_count = (
             len(self._tool_mesh_vertices) // 3 if self._tool_mesh_vertices else 0
         )
@@ -280,7 +286,7 @@ class AttachToolWidget:
                     height=24,
                     alignment=ui.Alignment.CENTER,
                     width=ui.Fraction(1),
-                    tooltip_fn=lambda p=self._tool_usd_path: build_tooltip(p),
+                    tooltip_fn=lambda p=tool_usd_path: build_tooltip(p),
                     style={"font_size": FONT_SIZE_LG, **TOOLTIP_RESET},
                 )
                 ui.Button(

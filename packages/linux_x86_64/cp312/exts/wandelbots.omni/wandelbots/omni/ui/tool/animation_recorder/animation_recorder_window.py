@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Callable
 
 import carb
+import carb.events
 import carb.settings
 import omni
 import omni.client
@@ -103,7 +104,9 @@ class AnimationRecorderWindow:
                         ui.Spacer(height=8)
                     ui.Spacer(width=8)
 
-    def _build_record_options_section(self, saved_paths: list[str] | None = None):
+    def _build_record_options_section(
+        self, saved_paths: list[str] | None = None
+    ) -> None:
         with ui.HStack(height=30, spacing=12):
             ui.Label(
                 "Record Options",
@@ -130,11 +133,20 @@ class AnimationRecorderWindow:
             )
             self._prim_path_list = None
             if self._stage:
+
+                def _on_prim_paths_changed(
+                    _paths: list[str],
+                    weak_self: Callable[
+                        [], AnimationRecorderWindow | None
+                    ] = weakref.ref(self),
+                ) -> None:
+                    window = weak_self()
+                    if window is not None:
+                        window._rebuild_record_controls()
+
                 self._prim_path_list = PrimPathList(
                     stage=self._stage,
-                    on_changed_fn=lambda _paths, _ws=weakref.ref(self): (
-                        _ws()._rebuild_record_controls() if _ws() else None
-                    ),
+                    on_changed_fn=_on_prim_paths_changed,
                     target_name="Prim",
                     target_plural_name="Prims",
                 )
@@ -342,15 +354,25 @@ class AnimationRecorderWindow:
             )
 
     def _open_folder_picker(self) -> None:
-        def _on_apply(filename: str, path: str, ws=weakref.proxy(self)) -> None:
-            ws._file_picker.hide()
+        def _on_apply(
+            filename: str,
+            path: str,
+            ws: AnimationRecorderWindow = weakref.proxy(self),
+        ) -> None:
+            if ws._file_picker is not None:
+                ws._file_picker.hide()
             if path and "://" in path:
                 ws._record_folder_model.set_value(path.rstrip("/"))
             elif path:
                 ws._record_folder_model.set_value(path)
 
-        def _on_cancel(filename: str, path: str, ws=weakref.proxy(self)) -> None:
-            ws._file_picker.hide()
+        def _on_cancel(
+            filename: str,
+            path: str,
+            ws: AnimationRecorderWindow = weakref.proxy(self),
+        ) -> None:
+            if ws._file_picker is not None:
+                ws._file_picker.hide()
 
         stage_dir = _get_stage_directory()
         default_dir = self._record_folder_model.as_string or stage_dir
@@ -454,15 +476,25 @@ class AnimationRecorderWindow:
         self._deferred_build_ui()
 
     def _open_recording_file_picker(self) -> None:
-        def _on_apply(filename: str, path: str, ws=weakref.proxy(self)) -> None:
-            ws._recording_file_picker.hide()
+        def _on_apply(
+            filename: str,
+            path: str,
+            ws: AnimationRecorderWindow = weakref.proxy(self),
+        ) -> None:
+            if ws._recording_file_picker is not None:
+                ws._recording_file_picker.hide()
             file_url = _join_url(path.rstrip("/"), filename) if path else filename
             ws._recording_file_model.set_value(file_url)
             ws._recording_file_valid = True
             ws._rebuild_playback_controls()
 
-        def _on_cancel(filename: str, path: str, ws=weakref.proxy(self)) -> None:
-            ws._recording_file_picker.hide()
+        def _on_cancel(
+            filename: str,
+            path: str,
+            ws: AnimationRecorderWindow = weakref.proxy(self),
+        ) -> None:
+            if ws._recording_file_picker is not None:
+                ws._recording_file_picker.hide()
 
         current = self._recording_file_model.as_string
         if current:
@@ -487,15 +519,25 @@ class AnimationRecorderWindow:
         self._recording_file_picker.show(default_dir)
 
     def _open_main_stage_file_picker(self) -> None:
-        def _on_apply(filename: str, path: str, ws=weakref.proxy(self)) -> None:
-            ws._main_stage_file_picker.hide()
+        def _on_apply(
+            filename: str,
+            path: str,
+            ws: AnimationRecorderWindow = weakref.proxy(self),
+        ) -> None:
+            if ws._main_stage_file_picker is not None:
+                ws._main_stage_file_picker.hide()
             file_url = _join_url(path.rstrip("/"), filename) if path else filename
             ws._main_stage_model.set_value(file_url)
             ws._main_stage_valid = True
             ws._rebuild_playback_controls()
 
-        def _on_cancel(filename: str, path: str, ws=weakref.proxy(self)) -> None:
-            ws._main_stage_file_picker.hide()
+        def _on_cancel(
+            filename: str,
+            path: str,
+            ws: AnimationRecorderWindow = weakref.proxy(self),
+        ) -> None:
+            if ws._main_stage_file_picker is not None:
+                ws._main_stage_file_picker.hide()
 
         current = self._main_stage_model.as_string
         if current:
@@ -605,7 +647,7 @@ class AnimationRecorderWindow:
         await omni.kit.app.get_app().next_update_async()
         omni.usd.get_context().open_stage(playback_url)
 
-    def _on_stage_event(self, event) -> None:
+    def _on_stage_event(self, event: carb.events.IEvent) -> None:
         if event.type == int(omni.usd.StageEventType.OPENED):
             self._stage = omni.usd.get_context().get_stage()
             self._on_stage_changed()
@@ -671,8 +713,8 @@ class AnimationRecorderWindow:
 
 @dataclass
 class AnimationRecorderWindowSubscription:
-    animation_recorder_window: AnimationRecorderWindow = None
-    menu_subscriptions: list = None
+    animation_recorder_window: AnimationRecorderWindow | None = None
+    menu_subscriptions: list | None = None
 
     def __del__(self):
         if self.animation_recorder_window:
@@ -696,8 +738,9 @@ def register_animation_recorder_window():
         toolbar: Callable[[], AnimationRecorderWindow | None] = weakref.ref(
             animation_recorder_window
         ),
-    ):
-        return toolbar().window.visible if toolbar() else False
+    ) -> bool:
+        current_window = toolbar()
+        return current_window.window.visible if current_window else False
 
     ext_id = EXTENSION_ID
     name = "Animation Recorder"
@@ -797,4 +840,5 @@ async def _find_latest_recording_nucleus(
     if not matches:
         return None
     matches.sort(key=lambda e: e.modified_time, reverse=True)
-    return folder.rstrip("/") + "/" + matches[0].relative_path
+    latest_relative_path: str = matches[0].relative_path
+    return folder.rstrip("/") + "/" + latest_relative_path

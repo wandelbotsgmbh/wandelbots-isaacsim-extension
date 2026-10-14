@@ -28,10 +28,12 @@ class ColliderModel(ui.AbstractItemModel):
             return self._filtered
         return []
 
-    def get_item_value_model_count(self, item=None) -> int:
+    def get_item_value_model_count(self, item: ColliderItem | None = None) -> int:
         return 5
 
-    def get_item_value_model(self, item=None, column_id: int = 0):
+    def get_item_value_model(
+        self, item: ColliderItem | None = None, column_id: int = 0
+    ) -> ui.SimpleStringModel:
         if item is None:
             return ui.SimpleStringModel("")
         if column_id == 0:
@@ -79,7 +81,7 @@ class ColliderModel(ui.AbstractItemModel):
         "PhysxSphereFillCollisionAPI",
     )
 
-    def remove_item(self, item: ColliderItem):
+    def remove_item(self, item: ColliderItem) -> None:
         """Remove the collision APIs from the prim and drop it from the list.
 
         The PhysX companions go too. Only CollisionAPI makes a prim a collider,
@@ -130,7 +132,7 @@ class ColliderModel(ui.AbstractItemModel):
         ]
         self._item_changed(None)
 
-    def toggle_item_enabled(self, item: ColliderItem):
+    def toggle_item_enabled(self, item: ColliderItem) -> None:
         """Toggle the collision enabled state on the prim."""
         stage = omni.usd.get_context().get_stage()
         if not stage:
@@ -144,7 +146,7 @@ class ColliderModel(ui.AbstractItemModel):
         item.enabled = new_state
         self._item_changed(None)
 
-    def set_item_enabled(self, item: ColliderItem, enabled: bool):
+    def set_item_enabled(self, item: ColliderItem, enabled: bool) -> None:
         """Set the collision enabled state on the prim to a specific value."""
         if item.enabled == enabled:
             return
@@ -158,7 +160,7 @@ class ColliderModel(ui.AbstractItemModel):
         collision_api.GetCollisionEnabledAttr().Set(enabled)
         item.enabled = enabled
 
-    def change_collider_type(self, item: ColliderItem, new_type: str):
+    def change_collider_type(self, item: ColliderItem, new_type: str) -> None:
         """Change the physics:approximation on a mesh prim."""
         if item.is_native_shape:
             return
@@ -182,7 +184,7 @@ class ColliderModel(ui.AbstractItemModel):
     # Sorting
     # ------------------------------------------------------------------
 
-    def sort_by_name(self, ascending: bool = True):
+    def sort_by_name(self, ascending: bool = True) -> None:
         """Sort items alphabetically by prim name."""
         self._items.sort(
             key=lambda item: (item.prim_path.rsplit("/", 1)[-1]).lower(),
@@ -190,7 +192,7 @@ class ColliderModel(ui.AbstractItemModel):
         )
         self._apply_filter()
 
-    def sort_by_type(self, ascending: bool = True):
+    def sort_by_type(self, ascending: bool = True) -> None:
         """Sort items by collider type."""
         self._items.sort(
             key=lambda item: item.collider_type.lower(),
@@ -198,7 +200,7 @@ class ColliderModel(ui.AbstractItemModel):
         )
         self._apply_filter()
 
-    def sort_by_vertices(self, ascending: bool = True):
+    def sort_by_vertices(self, ascending: bool = True) -> None:
         """Sort items by vertex info (numeric extraction)."""
 
         def _vert_key(item):
@@ -230,13 +232,13 @@ class ColliderModel(ui.AbstractItemModel):
 
     @staticmethod
     def _get_collider_type(prim: Usd.Prim) -> str:
-        prim_type = prim.GetTypeName()
+        prim_type: str = prim.GetTypeName()
         if prim_type in ("Sphere", "Cube", "Cylinder", "Capsule", "Cone", "Plane"):
             return prim_type.lower()
 
         approx_attr = prim.GetAttribute("physics:approximation")
         if approx_attr and approx_attr.HasValue():
-            approx = approx_attr.Get(Usd.TimeCode.Default())
+            approx: str | None = approx_attr.Get(Usd.TimeCode.Default())
             if approx:
                 return approx
         return "mesh"

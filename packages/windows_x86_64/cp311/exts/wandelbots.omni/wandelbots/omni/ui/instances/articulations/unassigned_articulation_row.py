@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import weakref
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 import omni.kit.notification_manager as nm
 import omni.ui as ui
@@ -19,6 +19,7 @@ from wandelbots.omni.instances.models import (
 from wandelbots.omni.instances.stage_discovery import model_name_from_prim
 from wandelbots.omni.ui.colors import NOVAColor
 from wandelbots.omni.ui.manufacturers import manufacturers_from_controller_types
+from wandelbots.omni.ui.utils import weak_cb
 from wandelbots.omni.ui.widgets.collapsible_section import CollapsibleSection
 from wandelbots.omni.ui.widgets.form_row import labeled_row
 from wandelbots.omni.ui.widgets.progress_status_bar import ProgressStatusBar
@@ -64,8 +65,8 @@ class UnassignedArticulationRow(ui.VStack):
         instances_service: NOVAInstancesService,
         on_expand: Optional[Callable[["UnassignedArticulationRow"], None]] = None,
         on_created: Optional[Callable[[], None]] = None,
-        **kwargs,
-    ):
+        **kwargs: Any,
+    ) -> None:
         kwargs.setdefault("height", 0)
         super().__init__(**kwargs)
 
@@ -165,7 +166,7 @@ class UnassignedArticulationRow(ui.VStack):
         return self._section.collapsed if self._section else True
 
     @collapsed.setter
-    def collapsed(self, value: bool):
+    def collapsed(self, value: bool) -> None:
         if self._section:
             self._section.collapsed = value
 
@@ -174,6 +175,9 @@ class UnassignedArticulationRow(ui.VStack):
         self._cancel_ui_tasks()
 
     def _build(self):
+        def build_leading(section: CollapsibleSection) -> None:
+            self._build_type_icon()
+
         with self:
             self._section = CollapsibleSection(
                 title=self._model_name,
@@ -181,10 +185,8 @@ class UnassignedArticulationRow(ui.VStack):
                 subtitle=self._prim_path,
                 collapsed=True,
                 title_color=NOVAColor.TEXT_PRIMARY_CONTRAST,
-                build_leading_fn=lambda sec, _self=self: _self._build_type_icon(),
-                on_collapsed_changed=lambda collapsed, _self=self: (
-                    _self._on_collapsed_changed(collapsed)
-                ),
+                build_leading_fn=build_leading,
+                on_collapsed_changed=weak_cb(self, "_on_collapsed_changed"),
             )
             with self._section.body:
                 self._build_body()
@@ -346,17 +348,22 @@ class UnassignedArticulationRow(ui.VStack):
             if self._selected_pair_idx == 1:
                 self._build_form()
                 return
+            instance = self._instance
+            if instance is None:
+                # The controller picker only offers pairs once an instance is
+                # selected, so a pair index without one cannot be reached.
+                return
             controller, mg = self._available_pairs[self._selected_pair_idx - 2]
             self._mg_widget = MotionGroupWidget(
                 instances_service=self._instances_service,
-                instance=self._instance,
+                instance=instance,
                 controller=controller,
                 motion_group=mg,
                 fixed_prim_path=self._prim_path,
                 on_connection_changed=self._on_created,
             )
 
-    def _on_collapsed_changed(self, collapsed: bool):
+    def _on_collapsed_changed(self, collapsed: bool) -> None:
         # Cells and configs are fetched when an instance is picked (see
         # _on_instance_changed), not on expand, since there is no target instance
         # until the user selects one.
@@ -498,7 +505,11 @@ class UnassignedArticulationRow(ui.VStack):
                 )
 
     async def _fetch_cells(self):
-        self._cells = await fetch_cells(self._instance)
+        instance = self._instance
+        # Only started once an instance is selected (see _on_instance_changed).
+        if instance is None:
+            return
+        self._cells = await fetch_cells(instance)
         self._rebuild_cell_row()
 
     def _manufacturer_options(self) -> dict[str, str]:
@@ -531,16 +542,18 @@ class UnassignedArticulationRow(ui.VStack):
         isn't mapped to a configuration, or because the connected NOVA
         instance predates this endpoint entirely.
         """
+        instance = self._instance
+        # Only started once an instance is selected (see _on_instance_changed).
+        if instance is None:
+            return
         self._auto_resolve_pending = True
-        config = await fetch_configuration_for_motion_group(
-            self._instance, self._model_name
-        )
+        config = await fetch_configuration_for_motion_group(instance, self._model_name)
         self._auto_resolve_pending = False
         self._auto_resolve_attempted = True
         if config:
             self._auto_resolved_config = config
         else:
-            self._all_types = await fetch_robot_configurations(self._instance)
+            self._all_types = await fetch_robot_configurations(instance)
         self._rebuild_config_frame()
 
     def _rebuild_config_frame(self):
@@ -695,13 +708,20 @@ class UnassignedArticulationRow(ui.VStack):
         if self._mounting_checkbox_model:
             self._mounting_in_nova = self._mounting_checkbox_model.as_bool
 
-        self._form_stack.visible = False
-        self._progress_container.visible = True
+        self._show_progress(True)
         self._progress.show(0.0)
         self._progress.set_hint("Creating controller...")
         self._create_task = run_coroutine(self._do_create())
 
-    def _on_progress(self, value: float, text: str):
+    def _show_progress(self, show: bool) -> None:
+        # Both stacks only exist while the create form is built, so a row that
+        # shows an existing controller instead has neither.
+        if self._form_stack is not None:
+            self._form_stack.visible = not show
+        if self._progress_container is not None:
+            self._progress_container.visible = show
+
+    def _on_progress(self, value: float, text: str) -> None:
         self._progress.update(value)
         if text:
             self._progress.set_hint(text)
@@ -711,11 +731,13 @@ class UnassignedArticulationRow(ui.VStack):
         created = False
         try:
             configuration = self._selected_configuration()
-            if configuration is not None:
+            # _on_confirm refuses to start without a selected instance.
+            instance = self._instance
+            if configuration is not None and instance is not None:
                 manufacturer_str, robot_configuration = configuration
                 created = await create_and_connect_virtual_controller(
                     instances_service=self._instances_service,
-                    instance=self._instance,
+                    instance=instance,
                     prim=self._prim,
                     cell=self._cells[self._selected_cell_idx],
                     controller_name=self._controller_name,
@@ -726,8 +748,7 @@ class UnassignedArticulationRow(ui.VStack):
                 )
         finally:
             push_ui_busy_changed(False)
-            self._form_stack.visible = True
-            self._progress_container.visible = False
+            self._show_progress(False)
             self._progress.hide()
         if created and self._on_created:
             self._on_created()

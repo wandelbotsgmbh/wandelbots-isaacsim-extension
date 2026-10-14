@@ -35,9 +35,10 @@ def sample_joint_space(chain: DHChain, num_samples: int, seed: int = 0) -> np.nd
     rng = np.random.default_rng(seed)
     lo = chain.lower[None, :]
     hi = chain.upper[None, :]
-    return (lo + (hi - lo) * rng.random((num_samples, chain.num_joints))).astype(
-        np.float32
-    )
+    samples: np.ndarray = (
+        lo + (hi - lo) * rng.random((num_samples, chain.num_joints))
+    ).astype(np.float32)
+    return samples
 
 
 # --------------------------------------------------------------------------- #
@@ -56,7 +57,7 @@ if WARP_AVAILABLE:
         q: wp.array2d(dtype=wp.float32),
         tcp: wp.mat44,
         out_pos: wp.array2d(dtype=wp.float32),
-    ):
+    ) -> None:
         tid = wp.tid()
         t = wp.identity(n=4, dtype=wp.float32)
         for j in range(n_joints):
@@ -122,7 +123,8 @@ def _fk_numpy(chain: DHChain, q: np.ndarray, tcp: np.ndarray) -> np.ndarray:
         tj[:, 3, 3] = 1.0
         acc = acc @ tj
     acc = acc @ tcp[None, :, :]
-    return acc[:, :3, 3]
+    positions: np.ndarray = acc[:, :3, 3]
+    return positions
 
 
 def fk_sweep_positions(
@@ -178,7 +180,7 @@ def _cuda_device() -> bool:
     if not WARP_AVAILABLE:
         return False
     try:
-        return wp.get_device().is_cuda
+        return bool(wp.get_device().is_cuda)
     except Exception:
         return False
 

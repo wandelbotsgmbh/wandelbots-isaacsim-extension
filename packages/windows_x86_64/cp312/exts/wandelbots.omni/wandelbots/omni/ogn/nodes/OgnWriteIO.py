@@ -26,19 +26,20 @@ timeline = omni.timeline.get_timeline_interface()
 
 class OgnWriteIOState:
     def __init__(self):
-        self.robot_prim = None
-        self.robot_config: MotionGroupConfiguration = None
-        self.io_id = None
-        self.io_value_type = None
+        self.robot_prim: usdrt.Sdf.Path | None = None
+        self.robot_config: MotionGroupConfiguration | None = None
+        self.io_id: str | None = None
+        self.io_value_type: IOValueType | None = None
 
-    def set_metadata(self, robot_prim: list[usdrt.Sdf.Path], io_id: str):
+    def set_metadata(self, robot_prim: list[usdrt.Sdf.Path], io_id: str) -> None:
         if len(robot_prim) == 0:
             raise ValueError("Robot prim is not set")
         if io_id is None:
             raise ValueError("IO is None")
         self.io_id = io_id
         self.robot_prim = robot_prim[0]
-        self.robot_config = get_motion_group_service().get_motion_group_configuration(
+        motion_group_service = get_motion_group_service()
+        self.robot_config = motion_group_service.get_motion_group_configuration(
             self.robot_prim.pathString
         )
         if self.robot_config is None:
@@ -77,15 +78,18 @@ class OgnWriteIOState:
 
 def get_input_value(db: OgnWriteIODatabase, value_type: IOValueType) -> IOValue:
     if value_type == IOValueType.BOOL:
-        return db.inputs.value_bool
+        value_bool: bool = db.inputs.value_bool
+        return value_bool
     if value_type == IOValueType.INTEGER:
-        return db.inputs.value_int
+        value_int: int = db.inputs.value_int
+        return value_int
     if value_type == IOValueType.FLOAT:
-        return db.inputs.value_float
+        value_float: float = db.inputs.value_float
+        return value_float
     raise ValueError(f"{value_type} io value type is not supported")
 
 
-def set_output_value(db: OgnWriteIODatabase, value: IOValue):
+def set_output_value(db: OgnWriteIODatabase, value: IOValue) -> None:
     if isinstance(value, bool):
         db.outputs.value_bool = value
         return
@@ -115,7 +119,7 @@ class OgnWriteIO:
 
         if not timeline.is_playing():
             state.reset()
-            return
+            return False
 
         if len(db.inputs.robot) == 0:
             db.log_error("Robot root prim not defined")
@@ -126,17 +130,22 @@ class OgnWriteIO:
                 state.set_metadata(db.inputs.robot, db.inputs.io_id)
 
             if not get_interface().get_execution_enabled("inputs:exec_in"):
-                return
+                return False
 
             if not state.enabled:
-                return
+                return False
 
-            if state.io_value_type is None:
-                return
+            # set_metadata fills all three in before it enables the motion group.
+            if (
+                state.io_value_type is None
+                or state.io_id is None
+                or state.robot_config is None
+            ):
+                return False
 
             input_value = get_input_value(db, state.io_value_type)
             if input_value is None:
-                return
+                return False
 
             # Fire-and-forget: awaiting the HTTP round trip here blocked the
             # render/sim thread every graph tick. The outputs are set from

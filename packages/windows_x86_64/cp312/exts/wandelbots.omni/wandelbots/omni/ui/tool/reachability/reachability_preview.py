@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Optional
+from typing import Any, Optional
 
 import carb
 import omni.ui as ui
@@ -16,6 +16,7 @@ from omni.kit.viewport.utility import get_active_viewport_window
 from omni.kit.viewport.window import ViewportWindow
 from pxr import Tf, Usd
 
+from wandelbots.omni.core.collision.utils import collider_pose_values
 from wandelbots.omni.instances.models import NOVAInstance
 from wandelbots.omni.instances.instances_api import get_instances_api
 from wandelbots.omni.manipulators.motion_group import (
@@ -48,8 +49,8 @@ class _ToolMeshManipulator(sc.Manipulator):
         transform: sc.Transform,
         vertices: list[tuple[float, float, float]],
         color: list[float],
-        **kwargs,
-    ):
+        **kwargs: Any,
+    ) -> None:
         super().__init__(**kwargs)
         self._transform = transform
         self._vertices = vertices
@@ -150,9 +151,7 @@ class ReachabilityPreview:
                     kinematic_model, "kinematic_chain_offset", None
                 )
 
-                collision_model: list[
-                    dict[str, wb_v2_models.Collider]
-                ] = await asyncio.wait_for(
+                collision_model = await asyncio.wait_for(
                     models_api.get_motion_group_collision_model(
                         motion_group_model=model_name
                     ),
@@ -185,14 +184,17 @@ class ReachabilityPreview:
     def _build_meshes(
         self,
         result: ReachabilityResult,
-        dh_parameters,
-        collision_model,
+        dh_parameters: list[wb_v2_models.DHParameter],
+        collision_model: list[dict[str, wb_v2_models.Collider]],
         mounting_pose: Optional[list[float]],
         color: list[float] | None = None,
-        kinematic_chain_offset=None,
+        kinematic_chain_offset: wb_v2_models.Pose | None = None,
     ) -> None:
         """Build the scene meshes from cached model data."""
         if not self._scene_view:
+            return
+        joint_solutions = result.joint_solutions
+        if not joint_solutions:
             return
 
         try:
@@ -226,7 +228,7 @@ class ReachabilityPreview:
 
             self._meshes_per_pose = []
             with self._scene_view.scene:
-                for pose_index, joint_values in enumerate(result.joint_solutions):
+                for pose_index, joint_values in enumerate(joint_solutions):
                     pose_meshes = self._build_single_pose_meshes(
                         joint_values,
                         dh_parameters,
@@ -243,7 +245,7 @@ class ReachabilityPreview:
             total = sum(len(p) for p in self._meshes_per_pose)
             carb.log_info(
                 f"Reachability preview: {total} meshes for "
-                f"'{result.model_name}' at {len(result.joint_solutions)} poses"
+                f"'{result.model_name}' at {len(joint_solutions)} poses"
             )
 
         except Exception as exc:
@@ -253,14 +255,14 @@ class ReachabilityPreview:
     def _build_single_pose_meshes(
         self,
         joint_values: list[float],
-        dh_parameters,
-        collision_model,
-        base_transform,
+        dh_parameters: list[wb_v2_models.DHParameter],
+        collision_model: list[dict[str, wb_v2_models.Collider]],
+        base_transform: sc.Matrix44,
         stage_units: float,
         unit_factor: float,
         mesh_color: list[float],
         tool_mesh_vertices: Optional[list[tuple[float, float, float]]] = None,
-        kinematic_chain_offset=None,
+        kinematic_chain_offset: wb_v2_models.Pose | None = None,
     ) -> list[ManipulatorMesh]:
         """Build and return meshes for one pose. Must be called within a scene context."""
         if not joint_values:
@@ -279,11 +281,7 @@ class ReachabilityPreview:
             if link_index >= len(fk_chain):
                 break
             for _collider_id, collider in link.items():
-                mesh_pose = list(collider.pose.position) + list(
-                    collider.pose.orientation
-                    if collider.pose.orientation
-                    else [0, 0, 0]
-                )
+                mesh_pose = collider_pose_values(collider)
                 local_transform = nova_pose_to_scene_matrix(
                     mesh_pose, stage_units
                 ) * sc.Matrix44.get_scale_matrix(unit_factor, unit_factor, unit_factor)
@@ -431,7 +429,10 @@ class ReachabilityPreview:
             config = get_motion_group_configuration_from_prim(motion_group_prim)
             if config is None:
                 return None
-            return config.motion_stream_configuration.get_api_client()
+            prim_api_client: wb_v2.ApiClient = (
+                config.motion_stream_configuration.get_api_client()
+            )
+            return prim_api_client
         except (pydantic.ValidationError, Tf.ErrorException) as exc:
             carb.log_warn(f"Failed to create API client from prim: {exc}")
             return None

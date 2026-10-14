@@ -83,9 +83,11 @@ class SchemaExtensionUI:
         self._stage_menu_subscription = None
         self._add_menu_items = []
         self._frame_widget = PropertyGroupFrameWidget(id="wb_schema_nova_schema_widget")
-        self._robot_spawn_window = RobotSpawnWindow()
-        self._cell_spawn_window = CellSpawnWindow()
-        self._convert_pose_window = ConvertPoseWindow()
+        # unregister() drops these to release the windows, so they outlive the
+        # menu entries that reach them through a weak proxy.
+        self._robot_spawn_window: RobotSpawnWindow | None = RobotSpawnWindow()
+        self._cell_spawn_window: CellSpawnWindow | None = CellSpawnWindow()
+        self._convert_pose_window: ConvertPoseWindow | None = ConvertPoseWindow()
 
         for component in schema_components:
             self._frame_widget.add_schema(component)
@@ -218,7 +220,7 @@ class SchemaExtensionUI:
             property_window.unregister_widget("prim", self._frame_widget.id)
 
     def _register_prim_menu(self):
-        def show_fn(component: SchemaComponent, menu_payload: dict):
+        def show_fn(component: SchemaComponent, menu_payload: dict) -> bool:
             prim_list: list[Usd.Prim] = menu_payload.get("prim_list", [])
             return all([component.can_add(prim) for prim in prim_list])
 
@@ -250,7 +252,9 @@ class SchemaExtensionUI:
             PrimPathWidget.remove_button_menu_entry(item)
         self._add_menu_items = []
 
-    def _prim_add_api(self, component: SchemaComponent, payload: PrimSelectionPayload):
+    def _prim_add_api(
+        self, component: SchemaComponent, payload: PrimSelectionPayload
+    ) -> None:
         component.apply(
             [
                 cast(Usd.Stage, omni.usd.get_context().get_stage()).GetPrimAtPath(
@@ -264,7 +268,7 @@ class SchemaExtensionUI:
 
 @dataclass
 class SchemaExtensionUISubscription:
-    schema_extension_ui: SchemaExtensionUI = None
+    schema_extension_ui: SchemaExtensionUI | None = None
 
     def __del__(self) -> None:
         if self.schema_extension_ui is not None:

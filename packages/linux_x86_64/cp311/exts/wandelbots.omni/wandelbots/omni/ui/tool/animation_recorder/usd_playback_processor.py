@@ -1,7 +1,9 @@
+from typing import Any
+
 import carb
 from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
 
-import wandelbots.usd as wb_schema  # type: ignore
+import wandelbots.usd as wb_schema
 
 
 class UsdPlaybackProcessor:
@@ -46,7 +48,7 @@ class UsdPlaybackProcessor:
         _log_external_asset_dependencies(output_url)
 
 
-def _set_frame_range_from_take(layer: Sdf.Layer, take_url: str):
+def _set_frame_range_from_take(layer: Sdf.Layer, take_url: str) -> None:
     """Read the recorded take's time sample range and set it as the playback stage frame range."""
     take_layer = Sdf.Layer.FindOrOpen(take_url)
     if not take_layer:
@@ -69,7 +71,7 @@ def _set_frame_range_from_take(layer: Sdf.Layer, take_url: str):
     carb.log_info(f"Set playback frame range: {start} - {end}")
 
 
-def _prepare_for_playback(layer: Sdf.Layer, original_stage: Usd.Stage):
+def _prepare_for_playback(layer: Sdf.Layer, original_stage: Usd.Stage) -> None:
     """Disable articulations/joints, rigid bodies, motion groups, and action graphs for clean playback."""
     for prim in original_stage.Traverse():
         _disable_articulation(layer, prim)
@@ -89,7 +91,7 @@ def _fix_recorded_xform_op_order(
     playback_stage: Usd.Stage,
     original_stage: Usd.Stage,
     take_url: str,
-):
+) -> None:
     """Point xformOpOrder at the take's recorded matrix op.
 
     Stage Recorder authors the recorded motion into xformOp:transform.timeSamples
@@ -141,7 +143,9 @@ def _fix_recorded_xform_op_order(
         order_spec.default = new_order
 
 
-def _pin_ghost_objects_world_pose(playback_stage: Usd.Stage, original_stage: Usd.Stage):
+def _pin_ghost_objects_world_pose(
+    playback_stage: Usd.Stage, original_stage: Usd.Stage
+) -> None:
     """Bake each ghost object's taught world pose into a reset-stack transform op.
 
     A ghost object's pose is authored as a local transform under an animated robot
@@ -185,7 +189,7 @@ def _get_or_create_prim_spec(layer: Sdf.Layer, path: Sdf.Path) -> Sdf.PrimSpec:
     return spec
 
 
-def _disable_articulation(layer: Sdf.Layer, prim: Usd.Prim):
+def _disable_articulation(layer: Sdf.Layer, prim: Usd.Prim) -> None:
     attr = prim.GetAttribute("physxArticulation:articulationEnabled")
     if not attr or not attr.IsValid():
         attr = prim.GetAttribute("physics:articulationEnabled")
@@ -198,14 +202,14 @@ def _disable_articulation(layer: Sdf.Layer, prim: Usd.Prim):
     attr_spec.default = False
 
 
-def _disable_joint(layer: Sdf.Layer, prim: Usd.Prim):
+def _disable_joint(layer: Sdf.Layer, prim: Usd.Prim) -> None:
     if not prim.IsA(UsdPhysics.Joint):
         return
     spec = _get_or_create_prim_spec(layer, prim.GetPath())
     spec.active = False
 
 
-def _set_rigid_body_kinematic(layer: Sdf.Layer, prim: Usd.Prim):
+def _set_rigid_body_kinematic(layer: Sdf.Layer, prim: Usd.Prim) -> None:
     attr = prim.GetAttribute("physics:rigidBodyEnabled")
     if not attr or not attr.IsValid():
         return
@@ -216,7 +220,12 @@ def _set_rigid_body_kinematic(layer: Sdf.Layer, prim: Usd.Prim):
     attr_spec.default = False
 
 
-def _remove_api_schema(layer: Sdf.Layer, prim: Usd.Prim, api_class, token: str):
+def _remove_api_schema(
+    layer: Sdf.Layer,
+    prim: Usd.Prim,
+    api_class: type[Usd.APISchemaBase],
+    token: str,
+) -> None:
     if not prim.HasAPI(api_class):
         return
     spec = _get_or_create_prim_spec(layer, prim.GetPath())
@@ -225,14 +234,14 @@ def _remove_api_schema(layer: Sdf.Layer, prim: Usd.Prim, api_class, token: str):
     spec.SetInfo("apiSchemas", schemas)
 
 
-def _deactivate_omnigraph(layer: Sdf.Layer, prim: Usd.Prim):
+def _deactivate_omnigraph(layer: Sdf.Layer, prim: Usd.Prim) -> None:
     if "OmniGraph" not in prim.GetTypeName():
         return
     spec = _get_or_create_prim_spec(layer, prim.GetPath())
     spec.active = False
 
 
-def _log_external_asset_dependencies(stage_url: str):
+def _log_external_asset_dependencies(stage_url: str) -> None:
     """Report authored external asset paths that remain in the exported stage."""
     stage = Usd.Stage.Open(stage_url)
     if not stage:
@@ -272,7 +281,7 @@ def _collect_external_asset_dependencies(stage: Usd.Stage) -> list[str]:
     return sorted(dependencies)
 
 
-def _collect_asset_paths_from_value(value, out_paths: set[str]):
+def _collect_asset_paths_from_value(value: Any, out_paths: set[str]) -> None:
     if value is None:
         return
 
@@ -294,7 +303,7 @@ def _collect_asset_paths_from_value(value, out_paths: set[str]):
             _collect_asset_paths_from_value(item, out_paths)
 
 
-def _add_if_external_asset_path(path: str, out_paths: set[str]):
+def _add_if_external_asset_path(path: str, out_paths: set[str]) -> None:
     if not path:
         return
 

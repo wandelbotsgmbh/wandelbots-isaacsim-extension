@@ -54,6 +54,7 @@ def _bare_connector() -> MotionStreamConnector:
     connector._sleep_failure_logged = False
     connector._idle_frames = 0
     connector._apply_rejection_logged = False
+    connector._invalid_physics_view_logged = False
     return connector
 
 
@@ -549,3 +550,44 @@ class TestOnTimelineStop(omni.kit.test.AsyncTestCase):
 
     async def test_no_streams_is_not_an_error(self):
         self._service().on_timeline_stop()
+
+
+class TestInvalidatedPhysicsView(omni.kit.test.AsyncTestCase):
+    """A stage edit can invalidate the tensor simulation view mid-play. Until
+    the next Play every target write and readback raises, so both are skipped."""
+
+    def _connector_with_view(self, is_valid: bool) -> MotionStreamConnector:
+        simulation_view = mock.MagicMock()
+        simulation_view.is_valid = is_valid
+        patcher = mock.patch.object(
+            msc, "get_physics_simulation_view", return_value=simulation_view
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return _bare_connector()
+
+    async def test_targets_are_dropped_while_the_view_is_invalid(self):
+        connector = self._connector_with_view(is_valid=False)
+
+        with mock.patch.object(msc.carb, "log_error") as log_error:
+            connector.apply_joints([0.1] * 6)
+            connector.apply_joints([0.2] * 6)
+
+        self.assertEqual(0, connector.motion_group.articulation.apply_action.call_count)
+        self.assertEqual(1, log_error.call_count)
+
+    async def test_targets_are_applied_with_a_valid_view(self):
+        connector = self._connector_with_view(is_valid=True)
+
+        connector.apply_joints([0.1] * 6)
+
+        self.assertEqual(1, connector.motion_group.articulation.apply_action.call_count)
+
+    async def test_measured_state_is_dropped_while_the_view_is_invalid(self):
+        connector = self._connector_with_view(is_valid=False)
+        connector._measured_positions = [0.5] * 6
+
+        with mock.patch.object(msc.carb, "log_error"):
+            connector._refresh_measured_state()
+
+        self.assertIsNone(connector._measured_positions)
