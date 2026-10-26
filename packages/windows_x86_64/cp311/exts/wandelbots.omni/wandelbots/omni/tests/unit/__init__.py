@@ -14,7 +14,11 @@ from .test_joint_index_order import (
     TestJointIndicesInMotionGroupOrder,
     TestJointPositionsInMotionGroupOrder,
 )
-from .test_prim_utils import TestPrimUtils, TestRigidPrimCache
+from .test_prim_utils import (
+    TestPrimUtils,
+    TestRigidBodyPoseKeepsThePrim,
+    TestRigidPrimCache,
+)
 from .test_settings_catalog import (
     TestClassifySetting,
     TestCollectForeignSettings,
@@ -67,6 +71,7 @@ from .test_locations import (
     TestParentAndJoin,
 )
 from .test_motion_group_bool_model import TestMotionGroupBoolModelPathGuard
+from .test_bus_io_stream_service import TestBusIOUnsubscribe
 from .test_extension_shutdown import TestStopTimelineWithTheStreams
 from .test_motion_stream_connector import (
     TestInvalidatedPhysicsView,
@@ -159,6 +164,7 @@ from .test_camera_capture_service import (
     TestCameraCaptureDataHandling,
     TestColorize3DBoundingBoxes,
     TestCameraCaptureRetry,
+    TestCaptureWaitsForRows,
     TestDepthColourRamp,
 )
 from .test_ik_manager import TestIKManager
@@ -199,6 +205,7 @@ from .test_prim_pose_stage_units import (
 from .test_mesh_merge_instancing import TestMergeInstancedToolMeshes
 from .test_collapsible_section import TestCollapsibleSection
 from .test_assigned_articulations import TestCollectAllGroups
+from .test_mounting_world_pose import TestMountingWorldPose
 from .test_virtual_controller_service import (
     TestPresetConfiguration,
     TestConnectMotionGroupWithRetry,
@@ -269,6 +276,7 @@ __all__ = [
     "TestStopTimelineWithTheStreams",
     "TestPrimUtils",
     "TestRigidPrimCache",
+    "TestRigidBodyPoseKeepsThePrim",
     "TestClassifySetting",
     "TestDuplicateKeys",
     "TestSettingConstraints",
@@ -286,6 +294,7 @@ __all__ = [
     "TestRegisterSettingDefaults",
     "TestCollapsibleSection",
     "TestCollectAllGroups",
+    "TestMountingWorldPose",
     "TestPresetConfiguration",
     "TestConnectMotionGroupWithRetry",
     "TestRetargetMotionGroupConfiguration",
@@ -327,6 +336,7 @@ __all__ = [
     "TestNormalizeLocation",
     "TestParentAndJoin",
     "TestMotionGroupBoolModelPathGuard",
+    "TestBusIOUnsubscribe",
     "TestPendingJointCoalescing",
     "TestApplyJointsDedupe",
     "TestExternalStreamPhysicsFeedback",
@@ -382,6 +392,7 @@ __all__ = [
     "TestCameraCaptureDataHandling",
     "TestColorize3DBoundingBoxes",
     "TestCameraCaptureRetry",
+    "TestCaptureWaitsForRows",
     "TestDepthColourRamp",
     "TestEncodeImage",
     "TestDrawWireframe",

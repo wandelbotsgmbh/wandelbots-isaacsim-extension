@@ -224,15 +224,12 @@ class BusIOStream:
         if subscription_id in self.subscriptions:
             del self.subscriptions[subscription_id]
 
-        # remove from tracked IOs
+        # This runs from Subscription.__del__, so the subscription has already
+        # left the weak sets. When several subscriptions of one IO are cleaned
+        # up together, the first one finds the set empty and deletes the IO.
         for io in ios:
-            if io not in self.io_subscriptions:
-                carb.log_error(
-                    "IO not found in io_subscriptions which seems to be wrong"
-                )
-                return
-
-            if len(self.io_subscriptions[io]) == 0:
+            subscribers = self.io_subscriptions.get(io)
+            if subscribers is not None and len(subscribers) == 0:
                 del self.io_subscriptions[io]
 
     async def _restart_stream(self):

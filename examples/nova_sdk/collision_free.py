@@ -1,6 +1,5 @@
 import asyncio
 import os
-from typing import cast
 
 from dotenv import load_dotenv
 import numpy as np
@@ -8,31 +7,12 @@ import numpy as np
 import nova
 from nova import Nova, api, run_program
 from nova.actions import Action
-from nova.actions.motions import Motion, collision_free
+from nova.actions.motions import collision_free
 from nova.cell import virtual_controller
 from nova.program import ProgramPreconditions
 from nova.types import MotionSettings, Pose
 import wandelbots_isaacsim_api as isaac_sim_api
 import wandelbots_isaacsim_api.collision.utils as collision_utils
-import wandelbots_api_client as nova_api_client
-
-
-def convert_collider_to_dict(collider: nova_api_client.models.Collider) -> dict:
-    """Convert wandelbots_api_client Collider to a dict suitable for nova.api"""
-    # The ColliderShape wrapper needs to be unwrapped to get the actual shape
-    shape_instance = collider.shape.actual_instance
-    shape_dict = shape_instance.model_dump(mode="json", by_alias=True)
-
-    pose_dict = None
-    if collider.pose:
-        pose_dict = collider.pose.model_dump(mode="json", by_alias=True)
-
-    result = {"shape": shape_dict}
-    if pose_dict:
-        result["pose"] = pose_dict
-    if collider.margin is not None:
-        result["margin"] = collider.margin
-    return result
 
 
 async def build_collision_world(
@@ -44,7 +24,12 @@ async def build_collision_world(
     store_collision_setups_api = nova.api.store_collision_setups_api
     motion_group_models_api = nova.api.motion_group_models_api
 
-    motion_group_model = motion_group_description.motion_group_model.root
+    # wandelbots-nova 5 wraps the model name in a RootModel, 6 returns the string.
+    motion_group_model = getattr(
+        motion_group_description.motion_group_model,
+        "root",
+        motion_group_description.motion_group_model,
+    )
     scene_colliders: dict[str, api.models.Collider] = dict()
 
     # Sweep all colliders around the robot (which is located at 0,0,0)
@@ -64,16 +49,11 @@ async def build_collision_world(
         print(f"{len(scene_colliders.keys())} colliders found in Isaac Sim")
 
     # The api does not allow slashes in the collider names, so we replace them with underscores
-    # Convert Isaac Sim colliders to Nova API colliders by serializing to dict
-    converted_colliders: dict[str, dict] = {}
     for collider_id, collider in scene_colliders.items():
-        # Unwrap ColliderShape and convert to dict for nova.api
-        collider_dict = convert_collider_to_dict(collider)
-        converted_colliders[collider_id] = collider_dict
         await store_collision_components_api.store_collider(
             cell=cell_name,
             collider=collider_id.replace("/", "_"),
-            collider2=collider_dict,
+            collider2=collider,
         )
 
     # define TCP collider geometry
@@ -103,16 +83,31 @@ async def build_collision_world(
 
     # assemble scene
     collision_setup = api.models.CollisionSetup(
-        colliders=api.models.ColliderDictionary(converted_colliders),
-        link_chain=api.models.LinkChain(
-            list(api.models.Link(link) for link in robot_link_colliders)
-        ),
+        colliders=scene_colliders,
+        link_chain=list(robot_link_colliders),
     )
     scene_id = "collision_scene"
     await store_collision_setups_api.store_collision_setup(
         cell=cell_name, setup="collision_scene", collision_setup=collision_setup
     )
     return scene_id
+
+
+async def wait_for_motion_group(
+    nova: Nova,
+    cell_name: str,
+    controller_name: str,
+    motion_group: str,
+    timeout_seconds: int = 120,
+) -> None:
+    for _ in range(timeout_seconds):
+        state = await nova.api.controller_api.get_current_robot_controller_state(
+            cell=cell_name, controller=controller_name
+        )
+        if any(group.motion_group == motion_group for group in state.motion_groups):
+            return
+        await asyncio.sleep(1)
+    raise TimeoutError(f"{motion_group} is not back after {timeout_seconds} s")
 
 
 @nova.program(
@@ -122,7 +117,7 @@ async def build_collision_world(
             virtual_controller(
                 name="ur10e",
                 manufacturer=api.models.Manufacturer.UNIVERSALROBOTS,
-                type=api.models.VirtualControllerTypes.UNIVERSALROBOTS_UR10E,
+                type="universalrobots-ur10e",
             )
         ],
         cleanup_controllers=False,
@@ -144,14 +139,16 @@ async def test(ctx: nova.ProgramContext) -> None:
         coordinate_system=api.models.CoordinateSystem(
             name="mounting",
             coordinate_system="world",
-            position=api.models.Vector3d([0, 0, 0]),
-            orientation=api.models.Orientation([0, 0, 0]),
+            position=[0, 0, 0],
+            orientation=[0, 0, 0],
             orientation_type=api.models.OrientationType.EULER_ANGLES_EXTRINSIC_XYZ,
         ),
     )
 
-    # NC-1047
+    # The controller restarts to apply the mounting. It drops its motion group
+    # until it is up again, which can take longer than the restart takes to begin.
     await asyncio.sleep(5)
+    await wait_for_motion_group(nova, cell.cell_id, controller.id, f"0@{controller.id}")
 
     # Connect to the controller and activate motion groups
     async with controller[0] as motion_group:

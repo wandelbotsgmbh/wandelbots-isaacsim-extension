@@ -374,8 +374,9 @@ async def create_virtual_controller_for_prim(
     define_mounting: bool,
     on_progress: ProgressCallback | None = None,
 ) -> str:
-    """Create the controller for *prim*, with the prim's TCPs and world pose as
-    the controller's TCPs and mounting. Returns the new motion group id."""
+    """Create the controller for *prim*, with the prim's TCPs as the
+    controller's TCPs and the world pose of its link_0 as the mounting.
+    Returns the new motion group id."""
     from wandelbots.omni.usd.schema_utils import SchemaUtils
 
     # Unassigned articulations are discovered via ArticulationRootAPI and only
@@ -389,7 +390,11 @@ async def create_virtual_controller_for_prim(
     else:
         carb.log_warn("No TCP found. Skipping TCP creation.")
 
-    prim_pose_world = PrimUtils.get_prim_pose(prim.GetPath())
+    # The world pose of the kinematic base, so a robot below a moved parent
+    # (e.g. a MiR) gets the mounting the scene shows.
+    prim_pose_world = PrimUtils.get_mounting_world_pose(prim)
+    if prim_pose_world is None:
+        raise ValueError(f"Cannot read the base pose of {prim.GetPath()}.")
     return await create_virtual_controller(
         instance=instance,
         cell=cell,

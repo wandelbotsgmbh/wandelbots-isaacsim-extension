@@ -3,6 +3,7 @@ from typing import Any, Literal, Optional, Union, overload
 import carb
 import numpy as np
 
+import omni.kit.app
 import omni.replicator.core as rep
 from PIL import Image
 
@@ -56,6 +57,16 @@ def _finite_or_zero(data: np.ndarray) -> np.ndarray:
     return np.where(np.isfinite(array), array, 0.0)
 
 
+CAPTURE_FRAME_LIMIT = 10
+
+# Frames a capture that already answers in the right shape is given before an
+# empty result is believed. A fresh render product's bounding box and
+# segmentation annotators report {"data": <empty>, "info": ...} for the first
+# few updates and only then the objects in frame, so the keys alone do not say
+# the capture is done.
+EMPTY_RESULT_SETTLE_FRAMES = 6
+
+
 class CameraCaptureService:
     async def _capture_synthetic_data(
         self,
@@ -63,7 +74,6 @@ class CameraCaptureService:
         capture_type: SYNTHETIC_DATA_CAPTURE_TYPES,
         resolution: tuple[int, int] = (512, 512),
     ) -> Any:
-        _, was_playing = SceneUtils.check_simulation()
         carb.log_info(f"Capturing {capture_type} data from camera {camera_path}")
 
         render_product: HydraTexture = rep.create.render_product(
@@ -72,21 +82,29 @@ class CameraCaptureService:
         annotator = rep.AnnotatorRegistry.get_annotator(capture_type)
         annotator.attach(render_product)
         try:
-            # A fresh render pipeline can need up to 3 frames until the
-            # annotator has data, so retry while the capture is pending.
-            for _ in range(3):
-                await rep.orchestrator.step_async(
-                    pause_timeline=not was_playing, delta_time=0.0
-                )
+            # Plain app updates rather than rep.orchestrator.step_async: stepping
+            # leaves the orchestrator gating the shared SDG pipeline, and every
+            # lidar on the stage gets no frames until the timeline stops.
+            # A fresh render product needs a few frames until its annotator
+            # has data.
+            for frame in range(CAPTURE_FRAME_LIMIT):
+                await omni.kit.app.get_app().next_update_async()
                 data = annotator.get_data()
-                if not self._is_capture_pending(data):
-                    return data
-            return data
-        except Exception as e:
-            raise RuntimeError(f"Unable to capture synthetic data: {e}")
+                if self._is_capture_pending(data):
+                    continue
+                if (
+                    self._is_capture_empty(data)
+                    and frame + 1 < EMPTY_RESULT_SETTLE_FRAMES
+                ):
+                    continue
+                return data
         finally:
             annotator.detach(render_product)
             render_product.destroy()
+        raise RuntimeError(
+            f"No {capture_type} data from camera {camera_path} "
+            f"after {CAPTURE_FRAME_LIMIT} frames"
+        )
 
     @staticmethod
     def _is_capture_pending(data: object) -> bool:
@@ -96,6 +114,18 @@ class CameraCaptureService:
         if isinstance(data, dict):
             return "data" not in data
         return data is None
+
+    @staticmethod
+    def _is_capture_empty(data: object) -> bool:
+        """Whether a capture that answered in the right shape carries no rows.
+
+        A camera that sees none of the labelled objects answers this way for
+        good, which is why the wait is bounded rather than treated as pending:
+        no boxes is an answer, not a failure.
+        """
+        if not isinstance(data, dict):
+            return False
+        return np.size(data["data"]) == 0
 
     def list_camera_prims(self) -> list[str]:
         """
@@ -348,7 +378,15 @@ class CameraCaptureService:
             # The annotator reports the id as a numpy integer; the label map is
             # keyed by its string form and the bounding box models expect an int.
             semantic_id = int(bbox["semanticId"])
-            label = id_to_labels[str(semantic_id)]["class"]
+            label = (id_to_labels.get(str(semantic_id)) or {}).get("class")
+            if not label:
+                # SimReady assets ship semantic entries without a class ({"": ""});
+                # skip them so one such prim does not fail the whole capture.
+                carb.log_info(
+                    f"Skipping bounding box for {prim_path}: semantic id "
+                    f"{semantic_id} carries no class"
+                )
+                continue
 
             if box_type == "2D":
                 bounding_boxes_2d.append(

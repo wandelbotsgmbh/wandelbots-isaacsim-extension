@@ -59,12 +59,13 @@ Connection for running a program uses the standard `wandelbots-nova` env vars
 | --- | --- |
 | `plan_trajectory` (single TCP) | one `actions = [cartesian_ptp/linear/joint_ptp(...)]` list |
 | `plan_trajectory` (segmented, multi-TCP) | one action list per segment, executed sequentially |
-| `plan_collision_free` | a `JOINT_TARGETS` list replayed as `joint_ptp` moves |
+| `plan_collision_free` | a `JOINT_TARGETS` list replayed with `collision_free` moves against the stored collision setup |
 
 ## Known limitations (high-level replay is intentionally lossy)
 
 - Per-command blending / limit overrides are approximated by the planner;
   inter-segment blending of multi-TCP plans is dropped.
-- Collision-free skills only store start/target joint pairs, so they are
-  replayed as `joint_ptp` moves **without re-running collision avoidance**.
+- Collision-free skills store start/target joint pairs. The program fetches the
+  collision setup by name at runtime and plans each target again with
+  `collision_free`, so the replayed path can differ from the exported one.
 - `PathCircle` / `PathCubicSpline` commands are skipped with a warning.

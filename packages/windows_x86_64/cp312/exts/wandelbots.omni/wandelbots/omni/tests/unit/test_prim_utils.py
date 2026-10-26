@@ -5,7 +5,7 @@ from wandelbots.omni.utils.prims import PrimUtils
 from wandelbots.omni.utils.math import euler_to_rotvec, pose_to_matrix, matrix_to_pose
 from wandelbots.omni.datatypes import WSPose
 from wandelbots.omni.tests.stage_utils import use_stage
-from pxr import UsdGeom, Usd, UsdPhysics, Gf
+from pxr import UsdGeom, Usd, UsdPhysics, Gf, Sdf
 import omni.usd
 import omni.ui.scene as sc
 from contextlib import contextmanager
@@ -431,14 +431,19 @@ class TestRigidPrimCache(omni.kit.test.AsyncTestCase):
 
     class _FakeRigidPrim:
         created = 0
+        options: dict = {}
 
-        def __init__(self, prim_path: str):
+        def __init__(self, prim_path: str, **options):
             type(self).created += 1
+            type(self).options = options
             stage = omni.usd.get_context().get_stage()
             self.prims = [stage.GetPrimAtPath(prim_path)]
 
         def is_valid(self) -> bool:
             return True
+
+        def is_physics_handle_valid(self) -> bool:
+            return False
 
         def get_local_poses(self):
             return np.zeros((1, 3)), np.array([[1.0, 0.0, 0.0, 0.0]])
@@ -469,3 +474,122 @@ class TestRigidPrimCache(omni.kit.test.AsyncTestCase):
 
         PrimUtils.get_prim_pose(_CUBE_PATH)
         self.assertEqual(2, self._FakeRigidPrim.created)
+
+    async def test_a_body_without_a_physics_handle_is_posed_in_usd(self):
+        stage = omni.usd.get_context().get_stage()
+        UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+        cube = UsdGeom.Cube(stage.GetPrimAtPath(_CUBE_PATH))
+        cube.AddRotateXYZOp().Set(Gf.Vec3f(0.0, 0.0, 30.0))
+        timeline = omni.timeline.get_timeline_interface()
+        timeline.play()
+        self.addCleanup(timeline.stop)
+        await omni.kit.app.get_app().next_update_async()
+
+        PrimUtils.set_prim_pose(_CUBE_PATH, WSPose(pose=[100, 200, 300, 0, 0, 0]))
+
+        local = cube.GetLocalTransformation().ExtractTranslation()
+        self.assertTrue(Gf.IsClose(local, Gf.Vec3d(0.1, 0.2, 0.3), 1e-6))
+
+    async def test_views_do_not_author_on_the_prim(self):
+        PrimUtils.get_prim_pose(_CUBE_PATH)
+
+        self.assertEqual(
+            {"reset_xform_properties": False, "prepare_contact_sensors": False},
+            self._FakeRigidPrim.options,
+        )
+
+
+class TestRigidBodyPoseKeepsThePrim(omni.kit.test.AsyncTestCase):
+    """Reading or writing a rigid body's pose with the timeline stopped.
+
+    A schema applied to the prim resyncs it, and RTX then leaves it out of the
+    segmentation and bounding box captures.
+    """
+
+    async def setUp(self):
+        await omni.usd.get_context().new_stage_async()
+        self.stage = omni.usd.get_context().get_stage()
+        UsdGeom.SetStageMetersPerUnit(self.stage, 1.0)
+        self.cube = UsdGeom.Cube.Define(self.stage, _CUBE_PATH)
+        UsdPhysics.RigidBodyAPI.Apply(self.cube.GetPrim())
+        UsdPhysics.CollisionAPI.Apply(self.cube.GetPrim())
+
+    def _schemas(self) -> list[str]:
+        return list(self.cube.GetPrim().GetAppliedSchemas())
+
+    async def test_setting_the_pose_applies_no_schema(self):
+        self.cube.AddTranslateOp().Set(Gf.Vec3d(0.0, 0.0, 0.0))
+        self.cube.AddOrientOp().Set(Gf.Quatf(1.0, 0.0, 0.0, 0.0))
+        before = self._schemas()
+
+        PrimUtils.set_prim_pose(_CUBE_PATH, WSPose(pose=[100, 200, 300, 0, 0, 0]))
+
+        self.assertEqual(before, self._schemas())
+        translation = self.cube.GetPrim().GetAttribute("xformOp:translate").Get()
+        self.assertTrue(Gf.IsClose(translation, Gf.Vec3d(0.1, 0.2, 0.3), 1e-6))
+
+    async def test_reading_the_pose_changes_nothing(self):
+        self.cube.AddTranslateOp().Set(Gf.Vec3d(0.1, 0.2, 0.3))
+        self.cube.AddOrientOp().Set(Gf.Quatf(1.0, 0.0, 0.0, 0.0))
+        schemas = self._schemas()
+        order = list(self.cube.GetXformOpOrderAttr().Get())
+
+        PrimUtils.get_prim_pose(_CUBE_PATH)
+
+        self.assertEqual(schemas, self._schemas())
+        self.assertEqual(order, list(self.cube.GetXformOpOrderAttr().Get()))
+
+    async def test_a_body_authored_with_rotate_xyz_takes_the_whole_pose(self):
+        self.cube.AddTranslateOp().Set(Gf.Vec3d(0.0, 0.0, 0.0))
+        self.cube.AddRotateXYZOp().Set(Gf.Vec3f(0.0, 0.0, 30.0))
+        pose = [100.0, 200.0, 300.0, 0.0, 0.0, math.pi / 2]
+
+        PrimUtils.set_prim_pose(_CUBE_PATH, WSPose(pose=pose))
+
+        actual = PrimUtils.get_prim_pose(_CUBE_PATH).pose
+        for expected, value in zip(pose, actual):
+            self.assertAlmostEqual(expected, value, places=3)
+
+    async def test_an_op_keeps_the_precision_it_was_authored_with(self):
+        self.cube.AddTranslateOp(UsdGeom.XformOp.PrecisionFloat).Set(
+            Gf.Vec3f(0.0, 0.0, 0.0)
+        )
+
+        PrimUtils.set_prim_pose(_CUBE_PATH, WSPose(pose=[100, 0, 0, 0, 0, 0]))
+
+        attribute = self.cube.GetPrim().GetAttribute("xformOp:translate")
+        self.assertEqual("float3", str(attribute.GetTypeName()))
+        self.assertAlmostEqual(0.1, attribute.Get()[0], places=5)
+
+    async def test_ops_outside_the_op_order_are_put_into_it(self):
+        self.cube.GetPrim().CreateAttribute(
+            "xformOp:translate", Sdf.ValueTypeNames.Double3
+        ).Set(Gf.Vec3d(0.0, 0.0, 0.0))
+        self.cube.GetPrim().CreateAttribute(
+            "xformOp:orient", Sdf.ValueTypeNames.Quatd
+        ).Set(Gf.Quatd(1.0, 0.0, 0.0, 0.0))
+        self.cube.AddTransformOp().Set(Gf.Matrix4d().SetTranslate(Gf.Vec3d(2, 0, 0)))
+
+        PrimUtils.set_prim_pose(_CUBE_PATH, WSPose(pose=[100, 200, 300, 0, 0, 0]))
+
+        local = self.cube.GetLocalTransformation().ExtractTranslation()
+        self.assertTrue(Gf.IsClose(local, Gf.Vec3d(0.1, 0.2, 0.3), 1e-6))
+
+    async def test_a_body_that_resets_its_xform_stack_keeps_doing_so(self):
+        parent = UsdGeom.Xform.Define(self.stage, "/World/parent")
+        parent.AddTranslateOp().Set(Gf.Vec3d(10.0, 0.0, 0.0))
+        body = UsdGeom.Cube.Define(self.stage, "/World/parent/body")
+        UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+        body.SetResetXformStack(True)
+        body.AddTranslateOp().Set(Gf.Vec3d(1.0, 0.0, 0.0))
+        body.AddRotateXYZOp().Set(Gf.Vec3f(0.0, 0.0, 0.0))
+
+        PrimUtils.set_prim_pose(
+            "/World/parent/body", WSPose(pose=[1000, 0, 0, 0, 0, 0])
+        )
+
+        self.assertTrue(body.GetResetXformStack())
+        world = body.ComputeLocalToWorldTransform(Usd.TimeCode.Default())
+        self.assertTrue(
+            Gf.IsClose(world.ExtractTranslation(), Gf.Vec3d(1.0, 0.0, 0.0), 1e-6)
+        )

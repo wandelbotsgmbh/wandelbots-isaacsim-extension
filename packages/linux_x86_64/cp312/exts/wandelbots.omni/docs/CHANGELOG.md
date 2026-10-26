@@ -1,5 +1,47 @@
 # Changelog - Wandelbots NOVA x Nvidia Isaac Sim
 
+## 2.76.7 (2026-10-26)
+
+### Bug Fixes
+
+* **CSI-3367:** Keep rigid bodies in segmentation captures after a pose update
+
+## 2.76.6 (2026-10-26)
+
+### Bug Fixes
+
+* **camera:** Wait for the annotator's rows before answering a capture
+
+## 2.76.5 (2026-10-26)
+
+### Bug Fixes
+
+* **camera:** One prim without a semantic class no longer sinks a whole bounding box capture
+
+## 2.76.4 (2026-10-26)
+
+### Bug Fixes
+
+* Stop logging an error when two subscriptions of one bus IO end together
+
+## 2.76.3 (2026-10-19)
+
+### Bug Fixes
+
+* **CSI-3357:** Keep lidar scans running while a camera captures
+
+## 2.76.2 (2026-10-19)
+
+### Bug Fixes
+
+* Send the robot base world pose as NOVA mounting and repair the examples
+
+## 2.76.1 (2026-10-15)
+
+### Bug Fixes
+
+* **NDX-919:** Import the NOVA API models through the NOVA SDK in the trajectory viewer
+
 ## 2.76.0 (2026-10-13)
 
 ### Features

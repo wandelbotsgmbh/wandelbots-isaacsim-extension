@@ -10,9 +10,11 @@ In this directory you will find a collection of examples demonstrating tools and
 To run the examples a python environment is needed. Use any dependency management you like. The NOVA-SDK uses [uv](https://docs.astral.sh/uv/), but you can also use e.g [poetry](https://python-poetry.org/) as well.
 
 ### Environment Variables
-|Name|Example Value|
-|-|-|
-|ISAACSIM_API_URL|`http://127.0.0.1:8011/omniservice/api/v2`|
+|Name|Used by|Example Value|
+|-|-|-|
+|NOVA_API|all examples|`http://172.31.10.22`|
+|ISAACSIM_API_URL|`collision_free.py`|`http://127.0.0.1:8011/omniservice/api/v2`|
+|OMNIVERSE_API_URL|`viewer.py`|`http://127.0.0.1:8011/omniservice/api/v2`|
 
 ### Installing required packages
 

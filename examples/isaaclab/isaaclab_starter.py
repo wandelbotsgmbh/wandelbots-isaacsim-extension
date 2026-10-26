@@ -34,7 +34,7 @@ from isaaclab.sim.spawners.from_files import UsdFileCfg
 from isaaclab.utils import configclass
 
 # Import Wandelbots utilities
-from scripts.wandelbots.utils import WandelbotsUtils, get_default_poses, create_wandelbots_connection, restart_timeline_for_nova
+from wandelbots_nova_utils import WandelbotsUtils, get_default_poses, create_wandelbots_connection, restart_timeline_for_nova
 
 # ================================================================================
 # YOUR SETTINGS - CUSTOMIZE THESE FOR YOUR SETUP

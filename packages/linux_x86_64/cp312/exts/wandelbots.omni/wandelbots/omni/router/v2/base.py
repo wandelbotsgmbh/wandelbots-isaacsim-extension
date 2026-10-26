@@ -50,7 +50,7 @@ API_DESCRIPTION = (
 omniservice_app = FastAPI(
     title=API_TITLE,
     description=API_DESCRIPTION,
-    version="2.76.0",
+    version="2.76.7",
     docs_url=None,
     redoc_url=None,
 )

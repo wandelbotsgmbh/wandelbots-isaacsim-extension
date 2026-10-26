@@ -55,7 +55,14 @@ class PrimUtils:
             or not view.prims[0].IsValid()
             or view.prims[0].GetStage() != stage_utils.get_current_stage()
         ):
-            view = RigidPrim(prim_path)
+            # Both defaults author on the prim. Contact sensor preparation applies
+            # PhysxRigidBodyAPI, and the schema change resyncs the prim, which drops
+            # it from the RTX segmentation and bounding box outputs. The xform reset
+            # rewrites the xformOps, which makes PhysX rebuild the body's shapes while
+            # it simulates. A pose read or write needs neither.
+            view = RigidPrim(
+                prim_path, reset_xform_properties=False, prepare_contact_sensors=False
+            )
             PrimUtils._rigid_prim_cache[prim_path] = view
             PrimUtils._clear_rigid_prim_cache_on_stop()
         return view
@@ -265,20 +272,28 @@ class PrimUtils:
         rotation = [quat_xyzw[3], quat_xyzw[0], quat_xyzw[1], quat_xyzw[2]]
 
         prim = PrimUtils.get_prim(prim_path, stage)
-        if prim.HasAPI(UsdPhysics.RigidBodyAPI):
-            prim = PrimUtils._get_rigid_prim(prim_path)
+        rigid_prim = (
+            PrimUtils._get_rigid_prim(prim_path)
+            if PrimUtils._is_simulated_rigid_body(prim)
+            else None
+        )
+        # Without a physics handle, as right after play, the view would write the
+        # xform ops itself; the USD write below normalizes them first.
+        if rigid_prim is not None and rigid_prim.is_physics_handle_valid():
             # (IsaacSim +5.0)
-            if hasattr(prim, "set_local_poses"):
-                prim.set_local_poses(
+            if hasattr(rigid_prim, "set_local_poses"):
+                rigid_prim.set_local_poses(
                     translations=np.array([position]), orientations=np.array([rotation])
                 )
             else:
-                prim.set_local_pose(translation=position, orientation=rotation)
+                rigid_prim.set_local_pose(translation=position, orientation=rotation)
             return
-        elif prim.GetTypeName() == "Camera":
+        if prim.GetTypeName() == "Camera":
             camera = Camera(prim.GetPrimPath().pathString)
             camera.set_local_pose(position, rotation)
             return
+        if prim.HasAPI(UsdPhysics.RigidBodyAPI):
+            PrimUtils._ensure_translate_orient_ops(prim)
 
         all_attributes = prims_utils.get_prim_attribute_names(prim_path)
         if "xformOp:translate" in all_attributes:
@@ -303,6 +318,46 @@ class PrimUtils:
                 )
 
     @staticmethod
+    def _is_simulated_rigid_body(prim: Usd.Prim) -> bool:
+        """Whether PhysX owns the pose of *prim*: an enabled rigid body, not stopped.
+
+        While the timeline is stopped a rigid body's pose is its USD transform, so it
+        is written there like any other prim's.
+        """
+        if not prim.HasAPI(UsdPhysics.RigidBodyAPI):
+            return False
+        if not prim.GetAttribute("physics:rigidBodyEnabled").Get(
+            Usd.TimeCode.Default()
+        ):
+            return False
+        return not omni.timeline.get_timeline_interface().is_stopped()
+
+    @staticmethod
+    def _ensure_translate_orient_ops(prim: Usd.Prim) -> None:
+        """Give *prim* a translate, orient, scale stack unless its active ops are one.
+
+        A rigid body may be authored with other ops, such as rotateXYZ, or carry
+        translate and orient attributes outside its op order, and a pose is written to
+        translate and orient only. The local transform is kept.
+        """
+        xformable = UsdGeom.Xformable(prim)
+        active_ops = tuple(op.GetOpName() for op in xformable.GetOrderedXformOps())
+        if active_ops in _POSE_OP_STACKS:
+            return
+        transform = Gf.Transform(xformable.GetLocalTransformation())
+        # Attributes that already exist are reused rather than removed: on a
+        # referenced asset they live in the reference, out of the edit target's reach,
+        # and may be float where a new op would be double.
+        ops = [
+            _xform_op(prim, "xformOp:translate", transform.GetTranslation()),
+            _xform_op(prim, "xformOp:orient", transform.GetRotation().GetQuat()),
+            _xform_op(prim, "xformOp:scale", transform.GetScale()),
+        ]
+        # Setting the order alone would clear !resetXformStack! and let the body
+        # inherit its parent's transform.
+        xformable.SetXformOpOrder(ops, xformable.GetResetXformStack())
+
+    @staticmethod
     def pose_to_matrix(pose: list[float]) -> np.ndarray:
         return math_pose_to_matrix(pose)
 
@@ -323,8 +378,30 @@ class PrimUtils:
         if base_prim is None or not base_prim.IsValid():
             return None
         return PrimUtils.get_prim_pose(
-            base_prim.GetPath().pathString, coordinate_system="world"
+            base_prim.GetPath().pathString,
+            coordinate_system="world",
+            stage=base_prim.GetStage(),
         )
+
+    @staticmethod
+    def get_mounting_world_pose(motion_group_prim: Usd.Prim) -> WSPose | None:
+        """World pose to send to NOVA as the robot's mounting.
+
+        Without a link_0 rigid body the motion group prim stands in for the
+        base. That is off whenever the asset places link_0 away from the
+        robot prim, so the fallback is logged.
+        """
+        if (
+            get_link_0_from_motion_group_prim(
+                motion_group_prim, fallback_to_motion_group=False
+            )
+            is None
+        ):
+            carb.log_warn(
+                f"{motion_group_prim.GetPath()} has no link_0 rigid body; "
+                "its mounting is the world pose of the motion group prim."
+            )
+        return PrimUtils.get_motion_group_base_world_pose(motion_group_prim)
 
     @overload
     @staticmethod
@@ -703,3 +780,30 @@ class PrimPoseWatcher:
 
     def __del__(self):
         self._cleanup()
+
+
+_FLOAT_TYPES = {
+    "float3": Gf.Vec3f,
+    "quatf": Gf.Quatf,
+    "half3": Gf.Vec3h,
+    "quath": Gf.Quath,
+}
+# A new op is double precision, like the ops Isaac Sim authors.
+_NEW_OP_TYPES = {"xformOp:orient": Sdf.ValueTypeNames.Quatd}
+# Active op stacks a pose can be written to as they are.
+_POSE_OP_STACKS = (
+    ("xformOp:translate", "xformOp:orient"),
+    ("xformOp:translate", "xformOp:orient", "xformOp:scale"),
+)
+
+
+def _xform_op(prim: Usd.Prim, name: str, value: Gf.Vec3d | Gf.Quatd) -> UsdGeom.XformOp:
+    """The xform op *name* on *prim* holding *value*, in the precision it already has."""
+    attribute = prim.GetAttribute(name)
+    if not attribute:
+        attribute = prim.CreateAttribute(
+            name, _NEW_OP_TYPES.get(name, Sdf.ValueTypeNames.Double3)
+        )
+    cast = _FLOAT_TYPES.get(str(attribute.GetTypeName()))
+    attribute.Set(cast(value) if cast else value)
+    return UsdGeom.XformOp(attribute)

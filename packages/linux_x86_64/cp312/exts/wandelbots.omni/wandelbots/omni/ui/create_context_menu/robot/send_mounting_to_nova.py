@@ -52,7 +52,16 @@ async def create_nova_mounting_from_payload(payload: dict) -> None:
         )
         return
 
-    prim_pose_world = PrimUtils.get_prim_pose(robot_prim.GetPath())
+    # NOVA's mounting is the world pose of the kinematic base. The prim's local
+    # pose would drop every parent transform, e.g. the MiR the robot stands on.
+    prim_pose_world = PrimUtils.get_mounting_world_pose(robot_prim)
+    if prim_pose_world is None:
+        nm.post_notification(
+            f"Cannot read the base pose of {robot_prim.GetPath()}.",
+            duration=5.0,
+            status=nm.NotificationStatus.WARNING,
+        )
+        return
     async with get_api_client_from_config(
         motion_stream_configuration.get_api_configuration()
     ) as api_client:

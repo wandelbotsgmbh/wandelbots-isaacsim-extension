@@ -30,6 +30,22 @@ def _capture_returning(data):
     )
 
 
+# One bounding_box_3d annotator row, in the dtype replicator hands back.
+BOUNDING_BOX_3D_DTYPE = np.dtype(
+    [
+        ("semanticId", "<u4"),
+        ("x_min", "<f4"),
+        ("y_min", "<f4"),
+        ("z_min", "<f4"),
+        ("x_max", "<f4"),
+        ("y_max", "<f4"),
+        ("z_max", "<f4"),
+        ("transform", "<f4", (4, 4)),
+        ("occlusionRatio", "<f4"),
+    ]
+)
+
+
 class TestCameraCaptureDataHandling(omni.kit.test.AsyncTestCase):
     def setUp(self):
         self.service = CameraCaptureService()
@@ -268,30 +284,56 @@ class TestCameraCaptureDataHandling(omni.kit.test.AsyncTestCase):
 
     @staticmethod
     def _a_captured_3d_box(extent, translation):
-        """One annotator row, in the dtype replicator hands back."""
-        dtype = np.dtype(
-            [
-                ("semanticId", "<u4"),
-                ("x_min", "<f4"),
-                ("y_min", "<f4"),
-                ("z_min", "<f4"),
-                ("x_max", "<f4"),
-                ("y_max", "<f4"),
-                ("z_max", "<f4"),
-                ("transform", "<f4", (4, 4)),
-                ("occlusionRatio", "<f4"),
-            ]
-        )
+        """One annotator row for a box with the given extent and translation."""
         transform = np.eye(4, dtype=np.float32)
         transform[3, :3] = translation
         row = (1, *extent, transform, 0.0)
         return {
-            "data": np.array([row], dtype=dtype),
+            "data": np.array([row], dtype=BOUNDING_BOX_3D_DTYPE),
             "info": {
                 "idToLabels": {"1": {"class": "robot"}},
                 "primPaths": ["/World/robot"],
             },
         }
+
+    @staticmethod
+    def _two_captured_3d_boxes(labels):
+        """Two annotator rows whose ids the given label map describes."""
+        transform = np.eye(4, dtype=np.float32)
+        rows = [
+            (1, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, transform, 0.0),
+            (4, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, transform, 0.0),
+        ]
+        return {
+            "data": np.array(rows, dtype=BOUNDING_BOX_3D_DTYPE),
+            "info": {
+                "idToLabels": labels,
+                "primPaths": ["/World/robot", "/World/unlabelled"],
+            },
+        }
+
+    async def test_a_prim_without_a_class_does_not_sink_the_capture(self):
+        """A semantic entry can carry no class at all - SimReady assets ship
+        them - and the annotator still reports a box for it. That one prim
+        must not cost the caller every other box in view."""
+        capture = self._two_captured_3d_boxes({"1": {"class": "robot"}, "4": {"": ""}})
+
+        with _capture_returning(capture):
+            boxes = await self.service.get_bounding_boxes(
+                "/World/Camera", (1, 1), "3D", []
+            )
+
+        self.assertEqual([box.label for box in boxes], ["robot"])
+
+    async def test_an_id_the_label_map_does_not_describe_is_skipped(self):
+        capture = self._two_captured_3d_boxes({"1": {"class": "robot"}})
+
+        with _capture_returning(capture):
+            boxes = await self.service.get_bounding_boxes(
+                "/World/Camera", (1, 1), "2D", []
+            )
+
+        self.assertEqual([box.label for box in boxes], ["robot"])
 
     async def test_a_3d_box_answers_in_millimetres_all_through(self):
         """The extent is a length like the translation, so it scales like one.
@@ -375,30 +417,126 @@ class TestCameraCaptureDataHandling(omni.kit.test.AsyncTestCase):
         self.assertEqual(pointcloud.normals, [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]])
 
 
+def _replicator_with_annotator(annotator, render_product):
+    replicator = mock.Mock()
+    replicator.create.render_product.return_value = render_product
+    replicator.AnnotatorRegistry.get_annotator.return_value = annotator
+    return replicator
+
+
 class TestCameraCaptureRetry(omni.kit.test.AsyncTestCase):
     async def test_capture_retries_until_annotator_has_data(self):
         annotator = mock.Mock()
         annotator.get_data.side_effect = [np.empty(0), np.ones((2, 2))]
         render_product = mock.Mock()
-        replicator = mock.Mock()
-        replicator.create.render_product.return_value = render_product
-        replicator.AnnotatorRegistry.get_annotator.return_value = annotator
-        replicator.orchestrator.step_async = mock.AsyncMock()
+        replicator = _replicator_with_annotator(annotator, render_product)
 
         with mock.patch.object(capture_service_module, "rep", replicator):
-            with mock.patch.object(
-                capture_service_module.SceneUtils,
-                "check_simulation",
-                return_value=(None, False),
-            ):
-                data = await CameraCaptureService()._capture_synthetic_data(
+            data = await CameraCaptureService()._capture_synthetic_data(
+                "/World/Camera", "distance_to_camera", (2, 2)
+            )
+
+        self.assertEqual(data.shape, (2, 2))
+        self.assertEqual(annotator.get_data.call_count, 2)
+        annotator.detach.assert_called_once_with(render_product)
+        render_product.destroy.assert_called_once()
+
+    async def test_capture_leaves_the_replicator_orchestrator_alone(self):
+        annotator = mock.Mock()
+        annotator.get_data.return_value = np.ones((2, 2))
+        replicator = _replicator_with_annotator(annotator, mock.Mock())
+
+        with mock.patch.object(capture_service_module, "rep", replicator):
+            await CameraCaptureService()._capture_synthetic_data(
+                "/World/Camera", "distance_to_camera", (2, 2)
+            )
+
+        self.assertEqual(replicator.orchestrator.mock_calls, [])
+
+    async def test_capture_without_data_raises_and_cleans_up(self):
+        annotator = mock.Mock()
+        annotator.get_data.return_value = np.empty(0)
+        render_product = mock.Mock()
+        replicator = _replicator_with_annotator(annotator, render_product)
+
+        with mock.patch.object(capture_service_module, "rep", replicator):
+            with self.assertRaises(RuntimeError):
+                await CameraCaptureService()._capture_synthetic_data(
                     "/World/Camera", "distance_to_camera", (2, 2)
                 )
 
-        self.assertEqual(data.shape, (2, 2))
-        self.assertEqual(replicator.orchestrator.step_async.await_count, 2)
+        self.assertEqual(
+            annotator.get_data.call_count, capture_service_module.CAPTURE_FRAME_LIMIT
+        )
         annotator.detach.assert_called_once_with(render_product)
         render_product.destroy.assert_called_once()
+
+
+def _bounding_boxes(count):
+    """A bounding-box capture carrying `count` rows, in the annotator's shape."""
+    return {
+        "data": np.zeros(count, dtype=[("semanticId", "<u4")]),
+        "info": {"idToLabels": {}, "primPaths": []},
+    }
+
+
+class TestCaptureWaitsForRows(omni.kit.test.AsyncTestCase):
+    """A fresh render product answers with the keys before it has the rows.
+
+    Its bounding-box annotator reports {"data": <empty>, "info": ...} for the
+    first few updates and only then the objects that are in frame, so the keys
+    alone do not say the capture is done.
+    """
+
+    async def test_an_empty_result_is_not_taken_for_the_answer(self):
+        annotator = mock.Mock()
+        annotator.get_data.side_effect = [
+            _bounding_boxes(0),
+            _bounding_boxes(0),
+            _bounding_boxes(0),
+            _bounding_boxes(21),
+        ]
+        replicator = _replicator_with_annotator(annotator, mock.Mock())
+
+        with mock.patch.object(capture_service_module, "rep", replicator):
+            data = await CameraCaptureService()._capture_synthetic_data(
+                "/World/Camera", "bounding_box_2d_tight", (2, 2)
+            )
+
+        self.assertEqual(len(data["data"]), 21)
+        self.assertEqual(annotator.get_data.call_count, 4)
+
+    async def test_a_camera_seeing_no_labels_answers_with_no_boxes(self):
+        annotator = mock.Mock()
+        annotator.get_data.return_value = _bounding_boxes(0)
+        render_product = mock.Mock()
+        replicator = _replicator_with_annotator(annotator, render_product)
+
+        with mock.patch.object(capture_service_module, "rep", replicator):
+            data = await CameraCaptureService()._capture_synthetic_data(
+                "/World/Camera", "bounding_box_3d", (2, 2)
+            )
+
+        self.assertEqual(len(data["data"]), 0)
+        self.assertEqual(
+            annotator.get_data.call_count,
+            capture_service_module.EMPTY_RESULT_SETTLE_FRAMES,
+        )
+        annotator.detach.assert_called_once_with(render_product)
+        render_product.destroy.assert_called_once()
+
+    async def test_a_picture_is_still_answered_on_its_first_frame(self):
+        annotator = mock.Mock()
+        annotator.get_data.return_value = np.ones((2, 2))
+        replicator = _replicator_with_annotator(annotator, mock.Mock())
+
+        with mock.patch.object(capture_service_module, "rep", replicator):
+            data = await CameraCaptureService()._capture_synthetic_data(
+                "/World/Camera", "LdrColor", (2, 2)
+            )
+
+        self.assertEqual(data.shape, (2, 2))
+        self.assertEqual(annotator.get_data.call_count, 1)
 
 
 class TestDepthColourRamp(omni.kit.test.AsyncTestCase):
