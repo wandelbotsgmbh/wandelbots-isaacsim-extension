@@ -33,7 +33,8 @@ from wandelbots.omni.ui.wb_theme import (
     build_tooltip,
 )
 from wandelbots.omni.ui.utils import defer_call, weak_cb
-from wandelbots.omni.utils.auth import get_auth_configs
+from wandelbots.omni.nova_sdk.errors import NovaSdkError
+from wandelbots.omni.nova_sdk.session import session
 
 from wandelbots.omni.ui.widgets.collapsible_section import CollapsibleSection
 from wandelbots.omni.ui.widgets.section_divider import section_divider
@@ -149,9 +150,8 @@ class NOVAInstanceListUIBuilder(BaseUIBuilder):
                 self._content_body = ui.VStack(spacing=SECTION_GAP)
                 with self._content_body:
                     self._header_container = ui.VStack(height=0)
-                    # The combined add-instance section is inset to line up with
-                    # the Cloud Instances card (nested two levels deep), and
-                    # right-inset to match that card's border.
+                    # The add-instance section lines up with the instance cards
+                    # inside "Added Instances", on both sides.
                     with ui.HStack(height=0):
                         ui.Spacer(width=SECTION_NEST_INSET)
                         self._add_instance_container = ui.VStack(height=0)
@@ -231,10 +231,10 @@ class NOVAInstanceListUIBuilder(BaseUIBuilder):
         with self._header_container:
             with ui.VStack(spacing=0):
                 ui.Spacer(height=8)
-                # Trailing Spacer(3) lands the refresh icon's right edge on the
-                # Cloud Instances card border (nested two levels in from the edge).
+                # The heading and the refresh icon end where the cards do: the
+                # inset of the cards plus their own 1 px margin.
                 with ui.HStack(height=20, spacing=0):
-                    ui.Spacer(width=5)
+                    ui.Spacer(width=SECTION_NEST_INSET + 1)
                     ui.Label("Wandelbots NOVA Instances", style=HEADER_LABEL_STYLE)
                     ui.Spacer()
                     IconButton(
@@ -242,7 +242,7 @@ class NOVAInstanceListUIBuilder(BaseUIBuilder):
                         tooltip="Click to refresh instance data",
                         clicked_fn=weak_cb(self, "_refresh_data"),
                     )
-                    ui.Spacer(width=3)
+                    ui.Spacer(width=SECTION_EDGE_INSET + 1)
 
     def _display_add_instance(self):
         if self._add_instance_container is None:
@@ -623,7 +623,7 @@ class NOVAInstanceListUIBuilder(BaseUIBuilder):
 
             # Provider containers come from the (local) auth-config list; each
             # starts empty and is filled in by the async cloud load.
-            auth_config_ids = list(get_auth_configs().keys())
+            auth_config_ids = self._provider_identifiers()
             multi_provider = len(auth_config_ids) > 1
             self._cloud_instances = {
                 auth_config_id: CloudInstances(
@@ -721,11 +721,18 @@ class NOVAInstanceListUIBuilder(BaseUIBuilder):
         # above; refresh it through the debounced path.
         self._on_connection_changed()
 
+    def _provider_identifiers(self) -> list[str]:
+        try:
+            return [entry.identifier for entry in session().provider_entries()]
+        except NovaSdkError as error:
+            carb.log_error(f"The sign-in providers are not available: {error}")
+            return []
+
     def _get_auth_config_name(self, auth_config_id: str) -> str:
-        auth_config = get_auth_configs().get(auth_config_id)
-        if auth_config is None:
-            raise ValueError(f"No auth config named {auth_config_id}.")
-        return auth_config.name
+        for entry in session().provider_entries():
+            if entry.identifier == auth_config_id:
+                return entry.name
+        raise ValueError(f"No auth config named {auth_config_id}.")
 
     def _on_host_submitted(self, model):
         self._on_add_custom_instance()
@@ -738,9 +745,8 @@ class NOVAInstanceListUIBuilder(BaseUIBuilder):
         text_input = host_input.model.get_value_as_string().strip()
 
         try:
-            host_address = self._instances_service.validate_host(text_input)
-            host_address = f"{host_address}".replace("https://", "").replace(
-                "http://", ""
+            custom_instance = self._instances_service.custom_instance_from_input(
+                text_input
             )
         except ValueError as e:
             carb.log_verbose(f"Invalid host address: {e}")
@@ -749,15 +755,15 @@ class NOVAInstanceListUIBuilder(BaseUIBuilder):
             return
 
         try:
-            custom_instance = NOVACustomInstance(host=host_address, name=host_address)
             self._instances_service.add_custom_instance(custom_instance)
-            host_input.model.set_value("")
-            self._host_error_message = ""
-            defer_call(self._refresh_data)
-        except Exception as e:
+        except (ValueError, NovaSdkError) as e:
             carb.log_verbose(f"Failed to add custom instance: {e}")
             self._host_error_message = f"Failed to add custom instance: {e}"
             self._display_add_instance()
+            return
+        host_input.model.set_value("")
+        self._host_error_message = ""
+        defer_call(self._refresh_data)
 
     def _on_remove_custom_instance(self, instance: NOVACustomInstance) -> None:
         carb.log_info(f"Removing instance: {instance.display_name}")

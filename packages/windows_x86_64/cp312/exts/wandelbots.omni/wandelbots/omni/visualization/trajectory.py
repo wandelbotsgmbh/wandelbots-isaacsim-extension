@@ -1,7 +1,6 @@
 import contextlib
 from collections.abc import Iterator
-from typing import Annotated, TypeVar, Union, overload
-import carb
+from typing import Annotated, Any, TypeVar, Union, overload
 import omni.usd
 from pxr import Tf, Usd, UsdGeom, Gf, Sdf
 from pydantic import conlist
@@ -10,6 +9,8 @@ from wandelbots.omni.utils.scene import SceneUtils
 from wandelbots.omni.datatypes import WSPose
 from wandelbots.omni.visualization.models import (
     ColorInput,
+    CustomPrim,
+    GizmoPrim,
     SpherePrim,
     TrajectoryData,
     TrajectoryObject,
@@ -37,57 +38,77 @@ def _session_edit_target(stage: Usd.Stage) -> Iterator[None]:
 # Type variable for generic helper methods
 DataT = TypeVar("DataT")
 
+MARKER_PREFIX = "marker_"
+
+
+def _set_visibility(prim: Usd.Prim, visible: bool) -> None:
+    token = UsdGeom.Tokens.inherited if visible else UsdGeom.Tokens.invisible
+    UsdGeom.Imageable(prim).CreateVisibilityAttr().Set(token)
+
+
+def _marker_index(prim: Usd.Prim) -> int | None:
+    name = prim.GetName()
+    if not name.startswith(MARKER_PREFIX):
+        return None
+    try:
+        return int(name[len(MARKER_PREFIX) :])
+    except ValueError:
+        return None
+
+
+def _read_attribute(prim: Usd.Prim, name: str, default: Any) -> Any:
+    attribute = prim.GetAttribute(name)
+    return attribute.Get() if attribute.IsValid() else default
+
+
+def _to_rgb_bytes(color: Gf.Vec3f) -> tuple[int, int, int]:
+    return (int(color[0] * 255), int(color[1] * 255), int(color[2] * 255))
+
+
+def _read_poses(trajectory_prim: Usd.Prim) -> list[list[float]]:
+    pose_values = _read_attribute(trajectory_prim, "trajectory:poses", [])
+    if not pose_values:
+        return []
+    # TrajectoryObject.poses is a list of 6-value lists; zip yields
+    # tuples, which pydantic was quietly converting.
+    return [list(pose) for pose in zip(*[iter(pose_values)] * 6)]
+
+
+def _read_color(trajectory_prim: Usd.Prim) -> ColorInput:
+    if _read_attribute(trajectory_prim, "trajectory:color_per_segment", False):
+        colors = _read_attribute(trajectory_prim, "trajectory:color", [])
+        return [_to_rgb_bytes(color) for color in colors] or [(255, 255, 255)]
+    return _to_rgb_bytes(
+        _read_attribute(trajectory_prim, "trajectory:color", Gf.Vec3f(1.0, 1.0, 1.0))
+    )
+
+
+def _read_width(trajectory_prim: Usd.Prim) -> float | list[float]:
+    default = (
+        [20.0]
+        if _read_attribute(trajectory_prim, "trajectory:width_per_segment", False)
+        else 20.0
+    )
+    width: float | list[float] = _read_attribute(
+        trajectory_prim, "trajectory:width", default
+    )
+    return width
+
 
 class TrajectoryBuilder:
-    def _draw_per_vertex_data_curve(
-        self,
-        stage: Usd.Stage,
-        curve_path: str,
-        waypoints: list[tuple[float, float, float]],
-        width: Union[float, list[float]],
-        color: Union[Gf.Vec3f, list[Gf.Vec3f]],
-    ) -> None:
-        # Remove any existing curves at this path first (including segments)
-        if stage.GetPrimAtPath(curve_path):
-            stage.RemovePrim(curve_path)
+    """Draws trajectories as BasisCurves under ``<parent>/trajectories/<name>``.
 
-        # Get the trajectory Xform (parent of the curve_path)
-        trajectory_path = "/".join(curve_path.split("/")[:-1])
-        trajectory_xform_prim = stage.GetPrimAtPath(trajectory_path)
+    Every prim is written in place and hidden instead of removed while it may
+    be drawn again: PhysX on the GPU faults (CUDA error 700, Isaac Sim 6.1)
+    when a prim is removed and defined again while its scene is alive, and a
+    replan draws while the robot runs. Only remove_trajectory() and
+    remove_markers() delete prims.
+    """
 
-        # Create a single continuous curve with per-vertex properties
-        curve: UsdGeom.BasisCurves = UsdGeom.BasisCurves.Define(stage, curve_path)
-        curve.CreatePointsAttr(waypoints)
-        curve.CreateCurveVertexCountsAttr([len(waypoints)])
-        curve.CreateTypeAttr(UsdGeom.Tokens.linear)
-
-        # Set per-vertex colors using PrimvarsAPI with vertex interpolation
-        if isinstance(color, list):
-            vertex_colors = self._map_segments_to_vertices(color, len(waypoints))
-
-            curve_prim = curve.GetPrim()
-            primvars_api = UsdGeom.PrimvarsAPI(curve_prim)
-            color_primvar = primvars_api.CreatePrimvar(
-                "displayColor", Sdf.ValueTypeNames.Color3fArray
-            )
-            color_primvar.Set(vertex_colors)
-            color_primvar.SetInterpolation("vertex")  # per-vertex color interpolation
-        else:
-            curve.CreateDisplayColorAttr([color])
-
-        # Calculate per-vertex widths from per-segment widths
-        if isinstance(width, list):
-            vertex_widths = self._map_segments_to_vertices(width, len(waypoints))
-            # Convert mm to meters
-            vertex_widths = [w / 1000 for w in vertex_widths]
-            curve.CreateWidthsAttr(vertex_widths)
-        else:
-            curve.CreateWidthsAttr([width / 1000] * len(waypoints))
-
-        # Group the curve under the trajectory Xform for unified selection
-        if trajectory_xform_prim.IsValid():
-            # Set the trajectory Xform as the "group" for selection
-            trajectory_xform_prim.SetMetadata("kind", "group")
+    #: Where each trajectory was drawn, shared by every builder because
+    #: get_trajectory_builder() makes a new one per call. A path is checked
+    #: against the prim's name before use, so a stale entry costs one walk.
+    _trajectory_paths_by_name: dict[str, str] = {}
 
     def draw_curve(
         self,
@@ -96,25 +117,55 @@ class TrajectoryBuilder:
         width: Union[float, list[float]],
         color: Union[Gf.Vec3f, list[Gf.Vec3f]],
     ) -> None:
+        """Author the curve at *curve_path*, rewriting an existing prim in place."""
         stage = omni.usd.get_context().get_stage()
+        curve = UsdGeom.BasisCurves.Define(stage, curve_path)
+        curve.CreatePointsAttr().Set(waypoints)
+        curve.CreateCurveVertexCountsAttr().Set([len(waypoints)])
+        curve.CreateTypeAttr().Set(UsdGeom.Tokens.linear)
+        vertex_widths = (
+            self._map_segments_to_vertices(width, len(waypoints))
+            if isinstance(width, list)
+            else [width] * len(waypoints)
+        )
+        curve.CreateWidthsAttr().Set(
+            [SceneUtils.millimeters_to_stage_value(w, stage) for w in vertex_widths]
+        )
+        self._set_display_color(curve, color, len(waypoints))
+        trajectory_prim = curve.GetPrim().GetParent()
+        if trajectory_prim.IsValid():
+            # The trajectory Xform is the selection group of its curve.
+            trajectory_prim.SetMetadata("kind", "group")
 
-        # If at least one properties provides a list of values which are applied along the curve,
-        # set the curve structure to one property per vertex instead of on property for the whole curve.
-        if isinstance(color, list) or isinstance(width, list):
-            self._draw_per_vertex_data_curve(stage, curve_path, waypoints, width, color)
-        else:
-            # Single curve with uniform color (original behavior)
+    def _set_display_color(
+        self,
+        curve: UsdGeom.BasisCurves,
+        color: Union[Gf.Vec3f, list[Gf.Vec3f]],
+        vertex_count: int,
+    ) -> None:
+        # One primvar for both cases, so a redraw can switch between a gradient
+        # and a single color without leaving stale values behind.
+        primvar = UsdGeom.PrimvarsAPI(curve.GetPrim()).CreatePrimvar(
+            "displayColor", Sdf.ValueTypeNames.Color3fArray
+        )
+        if isinstance(color, list):
+            primvar.Set(self._map_segments_to_vertices(color, vertex_count))
+            primvar.SetInterpolation(UsdGeom.Tokens.vertex)
+            return
+        primvar.Set([color])
+        primvar.SetInterpolation(UsdGeom.Tokens.constant)
 
-            # Remove any existing curve at this path first
-            if stage.GetPrimAtPath(curve_path):
-                stage.RemovePrim(curve_path)
+    @staticmethod
+    def _curve_waypoints(
+        stage: Usd.Stage, poses: list[list[float]]
+    ) -> list[tuple[float, float, float]]:
+        def stage_value(value: float) -> float:
+            return SceneUtils.millimeters_to_stage_value(value, stage)
 
-            curve = UsdGeom.BasisCurves.Define(stage, curve_path)
-            curve.CreatePointsAttr(waypoints)
-            curve.CreateCurveVertexCountsAttr([len(waypoints)])
-            curve.CreateTypeAttr(UsdGeom.Tokens.linear)
-            curve.CreateWidthsAttr([width / 1000] * len(waypoints))
-            curve.CreateDisplayColorAttr([color])
+        return [
+            (stage_value(pose[0]), stage_value(pose[1]), stage_value(pose[2]))
+            for pose in poses
+        ]
 
     def rgb_to_vec3f(self, rgb: tuple[int, int, int]) -> Gf.Vec3f:
         return Gf.Vec3f(rgb[0] / 255.0, rgb[1] / 255.0, rgb[2] / 255.0)
@@ -242,59 +293,66 @@ class TrajectoryBuilder:
     ) -> None:
         stage = omni.usd.get_context().get_stage()
         trajectory_prim = stage.GetPrimAtPath(trajectory_path)
+        self._trajectory_paths_by_name[name] = trajectory_path
 
-        trajectory_prim.CreateAttribute(
-            "trajectory:name", Sdf.ValueTypeNames.String
-        ).Set(name)
+        self._set_attribute(
+            trajectory_prim, "trajectory:name", Sdf.ValueTypeNames.String, name
+        )
+        self._set_attribute(
+            trajectory_prim,
+            "trajectory:poses",
+            Sdf.ValueTypeNames.FloatArray,
+            [value for pose in poses for value in pose],
+        )
 
-        flat_poses = [val for pose in poses for val in pose]
-        trajectory_prim.CreateAttribute(
-            "trajectory:poses", Sdf.ValueTypeNames.FloatArray
-        ).Set(flat_poses)
-
-        # Store color - handle both single tuple and list of tuples
-        if isinstance(trajectory_options.color, list):
-            # Convert RGB tuples to Vec3f and store as array
-            color_vec3fs = [
-                Gf.Vec3f(r / 255.0, g / 255.0, b / 255.0)
-                for r, g, b in trajectory_options.color
-            ]
-            trajectory_prim.CreateAttribute(
-                "trajectory:color", Sdf.ValueTypeNames.Float3Array
-            ).Set(color_vec3fs)
-            # Store flag to indicate this is per-segment data
-            trajectory_prim.CreateAttribute(
-                "trajectory:color_per_segment", Sdf.ValueTypeNames.Bool
-            ).Set(True)
+        color = trajectory_options.color
+        if isinstance(color, list):
+            self._set_attribute(
+                trajectory_prim,
+                "trajectory:color",
+                Sdf.ValueTypeNames.Float3Array,
+                [self.rgb_to_vec3f(rgb) for rgb in color],
+            )
         else:
-            # Store as single color
-            r, g, b = trajectory_options.color
-            color_vec3f = Gf.Vec3f(r / 255.0, g / 255.0, b / 255.0)
-            trajectory_prim.CreateAttribute(
-                "trajectory:color", Sdf.ValueTypeNames.Float3
-            ).Set(color_vec3f)
-            trajectory_prim.CreateAttribute(
-                "trajectory:color_per_segment", Sdf.ValueTypeNames.Bool
-            ).Set(False)
+            self._set_attribute(
+                trajectory_prim,
+                "trajectory:color",
+                Sdf.ValueTypeNames.Float3,
+                self.rgb_to_vec3f(color),
+            )
+        self._set_attribute(
+            trajectory_prim,
+            "trajectory:color_per_segment",
+            Sdf.ValueTypeNames.Bool,
+            isinstance(color, list),
+        )
 
-        # Store width - handle both single value and list of values
-        if isinstance(trajectory_options.width, list):
-            # Store as array for per-segment widths
-            trajectory_prim.CreateAttribute(
-                "trajectory:width", Sdf.ValueTypeNames.FloatArray
-            ).Set(trajectory_options.width)
-            # Store flag to indicate this is per-segment data
-            trajectory_prim.CreateAttribute(
-                "trajectory:width_per_segment", Sdf.ValueTypeNames.Bool
-            ).Set(True)
-        else:
-            # Store as single width
-            trajectory_prim.CreateAttribute(
-                "trajectory:width", Sdf.ValueTypeNames.Float
-            ).Set(trajectory_options.width)
-            trajectory_prim.CreateAttribute(
-                "trajectory:width_per_segment", Sdf.ValueTypeNames.Bool
-            ).Set(False)
+        width = trajectory_options.width
+        self._set_attribute(
+            trajectory_prim,
+            "trajectory:width",
+            Sdf.ValueTypeNames.FloatArray
+            if isinstance(width, list)
+            else Sdf.ValueTypeNames.Float,
+            width,
+        )
+        self._set_attribute(
+            trajectory_prim,
+            "trajectory:width_per_segment",
+            Sdf.ValueTypeNames.Bool,
+            isinstance(width, list),
+        )
+
+    @staticmethod
+    def _set_attribute(
+        prim: Usd.Prim, name: str, type_name: Sdf.ValueTypeName, value: object
+    ) -> None:
+        # A gradient and a single color store as different types; on a redraw
+        # the old attribute has to go before the new type can be created.
+        attribute = prim.GetAttribute(name)
+        if attribute and attribute.GetTypeName() != type_name:
+            prim.RemoveProperty(name)
+        prim.CreateAttribute(name, type_name).Set(value)
 
     @staticmethod
     def _apply_container_pose(
@@ -320,41 +378,78 @@ class TrajectoryBuilder:
             trajectory_path, WSPose(pose=list(container_pose)), stage=stage
         )
 
-    def create_trajectory(self, trajectory_data: TrajectoryData) -> None:
-        stage = omni.usd.get_context().get_stage()
-        parent_prim_path = trajectory_data.parent_prim_path
+    @staticmethod
+    def _container_path(parent_prim_path: str, name: str) -> str:
+        return f"{parent_prim_path}/trajectories/{Tf.MakeValidIdentifier(name)}"
 
+    @staticmethod
+    def _trajectory_paths(trajectory_data: TrajectoryData) -> tuple[str, str, str]:
+        """The sanitized name, the container path and the curve path."""
         name = Tf.MakeValidIdentifier(trajectory_data.name)
-        trajectory_path = f"{parent_prim_path}/trajectories/{name}"
-        curve_path = f"{trajectory_path}/curve"
+        trajectory_path = TrajectoryBuilder._container_path(
+            trajectory_data.parent_prim_path, name
+        )
+        return name, trajectory_path, f"{trajectory_path}/curve"
+
+    def set_container_pose(
+        self, parent_prim_path: str, name: str, container_pose: list[float]
+    ) -> bool:
+        """Move a drawn trajectory, its curve and markers, to *container_pose*
+        (mm and rotation vector, relative to *parent_prim_path*) without drawing it
+        again. False when no trajectory of that name hangs from that prim."""
+        stage = omni.usd.get_context().get_stage()
+        path = self._container_path(parent_prim_path, name)
+        if stage is None or not stage.GetPrimAtPath(path).IsValid():
+            return False
+        with _session_edit_target(stage):
+            self._apply_container_pose(stage, path, container_pose)
+        return True
+
+    @staticmethod
+    def _require_two_poses(trajectory_data: TrajectoryData) -> None:
+        if len(trajectory_data.poses) < 2:
+            raise ValueError("Trajectory must have at least 2 poses")
+
+    def _author_container(
+        self, stage: Usd.Stage, trajectory_data: TrajectoryData, trajectory_path: str
+    ) -> None:
+        stage.DefinePrim(f"{trajectory_data.parent_prim_path}/trajectories", "Scope")
+        container = UsdGeom.Xform.Define(stage, trajectory_path)
+        # A container hidden by set_trajectory_visible() comes back with its new curve.
+        _set_visibility(container.GetPrim(), True)
+        self._apply_container_pose(
+            stage, trajectory_path, trajectory_data.container_pose
+        )
+
+    def _author_curve(
+        self, stage: Usd.Stage, trajectory_data: TrajectoryData, curve_path: str
+    ) -> None:
+        width, color = self._process_trajectory_options(
+            trajectory_data.options, len(trajectory_data.poses) - 1
+        )
+        self.draw_curve(
+            curve_path=curve_path,
+            waypoints=self._curve_waypoints(stage, trajectory_data.poses),
+            width=width,
+            color=color,
+        )
+
+    def create_trajectory(self, trajectory_data: TrajectoryData) -> None:
+        """Create a new trajectory; a trajectory of that name must not exist yet."""
+        stage = omni.usd.get_context().get_stage()
+        name, trajectory_path, curve_path = self._trajectory_paths(trajectory_data)
         if stage.GetPrimAtPath(curve_path):
             raise ValueError(f"Trajectory '{name}' already exists")
+        self.draw_trajectory(trajectory_data)
 
+    def draw_trajectory(self, trajectory_data: TrajectoryData) -> None:
+        """Create the trajectory, or rewrite the one of that name in place."""
+        stage = omni.usd.get_context().get_stage()
+        name, trajectory_path, curve_path = self._trajectory_paths(trajectory_data)
+        self._require_two_poses(trajectory_data)
         with _session_edit_target(stage):
-            stage.DefinePrim(f"{parent_prim_path}/trajectories", "Scope")
-            if not stage.GetPrimAtPath(trajectory_path):
-                UsdGeom.Xform.Define(stage, trajectory_path)
-            self._apply_container_pose(
-                stage, trajectory_path, trajectory_data.container_pose
-            )
-
-            num_segments = len(trajectory_data.poses) - 1
-            if num_segments < 1:
-                raise ValueError("Trajectory must have at least 2 poses")
-
-            width, color = self._process_trajectory_options(
-                trajectory_data.options, num_segments
-            )
-
-            curve_waypoints = [
-                (x / 1000, y / 1000, z / 1000) for x, y, z, *_ in trajectory_data.poses
-            ]
-            self.draw_curve(
-                curve_path=curve_path,
-                waypoints=curve_waypoints,
-                width=width,
-                color=color,
-            )
+            self._author_container(stage, trajectory_data, trajectory_path)
+            self._author_curve(stage, trajectory_data, curve_path)
             self._register_trajectory(
                 name=name,
                 trajectory_path=trajectory_path,
@@ -365,7 +460,7 @@ class TrajectoryBuilder:
     async def create_trajectory_async(self, trajectory_data: TrajectoryData) -> None:
         """Build a trajectory curve without blocking the main thread.
 
-        Same result as ``create_trajectory`` but yields to the Kit update loop
+        Same result as ``draw_trajectory`` but yields to the Kit update loop
         between phases so the viewport/UI stays responsive while a large curve is
         authored. The visible geometry is drawn before the (non-visual)
         persistence metadata so the curve appears as early as possible.
@@ -373,49 +468,21 @@ class TrajectoryBuilder:
         import omni.kit.app
 
         stage = omni.usd.get_context().get_stage()
-        parent_prim_path = trajectory_data.parent_prim_path
-
-        name = Tf.MakeValidIdentifier(trajectory_data.name)
-        trajectory_path = f"{parent_prim_path}/trajectories/{name}"
-        curve_path = f"{trajectory_path}/curve"
-        if stage.GetPrimAtPath(curve_path):
-            carb.log_info(f"Trajectory '{name}' curve already exists - redrawing it.")
-
-        num_segments = len(trajectory_data.poses) - 1
-        if num_segments < 1:
-            raise ValueError("Trajectory must have at least 2 poses")
+        name, trajectory_path, curve_path = self._trajectory_paths(trajectory_data)
+        self._require_two_poses(trajectory_data)
 
         # Yield first so the UI (e.g. the progress bar) updates before any
         # authoring work starts on the main thread.
         await omni.kit.app.get_app().next_update_async()
 
-        # Phase 1: container prims.
         with _session_edit_target(stage):
-            stage.DefinePrim(f"{parent_prim_path}/trajectories", "Scope")
-            if not stage.GetPrimAtPath(trajectory_path):
-                UsdGeom.Xform.Define(stage, trajectory_path)
-            self._apply_container_pose(
-                stage, trajectory_path, trajectory_data.container_pose
-            )
+            self._author_container(stage, trajectory_data, trajectory_path)
         await omni.kit.app.get_app().next_update_async()
 
-        # Phase 2: visible curve geometry + per-vertex color/width.
-        width, color = self._process_trajectory_options(
-            trajectory_data.options, num_segments
-        )
-        curve_waypoints = [
-            (x / 1000, y / 1000, z / 1000) for x, y, z, *_ in trajectory_data.poses
-        ]
         with _session_edit_target(stage):
-            self.draw_curve(
-                curve_path=curve_path,
-                waypoints=curve_waypoints,
-                width=width,
-                color=color,
-            )
+            self._author_curve(stage, trajectory_data, curve_path)
         await omni.kit.app.get_app().next_update_async()
 
-        # Phase 3: persistence/listing metadata (not needed for display).
         with _session_edit_target(stage):
             self._register_trajectory(
                 name=name,
@@ -462,11 +529,10 @@ class TrajectoryBuilder:
 
         stage = omni.usd.get_context().get_stage()
         with _session_edit_target(stage):
-            curve_waypoints = [(x / 1000, y / 1000, z / 1000) for x, y, z, *_ in poses]
             curve_path = f"{trajectory_path}/curve"
             self.draw_curve(
                 curve_path=curve_path,
-                waypoints=curve_waypoints,
+                waypoints=self._curve_waypoints(stage, poses),
                 width=processed_width,
                 color=processed_color,
             )
@@ -479,161 +545,155 @@ class TrajectoryBuilder:
 
     def list_trajectories(self) -> list[TrajectoryObject]:
         stage = omni.usd.get_context().get_stage()
+        if stage is None:
+            # A closed stage took its curves with it.
+            return []
         trajectories = []
         processed_names = set()  # Track processed trajectory names to avoid duplicates
 
         for prim in stage.Traverse():
             if prim.GetTypeName() != "BasisCurves":
                 continue
-
-            # Check if this is a trajectory curve (should be direct child of trajectory Xform)
-            trajectory_prim = prim.GetParent()
-
-            # Check if this prim has trajectory attributes
-            if not trajectory_prim.IsValid():
+            # A trajectory curve is a direct child of its trajectory Xform.
+            trajectory = self._read_trajectory(prim.GetParent())
+            if trajectory is None or trajectory.name in processed_names:
                 continue
-
-            name_attr = trajectory_prim.GetAttribute("trajectory:name")
-            if not name_attr.IsValid():
-                continue
-
-            name = name_attr.Get()
-            if not name or name in processed_names:
-                continue
-
-            processed_names.add(name)
-
-            poses_attr = trajectory_prim.GetAttribute("trajectory:poses")
-            raw_vals = poses_attr.Get() if poses_attr.IsValid() else []
-            # TrajectoryObject.poses is a list of 6-value lists; zip yields
-            # tuples, which pydantic was quietly converting.
-            poses = (
-                [list(pose) for pose in zip(*[iter(raw_vals)] * 6)] if raw_vals else []
-            )
-
-            # Read color data - handle both single and per-segment formats
-            color_per_segment_attr = trajectory_prim.GetAttribute(
-                "trajectory:color_per_segment"
-            )
-            color_per_segment = (
-                color_per_segment_attr.Get()
-                if color_per_segment_attr.IsValid()
-                else False
-            )
-
-            color: ColorInput
-            if color_per_segment:
-                # Read per-segment colors as Vec3f array and convert back to RGB tuples
-                color_attr = trajectory_prim.GetAttribute("trajectory:color")
-                color_vec3fs = color_attr.Get() if color_attr.IsValid() else []
-                # Convert Vec3f back to RGB tuples (0-255 range)
-                color = (
-                    [
-                        (int(vec3f[0] * 255), int(vec3f[1] * 255), int(vec3f[2] * 255))
-                        for vec3f in color_vec3fs
-                    ]
-                    if color_vec3fs
-                    else [(255, 255, 255)]
-                )
-            else:
-                # Read single color as Vec3f and convert back to RGB tuple
-                color_attr = trajectory_prim.GetAttribute("trajectory:color")
-                color_vec3f = (
-                    color_attr.Get()
-                    if color_attr.IsValid()
-                    else Gf.Vec3f(1.0, 1.0, 1.0)
-                )
-                color = (
-                    int(color_vec3f[0] * 255),
-                    int(color_vec3f[1] * 255),
-                    int(color_vec3f[2] * 255),
-                )
-
-            # Read width data - handle both single and per-segment formats
-            width_per_segment_attr = trajectory_prim.GetAttribute(
-                "trajectory:width_per_segment"
-            )
-            width_per_segment = (
-                width_per_segment_attr.Get()
-                if width_per_segment_attr.IsValid()
-                else False
-            )
-
-            if width_per_segment:
-                # Read per-segment widths
-                width_attr = trajectory_prim.GetAttribute("trajectory:width")
-                width = width_attr.Get() if width_attr.IsValid() else [20.0]
-            else:
-                # Read single width
-                width_attr = trajectory_prim.GetAttribute("trajectory:width")
-                width = width_attr.Get() if width_attr.IsValid() else 20.0
-
-            trajectories.append(
-                TrajectoryObject(
-                    name=name,
-                    path=trajectory_prim.GetPath().pathString,
-                    poses=poses,
-                    options=TrajectoryOptions(color=color, width=width),
-                )
-            )
+            processed_names.add(trajectory.name)
+            trajectories.append(trajectory)
         return trajectories
 
+    @staticmethod
+    def _read_trajectory(trajectory_prim: Usd.Prim) -> TrajectoryObject | None:
+        """The trajectory the Xform holds, or None for a prim that holds none."""
+        if not trajectory_prim or not trajectory_prim.IsValid():
+            return None
+        name = _read_attribute(trajectory_prim, "trajectory:name", None)
+        if not name:
+            return None
+        return TrajectoryObject(
+            name=name,
+            path=trajectory_prim.GetPath().pathString,
+            poses=_read_poses(trajectory_prim),
+            options=TrajectoryOptions(
+                color=_read_color(trajectory_prim), width=_read_width(trajectory_prim)
+            ),
+        )
+
     def remove_trajectory(self, name: str) -> None:
-        is_valid, error_msg = self.is_trajectory_valid(name)
-        if not is_valid:
-            raise KeyError(error_msg or f"Trajectory '{name}' not created yet")
-        trajectory = self.get_trajectory(name)
+        trajectory_path = self.trajectory_path(name)
         stage = omni.usd.get_context().get_stage()
         with _session_edit_target(stage):
-            stage.RemovePrim(trajectory.path)
+            stage.RemovePrim(trajectory_path)
+        self._trajectory_paths_by_name.pop(name, None)
+
+    def set_trajectory_visible(self, name: str, visible: bool) -> None:
+        """Hide or show a drawn trajectory with its markers, keeping its prims."""
+        trajectory_path = self.trajectory_path(name)
+        stage = omni.usd.get_context().get_stage()
+        with _session_edit_target(stage):
+            _set_visibility(stage.GetPrimAtPath(trajectory_path), visible)
+
+    def trajectory_path(self, name: str) -> str:
+        """The prim path of the trajectory, without reading its poses."""
+        # The path it was drawn at first: walking the whole stage runs on every
+        # replan, hide and recolour of every card.
+        stage = omni.usd.get_context().get_stage()
+        known_path = self._trajectory_paths_by_name.get(name)
+        if stage is not None and known_path:
+            known_prim = stage.GetPrimAtPath(known_path)
+            if known_prim and known_prim.GetAttribute("trajectory:name").Get() == name:
+                return known_path
+        trajectory = next((t for t in self.list_trajectories() if t.name == name), None)
+        if trajectory is None:
+            raise KeyError(f"Trajectory '{name}' not found")
+        self._trajectory_paths_by_name[name] = trajectory.path
+        return trajectory.path
 
     def get_trajectory(self, name: str) -> TrajectoryObject:
-        trajectories = self.list_trajectories()
-        trajectory = next((t for t in trajectories if t.name == name), None)
+        stage = omni.usd.get_context().get_stage()
+        trajectory = self._read_trajectory(
+            stage.GetPrimAtPath(self.trajectory_path(name))
+        )
         if trajectory is None:
             raise KeyError(f"Trajectory '{name}' not found")
         return trajectory
 
     def create_marker(self, name: str, marker_data: TrajectoryMarker) -> None:
-        is_valid, error_msg = self.is_trajectory_valid(name)
-        if not is_valid:
-            raise KeyError(error_msg or f"Trajectory '{name}' not created yet")
-        trajectory = self.get_trajectory(name)
-        trajectory_path = trajectory.path
+        """Place one marker per pose, reusing the marker prims of an earlier
+        call and hiding the ones no longer needed.
 
+        A marker keeps the kind it was first drawn with; call remove_markers()
+        before switching between gizmo, custom and sphere markers.
+        """
         stage = omni.usd.get_context().get_stage()
-        markers_base_path = f"{trajectory_path}/markers"
+        markers_base_path = f"{self.trajectory_path(name)}/markers"
         with _session_edit_target(stage):
+            if not marker_data.poses and not stage.GetPrimAtPath(markers_base_path):
+                return
             UsdGeom.Xform.Define(stage, markers_base_path)
-            # Local import to avoid a circular import: the trajectory_planner UI
+            for index, pose in enumerate(marker_data.poses):
+                self._author_marker(
+                    stage,
+                    f"{markers_base_path}/{MARKER_PREFIX}{index}",
+                    marker_data.prim,
+                    pose,
+                )
+            self._hide_markers_from(stage, markers_base_path, len(marker_data.poses))
+
+    def _author_marker(
+        self,
+        stage: Usd.Stage,
+        marker_path: str,
+        marker_prim: GizmoPrim | CustomPrim | SpherePrim,
+        pose: list[float],
+    ) -> None:
+        is_new = not stage.GetPrimAtPath(marker_path)
+        if is_new and marker_prim.type == "gizmo":
+            # Local import to avoid a circular import: the command_routine_planner UI
             # package imports this visualization layer (planning_orchestrator).
-            from wandelbots.omni.ui.tool.trajectory_planner.pose_utils import (
+            from wandelbots.omni.utils.pose_prim import (
                 embed_gizmo,
             )
 
-            for i, pose in enumerate(marker_data.poses):
-                marker_path = f"{markers_base_path}/marker_{i}"
-                # Attach the gizmo first: it replaces the prim spec, so it must run
-                # before the xformOps are added below.
-                if marker_data.prim.type == "gizmo":
-                    embed_gizmo(stage, marker_path)
+            # The gizmo replaces the prim spec, so it goes in before the xformOps.
+            embed_gizmo(stage, marker_path)
 
-                xform = UsdGeom.Xform.Define(stage, marker_path)
-                ops = {op.GetOpName() for op in xform.GetOrderedXformOps()}
-                if "xformOp:translate" not in ops:
-                    xform.AddTranslateOp()
-                if "xformOp:orient" not in ops:
-                    xform.AddOrientOp()
-                if "xformOp:scale" not in ops:
-                    xform.AddScaleOp()
+        xform = UsdGeom.Xform.Define(stage, marker_path)
+        _set_visibility(xform.GetPrim(), True)
+        ops = {op.GetOpName() for op in xform.GetOrderedXformOps()}
+        if "xformOp:translate" not in ops:
+            xform.AddTranslateOp()
+        if "xformOp:orient" not in ops:
+            xform.AddOrientOp()
+        if "xformOp:scale" not in ops:
+            xform.AddScaleOp()
 
-                PrimUtils.set_prim_pose(marker_path, WSPose(pose=list(pose)))
-                if marker_data.prim.type == "custom":
-                    xform.GetPrim().GetReferences().AddInternalReference(
-                        Sdf.Path(marker_data.prim.custom_prim_path)
-                    )
-                if marker_data.prim.type == "sphere":
-                    self._define_marker_sphere(stage, marker_path, marker_data.prim)
+        PrimUtils.set_prim_pose(marker_path, WSPose(pose=list(pose)))
+        if is_new and marker_prim.type == "custom":
+            xform.GetPrim().GetReferences().AddInternalReference(
+                Sdf.Path(marker_prim.custom_prim_path)
+            )
+        if marker_prim.type == "sphere":
+            self._define_marker_sphere(stage, marker_path, marker_prim)
+
+    @staticmethod
+    def _hide_markers_from(
+        stage: Usd.Stage, markers_base_path: str, count: int
+    ) -> None:
+        base = stage.GetPrimAtPath(markers_base_path)
+        if not base:
+            return
+        for child in base.GetChildren():
+            index = _marker_index(child)
+            if index is not None and index >= count:
+                _set_visibility(child, False)
+
+    def hide_markers(self, name: str) -> None:
+        """Hide every marker of the trajectory, keeping the prims for reuse."""
+        markers_path = f"{self.trajectory_path(name)}/markers"
+        stage = omni.usd.get_context().get_stage()
+        with _session_edit_target(stage):
+            self._hide_markers_from(stage, markers_path, 0)
 
     def _define_marker_sphere(
         self, stage: Usd.Stage, marker_path: str, sphere_prim: SpherePrim
@@ -648,13 +708,10 @@ class TrajectoryBuilder:
         sphere.CreateDisplayColorAttr([self.rgb_to_vec3f(sphere_prim.color)])
 
     def remove_markers(self, name: str) -> None:
-        is_valid, error_msg = self.is_trajectory_valid(name)
-        if not is_valid:
-            raise KeyError(error_msg or f"Trajectory '{name}' not created yet")
-        trajectory = self.get_trajectory(name)
+        markers_path = f"{self.trajectory_path(name)}/markers"
         stage = omni.usd.get_context().get_stage()
         with _session_edit_target(stage):
-            stage.RemovePrim(f"{trajectory.path}/markers")
+            stage.RemovePrim(markers_path)
 
     def is_trajectory_valid(self, name: str) -> tuple[bool, str | None]:
         """Check if a trajectory exists and is valid.
@@ -668,7 +725,7 @@ class TrajectoryBuilder:
             - error_message: None if valid, error description if invalid
         """
         try:
-            self.get_trajectory(name)
+            self.trajectory_path(name)
             return True, None
         except KeyError as e:
             return False, str(e)

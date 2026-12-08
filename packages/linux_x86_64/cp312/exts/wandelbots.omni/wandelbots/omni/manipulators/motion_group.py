@@ -108,7 +108,7 @@ class MotionGroupConfiguration(pydantic.BaseModel):
 
     async def check_connection(self):
         self._api_configuration = (
-            self.motion_stream_configuration.get_api_configuration()
+            await self.motion_stream_configuration.get_api_configuration_async()
         )
         request_url = f"{self._api_configuration.base_url}/cells/{self.motion_stream_configuration.cell}/controllers/{self.motion_stream_configuration.controller}/motion-groups/{self.motion_stream_configuration.motion_group}/state"
         await validate_request(self._api_configuration.access_token, request_url)
@@ -186,7 +186,7 @@ async def get_motion_group_dhparameters_from_prim(
         stream_config = motion_group_configuration.motion_stream_configuration
 
         async with get_api_client_from_config(
-            stream_config.get_api_configuration()
+            await stream_config.get_api_configuration_async()
         ) as api:
             motion_group_description: MotionGroupDescription = await MotionGroupApi(
                 api

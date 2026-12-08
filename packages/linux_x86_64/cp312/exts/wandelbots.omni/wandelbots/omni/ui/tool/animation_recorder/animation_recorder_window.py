@@ -9,7 +9,6 @@ import carb.events
 import carb.settings
 import omni
 import omni.client
-import omni.kit.actions.core
 import omni.kit.app
 import omni.kit.commands
 import omni.kit.menu.utils
@@ -21,7 +20,6 @@ from omni.kit.window.filepicker import FilePickerDialog
 from omni.physx.bindings._physx import SETTING_UPDATE_TO_USD
 from pxr import Usd
 
-from wandelbots.omni.constants import EXTENSION_ID, EXTENSION_WINDOW_MENU_ROOT
 from wandelbots.omni.ui.colors import NOVAColor
 from wandelbots.omni.ui.wb_theme import (
     BUTTON_HEIGHT,
@@ -34,10 +32,11 @@ from wandelbots.omni.ui.wb_theme import (
     TOOLTIP_RESET,
     build_tooltip,
 )
+from wandelbots.omni.ui.menu_layout import MENU_ROOT
+from wandelbots.omni.ui.tool.tabbed_tool_window import add_toggle_menu_item
 from wandelbots.omni.ui.widgets import PrimPathList, styled_checkbox
 
 
-WINDOW_MENU_ROOT = "Tools"
 _DEFAULT_RECORD_SUBFOLDER = "nova_recordings"
 _STAGE_RECORDER_EXT = "omni.kit.stagerecorder.bundle"
 _LABEL_WIDTH = 160
@@ -67,7 +66,7 @@ class AnimationRecorderWindow:
 
         self.window = ui.Window("Animation Recorder", width=420, height=520)
         self.window.set_visibility_changed_fn(
-            lambda _: omni.kit.menu.utils.refresh_menu_items(WINDOW_MENU_ROOT)
+            lambda _: omni.kit.menu.utils.refresh_menu_items(MENU_ROOT)
         )
         self.window.visible = False
         self.window.deferred_dock_in("Property", ui.DockPolicy.CURRENT_WINDOW_IS_ACTIVE)
@@ -721,9 +720,7 @@ class AnimationRecorderWindowSubscription:
             self.animation_recorder_window.destroy()
             self.animation_recorder_window = None
         if self.menu_subscriptions:
-            omni.kit.menu.utils.remove_menu_items(
-                self.menu_subscriptions, WINDOW_MENU_ROOT
-            )
+            omni.kit.menu.utils.remove_menu_items(self.menu_subscriptions, MENU_ROOT)
 
 
 def register_animation_recorder_window():
@@ -742,32 +739,13 @@ def register_animation_recorder_window():
         current_window = toolbar()
         return current_window.window.visible if current_window else False
 
-    ext_id = EXTENSION_ID
-    name = "Animation Recorder"
-    action_name = "toggle_animation_recorder_window"
-    action_unique = f"{ext_id}_{name}_{action_name}"
-    action_registry = omni.kit.actions.core.get_action_registry()
-    action_registry.deregister_action(ext_id, action_unique)
-    action_registry.register_action(
-        ext_id, action_unique, toggle_visibility, display_name=name, tag="MenuItem"
-    )
-
     return AnimationRecorderWindowSubscription(
         animation_recorder_window,
-        omni.kit.menu.utils.add_menu_items(
-            [
-                omni.kit.menu.utils.MenuItemDescription(
-                    name=EXTENSION_WINDOW_MENU_ROOT,
-                    sub_menu=[
-                        omni.kit.menu.utils.MenuItemDescription(
-                            name=name,
-                            onclick_action=(ext_id, action_unique),
-                            ticked_fn=_is_visible,
-                        )
-                    ],
-                )
-            ],
-            WINDOW_MENU_ROOT,
+        add_toggle_menu_item(
+            "Animation Recorder",
+            "toggle_animation_recorder_window",
+            toggle_visibility,
+            _is_visible,
         ),
     )
 

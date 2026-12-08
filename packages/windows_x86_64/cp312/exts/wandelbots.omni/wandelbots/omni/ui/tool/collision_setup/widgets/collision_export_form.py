@@ -1,4 +1,4 @@
-from typing import cast
+from typing import Callable, cast
 import omni.kit.notification_manager as nm
 import asyncio
 from pxr import Usd
@@ -28,6 +28,7 @@ from wandelbots.omni.ui.widgets import (
 from wandelbots.omni.ui.utils import defer_call, weak_cb
 from wandelbots.omni.ui.widgets.collapsible_section import CollapsibleSection
 from wandelbots.omni.ui.widgets.form_row import form_row, message_row
+from wandelbots.omni.ui.widgets.icon_button import IconButton
 from wandelbots.omni.ui.widgets.instance_picker import InstancePicker
 from wandelbots.omni.ui.widgets.styled_checkbox import styled_checkbox
 from wandelbots.omni.ui.wb_theme import (
@@ -105,7 +106,12 @@ class CollisionExportForm:
             lambda _: self._deferred_build_ui()
         )
 
-    def _make_section(self, title: str, default_collapsed: bool) -> CollapsibleSection:
+    def _make_section(
+        self,
+        title: str,
+        default_collapsed: bool,
+        build_header_fn: Callable[[CollapsibleSection], None] | None = None,
+    ) -> CollapsibleSection:
         def _on_collapsed_changed(
             value: bool,
             section_title: str = title,
@@ -116,6 +122,7 @@ class CollisionExportForm:
         return CollapsibleSection(
             title,
             collapsed=self._section_collapsed.get(title, default_collapsed),
+            build_header_fn=build_header_fn,
             on_collapsed_changed=_on_collapsed_changed,
         )
 
@@ -138,10 +145,19 @@ class CollisionExportForm:
                 ui.Spacer(height=ui.Fraction(1))
 
     def _build_target_section(self):
-        section = self._make_section("Target", default_collapsed=False)
+        def refresh_button(_section: CollapsibleSection) -> None:
+            IconButton(
+                icon="refresh.svg",
+                tooltip="Reload the NOVA instances. The selected one stays selected.",
+                clicked_fn=weak_cb(self, "refresh_instances"),
+            )
+
+        section = self._make_section(
+            "Target", default_collapsed=False, build_header_fn=refresh_button
+        )
         with section.body:
             ui.Spacer(height=FORM_HEADER_GAP)
-            self._instance_picker.build_row()
+            self._instance_picker.build_row(refresh_button=False)
             with form_row(
                 "Collision setup name",
                 tooltip="Name/Id for the collision setup in NOVA",

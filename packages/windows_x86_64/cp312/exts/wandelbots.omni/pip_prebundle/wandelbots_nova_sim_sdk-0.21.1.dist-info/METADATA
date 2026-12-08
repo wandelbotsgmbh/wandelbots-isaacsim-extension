@@ -1,0 +1,75 @@
+Metadata-Version: 2.1
+Name: wandelbots-nova-sim-sdk
+Version: 0.21.1
+Summary: Python binding of nova-sim-sdk, generated with UniFFI: a Rust SDK for simulators that work with Wandelbots NOVA.
+License: Apache-2.0
+Requires-Python: >=3.11
+Description-Content-Type: text/markdown
+
+# wandelbots-nova-sim-sdk
+
+Wandelbots NOVA for Python: stream robot motion into your scene, watch and
+write controller and bus IOs, plan and run trajectories, and find and sign in
+to NOVA instances. For scripts and simulation hosts such as the Isaac Sim
+extension. The import is `nova_sim_sdk`.
+
+## Install
+
+```bash
+pip install wandelbots-nova-sim-sdk
+```
+
+The wheel is published to Wandelbots' Artifactory (`pypi-local`), so point pip
+at that index. One wheel per platform (Windows, Linux x86_64 and arm64, macOS)
+serves every CPython from 3.11 on, and carries the native library. It needs no
+Visual C++ Redistributable. Free-threaded CPython is not supported.
+
+## Quickstart
+
+<!-- snippet: bindings/python/examples/motion_connector.py#joint_stream -->
+```python
+import nova_sim_sdk as sdk
+
+target = sdk.MotionGroupTarget(
+    nova=sdk.NovaTarget(host="192.168.1.1"), cell="cell", controller="ur", motion_group="0@ur"
+)
+with sdk.MotionGroupConnector(target).connect_motion_group() as stream:
+    joints = stream.next(timeout=0.016)   # None: nothing new within 16 ms
+```
+<!-- /snippet -->
+
+<!-- snippet: bindings/python/examples/io_subscribe.py#io_subscribe -->
+```python
+io = sdk.IoService(sdk.NovaTarget(host=host))
+with io.subscribe_controller("cell", "kuka", ["OUT#1"]) as sub:   # subscribe_bus: bus IOs
+    io.write_controller("cell", "kuka", {"OUT#1": True})
+    change = sub.next_change(timeout=1.0)   # None on timeout
+    if change is not None:
+        print(change.io, change.value.value)
+```
+<!-- /snippet -->
+
+A `NovaTarget` is the instance: `host` is `hostname[:port]` without a scheme,
+`secure=True` means https/wss, and `token` is the bearer token.
+`nova_sim_sdk.check_nova(target)` tells whether the instance runs a NOVA
+version this release supports.
+
+## Before the first call
+
+- **Errors.** Every failure raises a `NovaError` variant, such as
+  `NovaError.Timeout` or `NovaError.Closed`.
+- **Blocking calls.** They release the GIL and raise `KeyboardInterrupt` on
+  Ctrl+C. Cancelling a wait does not stop the robot: `planner.stop()` does.
+- **Cleanup.** Use `with` on streams and subscriptions. The last reference to a
+  registry or bus ends it.
+- **Threads.** Event subscribers run on the bus's thread; `dispatch()` runs
+  them on the thread that calls it.
+- **Plugins.** A host that unloads the package calls `nova_sim_sdk.shutdown()`.
+
+## Documentation
+
+The doc comments and type hints in the package are the API reference, and your
+IDE shows them. Concepts, samples and the release notes are in the repository:
+https://github.com/wb-int/nova-sim-sdk
+
+Licensed under Apache-2.0.

@@ -27,6 +27,8 @@ class Constraint:
 
 
 _GHOST_TEACHING = "/persistent/exts/wandelbots.omni/ghost_teaching"
+_SAFETY_ZONES = "/persistent/exts/wandelbots.omni/safety_zones"
+_COMMAND_ROUTINE_PLANNER = "/persistent/exts/wandelbots.omni/command_routine_planner"
 
 # Keyed by full carb path. Each entry names where the limit comes from, so a
 # changed limit can be traced back to the code that enforces it.
@@ -38,6 +40,15 @@ CONSTRAINTS: dict[str, Constraint] = {
     # The tool's own control offers 1..18, and the overlay uses the value
     # directly as a slice limit.
     f"{_GHOST_TEACHING}/max_joint_configs": Constraint(minimum=1, maximum=18),
+    # visualization.zone_display.ZoneDisplay parses exactly these names. They are
+    # spelled out because that package pulls in far more than a settings page
+    # should load; a test keeps the two in step.
+    f"{_SAFETY_ZONES}/display_mode": Constraint(choices=("solid", "wireframe", "both")),
+    # The drag handle of the planner's motion profile keeps its plots inside
+    # these pixels (MIN_PLOT_HEIGHT, MAX_PLOT_HEIGHT); a test keeps them in step.
+    f"{_COMMAND_ROUTINE_PLANNER}/motion_profile_plot_height": Constraint(
+        minimum=40, maximum=400
+    ),
 }
 
 

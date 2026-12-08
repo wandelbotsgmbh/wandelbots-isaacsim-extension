@@ -1,9 +1,12 @@
-import omni.kit.test
-from pxr import Sdf, Usd, UsdGeom, UsdPhysics
+from unittest.mock import patch
 
-from wandelbots.omni.ui.tool.trajectory_planner.pose_utils import (
+import omni.kit.test
+from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
+
+from wandelbots.omni.utils.pose_prim import (
     GIZMO_PROTOTYPE_PATH,
     GIZMO_PROTOTYPE_SCOPE,
+    LEGACY_GIZMO_PROTOTYPE_PATH,
     create_pose_prim,
     embed_gizmo,
 )
@@ -87,3 +90,128 @@ class TestPoseGizmo(omni.kit.test.AsyncTestCase):
         embed_gizmo(stage, GIZMO_PROTOTYPE_PATH)
 
         self.assertFalse(stage.GetPrimAtPath(GIZMO_PROTOTYPE_PATH).IsInstance())
+
+    async def test_a_prototypes_folder_the_user_already_has_is_left_alone(self):
+        stage = self.make_stage()
+        folder = UsdGeom.Xform.Define(stage, "/World/Prototypes")
+        folder.AddTranslateOp().Set(Gf.Vec3d(1, 0, 0))
+        UsdGeom.Cube.Define(stage, "/World/Prototypes/UserCube")
+
+        pose_path = create_pose_prim(stage, parent_path="/World")
+
+        prim = stage.GetPrimAtPath("/World/Prototypes")
+        self.assertEqual("Xform", prim.GetTypeName())
+        self.assertEqual(
+            UsdGeom.Tokens.inherited,
+            UsdGeom.Imageable(
+                stage.GetPrimAtPath("/World/Prototypes/UserCube")
+            ).ComputeVisibility(),
+        )
+        cube_world = UsdGeom.Xformable(
+            stage.GetPrimAtPath("/World/Prototypes/UserCube")
+        ).ComputeLocalToWorldTransform(Usd.TimeCode.Default())
+        self.assertAlmostEqual(1.0, cube_world.ExtractTranslation()[0], places=6)
+        # The template is still hidden and the pose still shows it.
+        template = UsdGeom.Imageable(stage.GetPrimAtPath(GIZMO_PROTOTYPE_PATH))
+        self.assertEqual(UsdGeom.Tokens.invisible, template.ComputeVisibility())
+        self.assertEqual(
+            UsdGeom.Tokens.inherited,
+            UsdGeom.Imageable(stage.GetPrimAtPath(pose_path)).ComputeVisibility(),
+        )
+
+
+class TestGizmoTemplateInTheNovaScope(omni.kit.test.AsyncTestCase):
+    """The template sits in the NOVA scope beside the scene; a stage of version 2.90
+    or earlier has it under /World/Prototypes and gets it moved."""
+
+    def make_stage_of_an_earlier_version(self) -> Usd.Stage:
+        stage = Usd.Stage.CreateInMemory("TestGizmoTemplateInTheNovaScope")
+        UsdGeom.Xform.Define(stage, "/World")
+        UsdGeom.Xform.Define(stage, "/World/Prototypes")
+        scope = UsdGeom.Scope.Define(stage, "/World/Prototypes/Wandelbots")
+        scope.CreateVisibilityAttr(UsdGeom.Tokens.invisible)
+        UsdGeom.Xform.Define(stage, LEGACY_GIZMO_PROTOTYPE_PATH)
+        UsdGeom.Cube.Define(stage, LEGACY_GIZMO_PROTOTYPE_PATH + "/Body")
+        pose = UsdGeom.Xform.Define(stage, "/World/Old_Pose").GetPrim()
+        pose.GetReferences().AddInternalReference(Sdf.Path(LEGACY_GIZMO_PROTOTYPE_PATH))
+        pose.SetInstanceable(True)
+        return stage
+
+    def _reference_targets(self, layer: Sdf.Layer, path: str) -> list[Sdf.Path]:
+        references = layer.GetPrimAtPath(path).referenceList
+        return [
+            reference.primPath for reference in references.GetAddedOrExplicitItems()
+        ]
+
+    async def test_a_new_template_sits_in_the_nova_scope_beside_the_scene(self):
+        stage = Usd.Stage.CreateInMemory("TestGizmoTemplateNew")
+        UsdGeom.Xform.Define(stage, "/World")
+
+        create_pose_prim(stage, parent_path="/World")
+
+        self.assertEqual("/WandelbotsNOVA/Prototypes/PoseGizmo", GIZMO_PROTOTYPE_PATH)
+        self.assertTrue(stage.GetPrimAtPath(GIZMO_PROTOTYPE_PATH))
+        self.assertFalse(stage.GetPrimAtPath("/World/Prototypes"))
+
+    async def test_a_template_of_an_earlier_version_moves_with_its_poses(self):
+        stage = self.make_stage_of_an_earlier_version()
+
+        new_pose = create_pose_prim(stage, parent_path="/World")
+
+        layer = stage.GetRootLayer()
+        self.assertIsNone(layer.GetPrimAtPath(LEGACY_GIZMO_PROTOTYPE_PATH))
+        self.assertFalse(stage.GetPrimAtPath("/World/Prototypes"))
+        self.assertEqual(
+            [Sdf.Path(GIZMO_PROTOTYPE_PATH)],
+            self._reference_targets(layer, "/World/Old_Pose"),
+        )
+        self.assertEqual(1, len(stage.GetPrototypes()))
+        for path in ("/World/Old_Pose", new_pose):
+            self.assertTrue(stage.GetPrimAtPath(path).IsInstance())
+
+    async def test_a_template_a_read_only_layer_points_at_is_kept(self):
+        stage = self.make_stage_of_an_earlier_version()
+        locked = Sdf.Layer.CreateAnonymous()
+        stage.GetRootLayer().subLayerPaths.append(locked.identifier)
+        spec = Sdf.CreatePrimInLayer(locked, "/World/Locked_Pose")
+        spec.specifier = Sdf.SpecifierDef
+        spec.typeName = "Xform"
+        spec.referenceList.Prepend(
+            Sdf.Reference("", Sdf.Path(LEGACY_GIZMO_PROTOTYPE_PATH))
+        )
+        spec.instanceable = True
+        locked.SetPermissionToEdit(False)
+
+        create_pose_prim(stage, parent_path="/World")
+
+        layer = stage.GetRootLayer()
+        self.assertIsNotNone(layer.GetPrimAtPath(LEGACY_GIZMO_PROTOTYPE_PATH))
+        self.assertTrue(stage.GetPrimAtPath("/World/Locked_Pose").IsInstance())
+        self.assertIsNotNone(layer.GetPrimAtPath(GIZMO_PROTOTYPE_PATH))
+        self.assertEqual(
+            [Sdf.Path(GIZMO_PROTOTYPE_PATH)],
+            self._reference_targets(layer, "/World/Old_Pose"),
+        )
+
+    async def test_a_template_that_cannot_be_moved_is_copied_from_the_gizmo_file(self):
+        stage = self.make_stage_of_an_earlier_version()
+        copy_spec = Sdf.CopySpec
+        layer = stage.GetRootLayer()
+
+        def refuse_the_move(source, source_path, target, target_path):
+            if source == target:
+                return False
+            return copy_spec(source, source_path, target, target_path)
+
+        with patch.object(Sdf, "CopySpec", refuse_the_move):
+            new_pose = create_pose_prim(stage, parent_path="/World")
+
+        self.assertIsNotNone(layer.GetPrimAtPath(GIZMO_PROTOTYPE_PATH))
+        self.assertIsNotNone(layer.GetPrimAtPath(LEGACY_GIZMO_PROTOTYPE_PATH))
+        self.assertEqual(
+            [Sdf.Path(LEGACY_GIZMO_PROTOTYPE_PATH)],
+            self._reference_targets(layer, "/World/Old_Pose"),
+        )
+        self.assertEqual(
+            [Sdf.Path(GIZMO_PROTOTYPE_PATH)], self._reference_targets(layer, new_pose)
+        )

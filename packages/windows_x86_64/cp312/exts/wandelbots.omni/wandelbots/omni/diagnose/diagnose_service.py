@@ -13,7 +13,7 @@ import omni.usd
 
 import wandelbots_api_client.v2 as wb_v2
 from wandelbots.omni.instances.instances_api import get_instances_api
-from wandelbots.omni.instances.models import NOVAInstance, NOVACloudInstance
+from wandelbots.omni.instances.models import NOVAInstance
 from wandelbots.omni.utils.api import _get_user_agent
 from wandelbots.omni.utils.locations import is_url, join_location, parent_location
 
@@ -116,14 +116,6 @@ def _build_readme(
     )
 
 
-def _make_api_client(instance: NOVAInstance) -> wb_v2.ApiClient | None:
-    """Create an authenticated API client for the given instance."""
-    if isinstance(instance, NOVACloudInstance):
-        token = get_instances_api().get_auth_token_from_host(instance.host)
-        return instance.create_api_client(token=token)
-    return instance.create_api_client()
-
-
 def _sanitize_filename(name: str) -> str:
     """Make a display name safe to use as a file name inside the zip."""
     sanitized = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-")
@@ -151,9 +143,11 @@ async def _resolve_scene_dir() -> str | None:
     return scene_dir or None
 
 
-async def _fetch_instance_package(instance: NOVAInstance) -> bytearray | None:
+async def _fetch_instance_package(instance: NOVAInstance) -> bytes | None:
     """Download the NOVA diagnosis package zip for a single instance."""
-    api_client = _make_api_client(instance)
+    api_client = await get_instances_api().create_api_client_for_instance_async(
+        instance
+    )
     if api_client is None:
         carb.log_warn(
             f"Could not create API client for instance '{instance.display_name}'"
@@ -246,7 +240,7 @@ async def create_diagnose_package(
 
     succeeded: list[str] = []
     failed: list[str] = []
-    packages: dict[str, bytearray] = {}
+    packages: dict[str, bytes] = {}
 
     for instance in instances:
         await report(f"Downloading diagnosis from {instance.display_name}…")

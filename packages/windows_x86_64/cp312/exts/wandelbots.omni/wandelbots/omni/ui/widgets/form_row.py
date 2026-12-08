@@ -7,13 +7,17 @@ to the right margin, the convention of the Connect-to-NOVA forms.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
+from dataclasses import dataclass, field
 from typing import Optional
 
 import omni.ui as ui
 
 from wandelbots.omni.ui.wb_theme import (
+    COMBOBOX_STYLE,
+    FIELD_STYLE,
+    SPACING_SM,
     TOOLTIP_RESET,
     BUTTON_HEIGHT,
     FORM_FIELD_WIDTH,
@@ -83,6 +87,44 @@ def form_row(
                 yield
             ui.Spacer()
         ui.Spacer(width=FORM_SIDE_MARGIN)
+
+
+def _default_checkbox(model: ui.AbstractValueModel) -> ui.CheckBox:
+    from wandelbots.omni.ui.widgets.styled_checkbox import styled_checkbox
+
+    return styled_checkbox(model=model, width=18, height=18)
+
+
+@dataclass(frozen=True)
+class FormLook:
+    """How a form lays out its rows and sizes its fields.
+
+    The default is the layout of :func:`form_row`; a window with a design of its
+    own passes another row builder and other sizes.
+    """
+
+    #: Called as ``row(label, tooltip=...)``; the ``with`` body builds the field.
+    row: Callable[..., AbstractContextManager[None]] = form_row
+    field_height: int = 20
+    #: None lets a field take the whole field column.
+    field_width: Optional[int] = None
+    combo_style: dict = field(default_factory=lambda: dict(COMBOBOX_STYLE))
+    field_style: dict = field(default_factory=lambda: {**FIELD_STYLE, **TOOLTIP_RESET})
+    #: Text that stands in for a field, such as a missing default.
+    hint_style: dict = field(default_factory=dict)
+    checkbox: Callable[[ui.AbstractValueModel], ui.CheckBox] = _default_checkbox
+    #: Gap between a checkbox and its field.
+    gap: int = SPACING_SM
+
+    def width(self) -> ui.Length:
+        return (
+            ui.Pixel(self.field_width)
+            if self.field_width is not None
+            else ui.Fraction(1)
+        )
+
+
+DEFAULT_FORM_LOOK = FormLook()
 
 
 def message_row(text: str, color: int, height: int = 0) -> None:

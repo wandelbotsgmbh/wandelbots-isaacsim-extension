@@ -1,6 +1,6 @@
 {
     "OgnReadBusIO": {
-        "version": 1,
+        "version": 2,
         "description": "Read a Bus IO value from a cell.",
         "language": "Python",
         "categories": {

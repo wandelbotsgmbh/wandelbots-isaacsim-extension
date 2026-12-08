@@ -212,6 +212,27 @@ def matrix_to_pose(mat: np.ndarray) -> list[float]:
     return trans + rotvec
 
 
+def poses_within_tolerance(
+    pose_a: list[float],
+    pose_b: list[float],
+    translation_tolerance: float,
+    rotation_tolerance_rad: float,
+) -> bool:
+    """Whether two [x, y, z, rx, ry, rz] poses describe the same placement.
+
+    Compares the angle between the two orientations rather than the rotation
+    vector components: a half turn flips the vector's sign under float noise
+    while the orientation stays the same.
+    """
+    translation = np.linalg.norm(np.subtract(pose_b[:3], pose_a[:3]))
+    if translation >= translation_tolerance:
+        return False
+    rotation_a = rotvec_to_matrix(*pose_a[3:])
+    rotation_b = rotvec_to_matrix(*pose_b[3:])
+    rotation_angle = np.linalg.norm(matrix_to_rotvec(rotation_a.T @ rotation_b))
+    return bool(rotation_angle < rotation_tolerance_rad)
+
+
 def compose_rotvecs(rotvec1: list[float], rotvec2: list[float]) -> list[float]:
     """Compose two rotation vectors (apply rotvec2 after rotvec1).
 
@@ -229,6 +250,32 @@ def compose_rotvecs(rotvec1: list[float], rotvec2: list[float]) -> list[float]:
     R2 = rotvec_to_matrix(*rotvec2)
     R_composed = R1 @ R2
     return matrix_to_rotvec(R_composed)
+
+
+def relative_pose(reference: list[float], target: list[float]) -> list[float]:
+    """Express *target* in the frame of *reference*, both ``[x, y, z, rx, ry, rz]``.
+
+    Composed as SE(3) transforms rather than by subtracting components, so the translation
+    is rotated into the reference frame. That is what makes the inverse exact: composing
+    the reference with the result reproduces the original target pose.
+
+    Args:
+        reference: Pose of the frame to express *target* in.
+        target: Pose to convert, in the same frame as *reference*.
+
+    Returns:
+        Pose of *target* relative to *reference*.
+    """
+    relative = np.linalg.inv(pose_to_matrix(reference)) @ pose_to_matrix(target)
+    return matrix_to_pose(relative)
+
+
+def compose_pose(reference: list[float], local: list[float]) -> list[float]:
+    """Inverse of :func:`relative_pose`.
+
+    Places *local* back into the frame *reference* is given in.
+    """
+    return matrix_to_pose(pose_to_matrix(reference) @ pose_to_matrix(local))
 
 
 def rotvec_angle_between(rotvec1: list[float], rotvec2: list[float]) -> float:

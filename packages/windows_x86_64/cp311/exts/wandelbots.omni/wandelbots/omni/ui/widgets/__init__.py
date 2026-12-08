@@ -8,6 +8,8 @@ from .articulation_selector import ArticulationSelector
 from .connect_button import ConnectButton
 from .external_joint_stream_checkbox import ExternalJointStreamCheckbox
 from .icon_button import IconButton
+from .inset_box import inset_box
+from .placeholder_combo import fill_placeholder_combo
 from .sign_in_widget import SignInWidget
 from .progress_status_bar import ProgressStatusBar
 from .styled_checkbox import styled_checkbox
@@ -27,6 +29,8 @@ __all__ = [
     "ConnectButton",
     "ExternalJointStreamCheckbox",
     "IconButton",
+    "inset_box",
+    "fill_placeholder_combo",
     "SignInWidget",
     "ProgressStatusBar",
     "styled_checkbox",

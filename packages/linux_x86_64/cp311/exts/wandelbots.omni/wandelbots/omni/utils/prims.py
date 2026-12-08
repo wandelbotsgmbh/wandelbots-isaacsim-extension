@@ -5,7 +5,9 @@ import numpy as np
 import isaacsim.core.utils.prims as prims_utils
 import isaacsim.core.utils.stage as stage_utils
 from wandelbots.omni.datatypes import (
+    CAMERA_AXES,
     COORDINATE_SYSTEM,
+    ISAAC_CAMERA_AXES,
     ROTATION_TYPES,
     Pose,
     QuatPose,
@@ -15,7 +17,7 @@ from wandelbots.omni.datatypes import (
 from wandelbots.omni.environment import host_database
 from isaacsim.core.prims import RigidPrim
 from isaacsim.sensors.camera import Camera
-from pxr import Gf, Usd, UsdGeom, UsdPhysics, Sdf
+from pxr import Gf, Sdf, Tf, Usd, UsdGeom, UsdPhysics
 import carb
 import omni.usd
 from wandelbots.omni.utils.scene import SceneUtils
@@ -24,10 +26,17 @@ from wandelbots.omni.utils.math import (
     rotvec_to_quat,
     pose_to_matrix as math_pose_to_matrix,
     matrix_to_pose as math_matrix_to_pose,
+    relative_pose,
 )
 from omni.usd import get_watcher
 import omni.timeline
 from wandelbots.omni.manipulators.utils import get_link_0_from_motion_group_prim
+
+
+_POSE_OP_NAMES = ("xformOp:translate", "xformOp:orient", "xformOp:scale")
+#: What reading a prim's pose can raise. Tf.CppException is the error USD raises from
+#: its C++ calls, which pose_prim reads through.
+POSE_READ_ERRORS = (Tf.ErrorException, Tf.CppException, RuntimeError, ValueError)
 
 
 class PrimUtils:
@@ -158,6 +167,7 @@ class PrimUtils:
         coordinate_system: COORDINATE_SYSTEM = ...,
         rotation_type: Literal["cartesian"] = ...,
         stage: Usd.Stage = ...,
+        camera_axes: CAMERA_AXES = ...,
     ) -> WSPose: ...
 
     @overload
@@ -167,6 +177,7 @@ class PrimUtils:
         coordinate_system: COORDINATE_SYSTEM = ...,
         rotation_type: Literal["quaternions"] = ...,
         stage: Usd.Stage = ...,
+        camera_axes: CAMERA_AXES = ...,
     ) -> QuatPose: ...
 
     @staticmethod
@@ -175,7 +186,9 @@ class PrimUtils:
         coordinate_system: COORDINATE_SYSTEM = "local",
         rotation_type: ROTATION_TYPES = "cartesian",
         stage: Usd.Stage = None,
+        camera_axes: CAMERA_AXES = "isaac",
     ) -> Pose:
+        """The prim's pose in millimetres. camera_axes only applies to a camera."""
         prim = PrimUtils.get_prim(prim_path, stage)
         if prim is None or not prim.IsValid():
             raise ValueError(f"Prim at path {prim_path} is not valid.")
@@ -216,10 +229,11 @@ class PrimUtils:
 
         elif prim.GetTypeName() == "Camera":
             camera = Camera(prim.GetPrimPath().pathString)
+            axes = ISAAC_CAMERA_AXES[camera_axes]
             position, quat = (
-                camera.get_world_pose()
+                camera.get_world_pose(camera_axes=axes)
                 if coordinate_system == "world"
-                else camera.get_local_pose()
+                else camera.get_local_pose(camera_axes=axes)
             )
 
         elif prim.IsA(UsdGeom.Xformable):
@@ -295,27 +309,44 @@ class PrimUtils:
         if prim.HasAPI(UsdPhysics.RigidBodyAPI):
             PrimUtils._ensure_translate_orient_ops(prim)
 
-        all_attributes = prims_utils.get_prim_attribute_names(prim_path)
-        if "xformOp:translate" in all_attributes:
-            prims_utils.set_prim_property(
-                prim_path,
-                property_name="xformOp:translate",
-                property_value=position,
-            )
-        if "xformOp:orient" in all_attributes:
-            w, x, y, z = rotation
-            try:
-                prims_utils.set_prim_property(
-                    prim_path,
-                    property_name="xformOp:orient",
-                    property_value=Gf.Quatf(w, x, y, z),
-                )
-            except Exception as _:
-                prims_utils.set_prim_property(
-                    prim_path,
-                    property_name="xformOp:orient",
-                    property_value=Gf.Quatd(w, x, y, z),
-                )
+        xformable = UsdGeom.Xformable(prim)
+        translate_op, orient_op = PrimUtils._translate_and_orient_ops(xformable)
+        # An op keeps the precision it was authored with, so the value has to match it.
+        if translate_op is not None:
+            double = translate_op.GetPrecision() == UsdGeom.XformOp.PrecisionDouble
+            translate_op.Set((Gf.Vec3d if double else Gf.Vec3f)(*position))
+        if orient_op is not None:
+            double = orient_op.GetPrecision() == UsdGeom.XformOp.PrecisionDouble
+            orient_op.Set((Gf.Quatd if double else Gf.Quatf)(*rotation))
+
+    @staticmethod
+    def _translate_and_orient_ops(
+        xformable: UsdGeom.Xformable,
+    ) -> tuple[UsdGeom.XformOp | None, UsdGeom.XformOp | None]:
+        """The translate and orient ops a pose is written to, added when missing.
+
+        Ops are only added in front of scale ops. A prim that carries a matrix or
+        an Euler rotation keeps its stack, and only the ops it already has are set,
+        because a new op next to them would compound with the old transform.
+        """
+        ops = xformable.GetOrderedXformOps()
+        by_name = {op.GetOpName(): op for op in ops}
+        translate_op = by_name.get("xformOp:translate")
+        orient_op = by_name.get("xformOp:orient")
+        if translate_op is not None and orient_op is not None:
+            return translate_op, orient_op
+        if any(name not in _POSE_OP_NAMES for name in by_name):
+            return translate_op, orient_op
+        if translate_op is None:
+            translate_op = xformable.AddTranslateOp()
+        if orient_op is None:
+            orient_op = xformable.AddOrientOp()
+        scale_op = by_name.get("xformOp:scale")
+        order = [translate_op, orient_op] + ([scale_op] if scale_op else [])
+        # Setting the order alone would clear a reset marker and make the prim
+        # inherit its parent's transform.
+        xformable.SetXformOpOrder(order, xformable.GetResetXformStack())
+        return translate_op, orient_op
 
     @staticmethod
     def _is_simulated_rigid_body(prim: Usd.Prim) -> bool:
@@ -481,6 +512,19 @@ class PrimUtils:
         else:
             quat = rotvec_to_quat(*result_pose[3:])
             return QuatPose(pose=result_pose[:3].tolist() + quat)
+
+    @staticmethod
+    def pose_below(
+        parent_path: str, world_pose: WSPose, stage: Usd.Stage | None = None
+    ) -> list[float]:
+        """*world_pose* relative to the prim at *parent_path*: the local pose a
+        child of that prim needs to stand there."""
+        if parent_path == "/":
+            return list(world_pose.pose)
+        parent_world = PrimUtils.get_prim_pose(
+            prim_path=parent_path, coordinate_system="world", stage=stage
+        )
+        return relative_pose(list(parent_world.pose), list(world_pose.pose))
 
     @staticmethod
     def set_relative_pose(

@@ -1,36 +1,40 @@
 import json
 import os
-import time
 from dataclasses import dataclass, field
 from collections.abc import MutableMapping
-from typing import cast
 import carb
-from wandelbots.omni.instances.models import NOVACustomInstance
+
+
+def data_file_path(file_name: str, folder_name: str = "wandelbots") -> str:
+    """Path of *file_name* in Kit's data folder, whose folder is created."""
+    data_path = carb.tokens.get_tokens_interface().resolve("${data}")
+    folder = os.path.join(data_path, folder_name)
+    os.makedirs(folder, exist_ok=True)
+    return os.path.join(folder, file_name)
+
+
+def get_or_create_data_file(file_name: str, folder_name: str = "wandelbots") -> str:
+    """Path of *file_name* in Kit's data folder, created as an empty JSON object
+    when it does not exist yet."""
+    file_path = data_file_path(file_name, folder_name)
+    if not os.path.exists(file_path):
+        with open(file_path, "w") as f:
+            json.dump({}, f)
+        carb.log_verbose(f"File created at {file_path}")
+    return file_path
 
 
 class BaseStore:
     def __init__(self, file_name: str, folder_name: str = "wandelbots"):
         self._file_name = file_name
         self._folder_name = folder_name
-        self._file_path = self._get_or_create_file_path(self._file_name)
+        self._file_path = get_or_create_data_file(self._file_name)
         self._data = self.load_data() or {}
-
-    def _get_or_create_file_path(
-        self, file_name: str, folder_name: str = "wandelbots"
-    ) -> str:
-        data_path = carb.tokens.get_tokens_interface().resolve("${data}")
-        file_path = os.path.join(data_path, folder_name, file_name)
-        if not os.path.exists(file_path):
-            os.makedirs(os.path.dirname(file_path), exist_ok=True)
-            with open(file_path, "w") as f:
-                json.dump({}, f)
-            carb.log_verbose(f"File created at {file_path}")
-        return file_path
 
     def load_data(self):
         if not os.path.exists(self._file_path):
             carb.log_verbose(
-                f"Credential file not found at {self._file_path}, returning empty data."
+                f"Store file not found at {self._file_path}, returning empty data."
             )
             return {}
         with open(self._file_path, "r") as f:
@@ -44,11 +48,11 @@ class BaseStore:
         try:
             with open(self._file_path, "w") as f:
                 json.dump(self._data, f)
-        except Exception as e:
-            raise IOError(f"Could not read write: {str(e)}")
+        except (OSError, TypeError, ValueError) as e:
+            raise IOError(f"Could not write {self._file_path}: {e}") from e
 
     def clear(self):
-        carb.log_verbose("Clearing credential store")
+        carb.log_verbose(f"Clearing {self._file_path}")
         self._data.clear()
         self.save_data()
 
@@ -107,196 +111,3 @@ class InMemoryDatabase(MutableMapping):
     def clear_all(self):
         carb.log_verbose("Clearing host database")
         self.data.clear()
-
-
-@dataclass
-class InstanceStore(BaseStore):
-    def __init__(self):
-        super().__init__(file_name="instances.json")
-
-    def store_instance(self, instance: NOVACustomInstance) -> None:
-        if not isinstance(instance, NOVACustomInstance):
-            raise TypeError("Expected instance to be of type NOVACustomInstance")
-        if not instance.host:
-            raise ValueError("Instance must have a host defined")
-
-        self._data[instance.host] = instance.model_dump(
-            exclude={"is_reachable", "cells", "version"}
-        )
-        self.save_data()
-
-    def remove_instance(self, instance_id: str) -> None:
-        """
-        Remove an instance by its ID.
-
-        Args:
-            instance_id: Unique identifier of the instance to remove
-        """
-        carb.log_info(f"Removing instance with ID: {instance_id}")
-        if instance_id in self._data:
-            del self._data[instance_id]
-            self.save_data()
-            carb.log_info(f"Instance {instance_id} removed successfully.")
-        else:
-            carb.log_warn(f"Instance {instance_id} not found in store.")
-
-    def get_instances(self) -> list[NOVACustomInstance]:
-        instances = []
-        for host, instance_data in self._data.items():
-            try:
-                instance = NOVACustomInstance(**instance_data)
-                instances.append(instance)
-            except Exception as e:
-                carb.log_error(
-                    f"Error creating NOVACustomInstance from data for host {host}: {e}"
-                )
-        return instances
-
-    def cleanup_instances(self):
-        """Remove instances with missing or invalid data."""
-        invalid_hosts = []
-        for host, instance_data in self._data.items():
-            try:
-                NOVACustomInstance(**instance_data)
-            except Exception as e:
-                carb.log_warn(
-                    f"Invalid instance data for host {host}, marking for removal: {e}"
-                )
-                invalid_hosts.append(host)
-
-        for host in invalid_hosts:
-            del self._data[host]
-            carb.log_info(f"Removed invalid instance for host: {host}")
-
-        if invalid_hosts:
-            self.save_data()
-            carb.log_info(f"Cleaned up {len(invalid_hosts)} invalid instances.")
-
-
-@dataclass
-class CredentialStore:
-    """Store credentials using carb settings with auth_config_id as key."""
-
-    SETTINGS_PREFIX = "/persistent/wandelbots/credentials"
-
-    def __init__(self):
-        self._settings = carb.settings.get_settings()
-
-    def _get_config_path(self, auth_config_id: str) -> str:
-        """Get the settings path for an auth config."""
-        # Sanitize auth_config_id to be settings-path friendly
-        sanitized_name = auth_config_id.replace(".", "_").replace(":", "_")
-        return f"{self.SETTINGS_PREFIX}/{sanitized_name}"
-
-    def _get_token_data(self, auth_config_id: str) -> dict:
-        """Get token data dict for an auth config."""
-        path = self._get_config_path(auth_config_id)
-        token_json = self._settings.get(f"{path}/data")
-        if token_json:
-            try:
-                return cast(dict, json.loads(token_json))
-            except json.JSONDecodeError:
-                carb.log_error(
-                    f"Failed to decode token data for auth config {auth_config_id}"
-                )
-                return {}
-        return {}
-
-    def _set_token_data(self, auth_config_id: str, data: dict) -> None:
-        """Set token data dict for an auth config."""
-        path = self._get_config_path(auth_config_id)
-        self._settings.set(f"{path}/data", json.dumps(data))
-
-    def store_token(
-        self, auth_config_id: str, token: str, expires_in: int | None = None
-    ) -> None:
-        """Store access token for an auth config."""
-        if not auth_config_id or not token:
-            raise ValueError("Auth name and token must be provided.")
-
-        data = self._get_token_data(auth_config_id)
-        data["access_token"] = token
-
-        # Store expiration timestamp if expires_in is provided
-        if expires_in is not None:
-            expiration_time = time.time() + expires_in
-            data["expires_at"] = expiration_time
-
-        self._set_token_data(auth_config_id, data)
-        carb.log_verbose(f"Stored access token for auth config: {auth_config_id}")
-
-    def store_refresh_token(self, auth_config_id: str, refresh_token: str) -> None:
-        """Store refresh token for an auth config."""
-        if not auth_config_id or not refresh_token:
-            raise ValueError("Auth name and refresh token must be provided.")
-
-        data = self._get_token_data(auth_config_id)
-        data["refresh_token"] = refresh_token
-        self._set_token_data(auth_config_id, data)
-        carb.log_verbose(f"Stored refresh token for auth config: {auth_config_id}")
-
-    def get_token(self, auth_config_id: str) -> str | None:
-        """Get access token for an auth config."""
-        if not auth_config_id:
-            raise ValueError("Auth name must be provided.")
-
-        data = self._get_token_data(auth_config_id)
-        if not data:
-            carb.log_verbose(
-                f"No token found for {auth_config_id}. Authentication required."
-            )
-            return None
-
-        return data.get("access_token")
-
-    def get_refresh_token(self, auth_config_id: str) -> str | None:
-        """Get refresh token for an auth config."""
-        if not auth_config_id:
-            raise ValueError("Auth name must be provided.")
-
-        data = self._get_token_data(auth_config_id)
-        return data.get("refresh_token")
-
-    def get_token_expiration(self, auth_config_id: str) -> float | None:
-        """Get token expiration timestamp for an auth config."""
-        if not auth_config_id:
-            raise ValueError("Auth name must be provided.")
-
-        data = self._get_token_data(auth_config_id)
-        return data.get("expires_at")
-
-    def is_token_expired(
-        self, auth_config_id: str, grace_period_in_seconds: int = 300
-    ) -> bool:
-        """Check if token is expired or will expire soon."""
-        expires_at = self.get_token_expiration(auth_config_id)
-        if expires_at is None:
-            # No expiration info - assume not expired
-            return False
-
-        # Consider expired if current time + buffer >= expiration time
-        return (time.time() + grace_period_in_seconds) >= expires_at
-
-    def remove_token(self, auth_config_id: str) -> None:
-        """Remove all tokens for an auth config."""
-        if not auth_config_id:
-            raise ValueError("Auth name must be provided.")
-
-        path = self._get_config_path(auth_config_id)
-        if self._settings.get(f"{path}/data"):
-            self._settings.set(f"{path}/data", "")
-            carb.log_info(f"Token removed for auth config: {auth_config_id}")
-        else:
-            carb.log_warn(
-                f"No token found for auth config: {auth_config_id} - nothing to remove"
-            )
-
-    def clear(self):
-        """Clear all stored credentials."""
-        carb.log_verbose("Clearing credential store")
-        # Get all credential paths and remove them
-        all_settings = self._settings.get_settings_dictionary(self.SETTINGS_PREFIX)
-        if all_settings:
-            for key in all_settings:
-                self._settings.set(f"{self.SETTINGS_PREFIX}/{key}", "")
-        carb.log_info("All credentials cleared")

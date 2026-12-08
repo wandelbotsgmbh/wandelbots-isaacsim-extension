@@ -1,8 +1,7 @@
 from __future__ import annotations
 
 import json
-import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Callable, TypeGuard
 
 import carb
@@ -13,7 +12,6 @@ from wandelbots.omni.datatypes import WSPose
 from wandelbots.omni.manipulators import MotionStreamConfiguration
 from wandelbots.omni.utils.api import ApiConfiguration, get_api_client_from_config
 from wandelbots.omni.utils.kinematics import (
-    build_collision_free_algorithm,
     format_error_feedback,
 )
 
@@ -436,6 +434,18 @@ async def _call_plan_trajectory(
     return plan_failure_from_response(result_inner)
 
 
+def _plan_request(
+    motion_group_setup: wb_models.MotionGroupSetup,
+    start_joint_position: list[float],
+    motion_commands: list[wb_models.MotionCommand],
+) -> wb_models.PlanTrajectoryRequest:
+    return wb_models.PlanTrajectoryRequest(
+        motion_group_setup=motion_group_setup,
+        start_joint_position=start_joint_position,
+        motion_commands=motion_commands,
+    )
+
+
 async def plan_trajectory(
     api_configuration: ApiConfiguration,
     cell: str,
@@ -444,14 +454,10 @@ async def plan_trajectory(
     motion_commands: list[wb_models.MotionCommand],
     start_joint_position: list[float],
     tcp_name: str | None = None,
-    tcp_velocity_limit: float | None = None,
-    tcp_acceleration_limit: float | None = None,
-    cycle_time: float | None = None,
-    payload_name: str | None = None,
-    payload_mass: float | None = None,
     status_fn: Callable[[str], None] | None = None,
 ) -> PlanResult:
-    from wandelbots.omni.ui.tool.trajectory_planner.service.helpers import (
+    """Plan one request with the robot's own limits and no payload."""
+    from wandelbots.omni.core.planning_setup import (
         build_motion_group_setup,
         fetch_motion_group_context,
     )
@@ -467,23 +473,10 @@ async def plan_trajectory(
             motion_group=motion_group,
             tcp_name=tcp_name,
         )
-
         mg_setup = build_motion_group_setup(
-            ctx.description,
-            ctx.tcp_offset,
-            tcp_velocity_limit=tcp_velocity_limit,
-            tcp_acceleration_limit=tcp_acceleration_limit,
-            cycle_time=cycle_time,
-            payload_name=payload_name,
-            payload_mass=payload_mass,
-            mounting=ctx.mounting,
+            ctx.description, ctx.tcp_offset, mounting=ctx.mounting
         )
-
-        request = wb_models.PlanTrajectoryRequest(
-            motion_group_setup=mg_setup,
-            start_joint_position=start_joint_position,
-            motion_commands=motion_commands,
-        )
+        request = _plan_request(mg_setup, start_joint_position, motion_commands)
         carb.log_info(
             f"plan_trajectory: {len(motion_commands)} commands, "
             f"start_joints={start_joint_position}"
@@ -553,444 +546,3 @@ async def check_plannable_from_current_state(
         start_joint_position=start_joint_position,
         tcp_name=tcp_name,
     )
-
-
-@dataclass(frozen=True)
-class TrajectorySegmentSpec:
-    """One contiguous run of motion commands planned with a single TCP.
-
-    A PlanTrajectoryRequest carries the TCP only in motion_group_setup.tcp_offset,
-    so a trajectory that switches TCP is planned as several segments and merged.
-    """
-
-    tcp_name: str | None
-    motion_commands: list[wb_models.MotionCommand]
-    # Blend into the NEXT segment (merge-time). None on the last segment.
-    blending: wb_models.BlendingPosition | None = None
-
-
-def _segment_failure(
-    failure: PlanFailure,
-    segment_index: int,
-    segment_count: int,
-    planned: list[wb_models.JointTrajectory],
-) -> PlanFailure:
-    # The red partial curve spans start-to-error, so the segments that already
-    # planned are prepended to the failing segment's partial trajectory.
-    partial = [wp for jt in planned for wp in jt.joint_positions]
-    partial += failure.partial_joint_positions or []
-    return replace(
-        failure,
-        error=f"Segment {segment_index + 1}/{segment_count} failed: {failure.error}",
-        partial_joint_positions=partial or None,
-        segment_index=segment_index,
-    )
-
-
-async def plan_trajectory_segments(
-    api_configuration: ApiConfiguration,
-    cell: str,
-    controller: str,
-    motion_group: str,
-    segments: list[TrajectorySegmentSpec],
-    start_joint_position: list[float],
-    tcp_velocity_limit: float | None = None,
-    tcp_acceleration_limit: float | None = None,
-    cycle_time: float | None = None,
-    payload_name: str | None = None,
-    payload_mass: float | None = None,
-    collision_setup_name: str | None = None,
-    status_fn: Callable[[str], None] | None = None,
-    segment_planned_fn: Callable[[int, list[list[float]], str | None], None]
-    | None = None,
-) -> PlanResult:
-    """Plan each segment with its own TCP, chain the start joints, then merge.
-
-    Mirrors ``plan_collision_free``: each segment is time-scaled against its own
-    TCP's limits/offset, and the per-segment joint trajectories are merged via the
-    ``mergeTrajectories`` endpoint (with per-segment position blending) into one
-    executable trajectory. A single segment is returned without a merge round-trip.
-
-    When ``collision_setup_name`` is given, the collision scene is attached to
-    every motion-group setup, but the plan-trajectory endpoint ignores
-    collision_setups: only collision-free planning and IK collision-check, so
-    a motion-type (LIN/PTP) path between poses is not checked.
-    """
-    from wandelbots.omni.ui.tool.trajectory_planner.service.helpers import (
-        build_motion_group_setup,
-        fetch_motion_group_context,
-    )
-
-    if not segments:
-        return PlanFailure(error="No motion segments to plan.")
-
-    if status_fn:
-        status_fn("Fetching motion group description...")
-
-    async with get_api_client_from_config(api_configuration) as api_client:
-        # Fetch the description once; build a MotionGroupSetup per distinct TCP.
-        default_tcp = segments[0].tcp_name
-        ctx = await fetch_motion_group_context(
-            api_client,
-            cell=cell,
-            controller=controller,
-            motion_group=motion_group,
-            tcp_name=default_tcp,
-            collision_setup_name=collision_setup_name,
-        )
-        description = ctx.description
-
-        if collision_setup_name and ctx.collision_setups is None:
-            return PlanFailure(
-                error=f"Failed to fetch collision setup: {collision_setup_name}"
-            )
-
-        setups: dict[str | None, wb_models.MotionGroupSetup] = {}
-        for tcp in {seg.tcp_name for seg in segments}:
-            if tcp == default_tcp:
-                tcp_offset = ctx.tcp_offset
-            elif tcp and description.tcps:
-                tcp_data = description.tcps.get(tcp)
-                tcp_offset = tcp_data.pose if tcp_data else None
-            else:
-                tcp_offset = ctx.tcp_offset
-            setups[tcp] = build_motion_group_setup(
-                description,
-                tcp_offset,
-                tcp_velocity_limit=tcp_velocity_limit,
-                tcp_acceleration_limit=tcp_acceleration_limit,
-                cycle_time=cycle_time,
-                payload_name=payload_name,
-                payload_mass=payload_mass,
-                mounting=ctx.mounting,
-            )
-            # Respect the collision scene during normal planning too.
-            if ctx.collision_setups:
-                setups[tcp].collision_setups = ctx.collision_setups
-
-        import omni.kit.app
-
-        planning_api = wb.TrajectoryPlanningApi(api_client)
-        planned: list[wb_models.JointTrajectory] = []
-        current_start = start_joint_position
-        for i, seg in enumerate(segments):
-            if status_fn:
-                status_fn(
-                    f"Planning segment {i + 1}/{len(segments)} "
-                    f"(tcp={seg.tcp_name!r}, {len(seg.motion_commands)} commands)..."
-                )
-            # Yield to the Kit update loop so the viewport keeps rendering between
-            # the sequential per-segment plan calls (otherwise the UI appears frozen).
-            await omni.kit.app.get_app().next_update_async()
-            request = wb_models.PlanTrajectoryRequest(
-                motion_group_setup=setups[seg.tcp_name],
-                start_joint_position=current_start,
-                motion_commands=seg.motion_commands,
-            )
-            result = await _call_plan_trajectory(planning_api, cell, request)
-            if isinstance(result, PlanFailure):
-                return _segment_failure(result, i, len(segments), planned)
-            jt = result.joint_trajectory
-            planned.append(jt)
-            current_start = jt.joint_positions[-1]
-            if segment_planned_fn:
-                segment_planned_fn(i, jt.joint_positions, seg.tcp_name)
-
-        if len(planned) == 1:
-            return PlanSuccess(joint_trajectory=planned[0])
-
-        if status_fn:
-            status_fn(f"Merging {len(planned)} segments...")
-        merge_segments = [
-            wb_models.MergeTrajectoriesSegment(
-                trajectory=jt,
-                blending=seg.blending,
-            )
-            for jt, seg in zip(planned, segments)
-        ]
-        merge_request = wb_models.MergeTrajectoriesRequest(
-            motion_group_setup=setups[segments[0].tcp_name],
-            trajectory_segments=merge_segments,
-        )
-        merge_response = await planning_api.merge_trajectories(
-            cell=cell,
-            merge_trajectories_request=merge_request,
-        )
-        merged = merge_response.joint_trajectory
-        if merged:
-            return PlanSuccess(joint_trajectory=merged)
-        return PlanFailure(error="Merge trajectories returned empty result")
-
-
-async def plan_collision_free(
-    api_configuration: ApiConfiguration,
-    cell: str,
-    controller: str,
-    motion_group: str,
-    start_joint_position: list[float],
-    target_configs: list[list[list[float]]],
-    tcp_name: str | None = None,
-    collision_setup_name: str | None = None,
-    tcp_velocity_limit: float | None = None,
-    tcp_acceleration_limit: float | None = None,
-    cycle_time: float | None = None,
-    payload_name: str | None = None,
-    payload_mass: float | None = None,
-    cf_max_iterations: int = 10000,
-    cf_step_size: float | None = None,
-    global_limits_override: dict | None = None,
-    status_fn: Callable[[str], None] | None = None,
-    segment_planned_fn: Callable[[int, list[list[float]]], None] | None = None,
-) -> PlanResult:
-    from wandelbots.omni.ui.tool.trajectory_planner.service.helpers import (
-        build_motion_group_setup,
-        fetch_motion_group_context,
-    )
-
-    limits_override = (
-        wb_models.LimitsOverride.from_dict(global_limits_override)
-        if global_limits_override
-        else None
-    )
-
-    _last_yield_time = 0.0
-
-    async def _status(msg: str) -> None:
-        nonlocal _last_yield_time
-        carb.log_info(msg)
-        if status_fn:
-            status_fn(msg)
-        now = time.monotonic()
-        if now - _last_yield_time >= 0.5:
-            _last_yield_time = now
-            import omni.kit.app
-
-            await omni.kit.app.get_app().next_update_async()
-
-    async with get_api_client_from_config(api_configuration) as api_client:
-        ctx = await fetch_motion_group_context(
-            api_client,
-            cell=cell,
-            controller=controller,
-            motion_group=motion_group,
-            tcp_name=tcp_name,
-            collision_setup_name=collision_setup_name,
-        )
-
-        if collision_setup_name and ctx.collision_setups is None:
-            return PlanFailure(
-                error=f"Failed to fetch collision setup: {collision_setup_name}"
-            )
-
-        mg_setup = build_motion_group_setup(
-            ctx.description,
-            ctx.tcp_offset,
-            tcp_velocity_limit=tcp_velocity_limit,
-            tcp_acceleration_limit=tcp_acceleration_limit,
-            cycle_time=cycle_time,
-            payload_name=payload_name,
-            payload_mass=payload_mass,
-            mounting=ctx.mounting,
-        )
-        if ctx.collision_setups:
-            mg_setup.collision_setups = ctx.collision_setups
-
-        # RRTConnect is the only algorithm whose response carries the motion
-        # commands that the final plan-trajectory call replays; midpoint
-        # insertion returns the trajectory alone and cannot be replayed.
-        algorithm = build_collision_free_algorithm(cf_max_iterations, cf_step_size)
-
-        planning_api = wb.TrajectoryPlanningApi(api_client)
-        all_motion_commands: list[wb_models.MotionCommand] = []
-        via_joint_positions: list[list[float]] = []
-        current_start_configs: list[list[float]] = [start_joint_position]
-        last_error_msg: str = ""
-
-        for i, tc in enumerate(target_configs):
-            total_attempts = len(current_start_configs) * len(tc)
-            await _status(
-                f"Segment {i}/{len(target_configs) - 1}: "
-                f"{len(current_start_configs)} start x {len(tc)} target "
-                f"= {total_attempts} attempts"
-            )
-
-            segment_planned = False
-            attempt = 0
-            for s_idx, start_cfg in enumerate(current_start_configs):
-                if segment_planned:
-                    break
-                for t_idx, target_cfg in enumerate(tc):
-                    attempt += 1
-                    await _status(
-                        f"Segment {i} attempt {attempt}/{total_attempts}: "
-                        f"start config {s_idx + 1}/{len(current_start_configs)}, "
-                        f"target config {t_idx + 1}/{len(tc)}"
-                    )
-                    request = wb_models.PlanCollisionFreeRequest(
-                        motion_group_setup=mg_setup,
-                        start_joint_position=start_cfg,
-                        target=target_cfg,
-                        algorithm=algorithm,
-                    )
-                    try:
-                        response = await planning_api.plan_collision_free(
-                            cell=cell,
-                            plan_collision_free_request=request,
-                            _request_timeout=_REQUEST_TIMEOUT,
-                        )
-                    except Exception as exc:
-                        try:
-                            raw_resp = await planning_api.plan_collision_free_without_preload_content(
-                                cell=cell,
-                                plan_collision_free_request=request,
-                                _request_timeout=_REQUEST_TIMEOUT,
-                            )
-                            raw_body = await raw_resp.read()
-                            parsed = _parse_error_from_raw(raw_body)
-                            last_error_msg = parsed or str(exc)
-                        except Exception:
-                            last_error_msg = str(exc)
-                        await _status(
-                            f"Segment {i} attempt {attempt}/{total_attempts} "
-                            f"raised exception: {last_error_msg}"
-                        )
-                        continue
-
-                    result_inner = response.response.actual_instance
-                    # motion_commands is optional on the response model: a
-                    # server that returns a trajectory without it can't be
-                    # replayed through plan-trajectory, so this must not be
-                    # treated as a successful segment - doing so would
-                    # silently drop the leg from the final concatenated plan
-                    # rather than fail loudly.
-                    if (
-                        isinstance(result_inner, wb_models.JointTrajectory)
-                        and response.motion_commands
-                    ):
-                        segment_commands = list(response.motion_commands)
-                        if limits_override is not None:
-                            # The override lands on the leg that reaches the
-                            # user's pose, not on the via-point legs this
-                            # segment may have inserted to route around an
-                            # obstacle. This is not what the old merge path
-                            # did: MergeTrajectoriesSegment.limits_override
-                            # only bounded the blending at a segment's end, and
-                            # collision-free never set a blending, so it had
-                            # nothing to bound.
-                            segment_commands[-1] = segment_commands[-1].model_copy(
-                                update={"limits_override": limits_override}
-                            )
-                        all_motion_commands.extend(segment_commands)
-                        via_joint_positions.extend(
-                            _via_joint_positions(segment_commands)
-                        )
-                        current_start_configs = [result_inner.joint_positions[-1]]
-                        segment_planned = True
-                        await _status(
-                            f"Segment {i} succeeded on attempt "
-                            f"{attempt}/{total_attempts} "
-                            f"({len(segment_commands)} motion command(s))"
-                        )
-                        if segment_planned_fn:
-                            segment_planned_fn(i, result_inner.joint_positions)
-                        break
-                    elif isinstance(result_inner, wb_models.JointTrajectory):
-                        last_error_msg = (
-                            "Server returned a trajectory without motion_commands; "
-                            "cannot assemble the final plan without them."
-                        )
-                        await _status(
-                            f"Segment {i} attempt {attempt}/{total_attempts} "
-                            f"failed: {last_error_msg}"
-                        )
-                    else:
-                        last_error_msg = format_error_feedback(result_inner)
-                        await _status(
-                            f"Segment {i} attempt {attempt}/{total_attempts} "
-                            f"failed: {last_error_msg}"
-                        )
-
-            if not segment_planned:
-                return PlanFailure(
-                    error=(
-                        f"Collision-free planning failed for segment {i} "
-                        f"after {total_attempts} attempts. "
-                        f"Last error: {last_error_msg}"
-                    ),
-                    segment_index=i,
-                )
-
-        await _status(
-            f"Planning final trajectory from {len(all_motion_commands)} "
-            "collision-free motion command(s)..."
-        )
-        # Each collision-free segment's own motion commands (its direct leg,
-        # plus any via-point it needed to route around an obstacle) are
-        # concatenated and planned in one plan-trajectory call instead of
-        # merge-trajectories: merge-trajectories rejects a valid multi-segment
-        # plan whenever a segment's own path needs more than one leg, because
-        # it validates the summed segment-location offsets against the plain
-        # segment count instead of their actual sum (NOVA-side bug).
-        #
-        # merge-trajectories took collision_setups and re-checked wherever
-        # blending pushed the path off the validated segments. plan-trajectory
-        # does not check collisions at all (see plan_trajectory_segments). What
-        # keeps this safe is that every command below is a joint-space move to
-        # a configuration the collision-free planner already validated, and
-        # none of them carries a blending, so the joined path cannot leave the
-        # checked one. Adding blending here would silently drop that guarantee.
-        _warn_on_blending(all_motion_commands)
-        final_request = wb_models.PlanTrajectoryRequest(
-            motion_group_setup=mg_setup,
-            start_joint_position=start_joint_position,
-            motion_commands=all_motion_commands,
-        )
-        result = await _call_plan_trajectory(planning_api, cell, final_request)
-        if isinstance(result, PlanSuccess):
-            await _status(
-                f"Planned trajectory: "
-                f"{len(result.joint_trajectory.joint_positions)} samples"
-            )
-            return replace(result, via_joint_positions=via_joint_positions or None)
-        return result
-
-
-def _via_joint_positions(
-    segment_commands: list[wb_models.MotionCommand],
-) -> list[list[float]]:
-    """Joint targets of the legs a collision-free segment inserted before its target.
-
-    The last command of a segment reaches the user's pose; every command before
-    it is a via point the planner added to route around an obstacle.
-    """
-    via_joint_positions: list[list[float]] = []
-    for command in segment_commands[:-1]:
-        path = getattr(command.path, "actual_instance", None)
-        if isinstance(path, wb_models.PathJointPTP):
-            via_joint_positions.append(list(path.target_joint_position))
-        else:
-            carb.log_warn(
-                f"Collision-free via point has path type "
-                f"{type(path).__name__}, not PathJointPTP; it gets no marker."
-            )
-    return via_joint_positions
-
-
-def _warn_on_blending(motion_commands: list[wb_models.MotionCommand]) -> None:
-    """Warn if a command carries a blending, which would move the joined path.
-
-    A warning rather than a failure: the plan itself is still the one the server
-    produced, and refusing to plan would be worse than a path that may no longer
-    match the collision-checked segments. It must never happen quietly, though.
-    """
-    blended = [
-        index
-        for index, command in enumerate(motion_commands)
-        if getattr(command, "blending", None) is not None
-    ]
-    if blended:
-        carb.log_warn(
-            f"Collision-free motion commands {blended} carry a blending. The "
-            "joined trajectory can deviate from the collision-checked segments, "
-            "and plan-trajectory does not re-check it."
-        )

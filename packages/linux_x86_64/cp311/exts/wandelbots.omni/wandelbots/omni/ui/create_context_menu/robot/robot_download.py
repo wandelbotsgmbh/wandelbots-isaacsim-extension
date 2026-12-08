@@ -10,19 +10,12 @@ from pxr import Gf, Sdf, Usd, UsdGeom
 import wandelbots_api_client.v2 as wb_v2
 
 from wandelbots.omni.instances.instances_api import get_instances_api
-from wandelbots.omni.instances.models import NOVACloudInstance, NOVAInstance
+from wandelbots.omni.instances.models import NOVAInstance
 from wandelbots.omni.manipulators.model_base_offsets import MODEL_BASE_OFFSETS
 
 
 def _normalize_model_name(name: str) -> str:
     return re.sub(r"[^a-z0-9]", "", name.lower())
-
-
-def make_robot_api_client(instance: NOVAInstance) -> wb_v2.ApiClient | None:
-    if isinstance(instance, NOVACloudInstance):
-        token = get_instances_api().get_auth_token_from_host(instance.host)
-        return instance.create_api_client(token=token)
-    return instance.create_api_client()
 
 
 async def resolve_model_id(api_client: wb_v2.ApiClient, model_name: str) -> str:
@@ -52,7 +45,9 @@ async def download_and_add_robot(
 
     Returns the created prim path, or ``None`` on failure.
     """
-    api_client = make_robot_api_client(instance)
+    api_client = await get_instances_api().create_api_client_for_instance_async(
+        instance
+    )
     if api_client is None:
         carb.log_error("Could not create API client for downloading robot")
         return None
@@ -64,7 +59,7 @@ async def download_and_add_robot(
             else model_name
         )
 
-        usd_bytes: bytearray = await wb_v2.MotionGroupModelsApi(
+        usd_bytes: bytes = await wb_v2.MotionGroupModelsApi(
             api_client
         ).get_motion_group_usd_model(motion_group_model=model)
 

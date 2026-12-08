@@ -193,10 +193,9 @@ class UnassignedArticulationRow(ui.VStack):
 
     def _build_type_icon(self):
         # Kinematics are model-based, so any reachable instance can resolve the
-        # glyph; the row's target instance is not chosen yet at build time. Prefer
-        # a confirmed-reachable instance so the lookup is not fired at a dead host
-        # during the is_reachable=True probe window, where it would otherwise waste
-        # the full per-call timeout on an icon that can never resolve.
+        # glyph; the row's target instance is not chosen yet at build time. Only
+        # an instance that answered its version probe is asked, so the lookup
+        # never waits the full per-call timeout on a dead host.
         instance = next(
             (inst for inst in (self._instances or []) if inst.is_reachable),
             None,

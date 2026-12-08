@@ -1,6 +1,6 @@
 {
     "OgnOnIOChange": {
-        "version": 2,
+        "version": 3,
         "description": "Triggers once the selected IO value changes.",
         "language": "Python",
         "categories": {

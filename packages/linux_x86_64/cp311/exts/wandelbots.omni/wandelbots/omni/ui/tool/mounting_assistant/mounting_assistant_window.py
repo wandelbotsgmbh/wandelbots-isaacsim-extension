@@ -24,12 +24,13 @@ from wandelbots.omni.manipulators.utils import (
     get_link_0_from_motion_group_prim,
     get_motion_group_current_joint_positions,
 )
-from wandelbots.omni.utils.teaching import GhostObjectUtils
+from wandelbots.omni.utils.pose_prim import is_pose_prim
 from wandelbots.omni.reachability.reachability_service import (
     ReachabilityResult,
     get_reachability_service,
 )
 from wandelbots.omni.ui.colors import NOVAColor, float_array_to_hex, hex_to_float_array
+from wandelbots.omni.ui.menu_layout import MENU_ROOT
 from wandelbots.omni.ui.utils import weak_cb
 from wandelbots.omni.ui.widgets.collapsible_section import CollapsibleSection
 from wandelbots.omni.ui.tool.mounting_assistant.grid_utils import generate_grid_pattern
@@ -54,9 +55,6 @@ if TYPE_CHECKING:
     )
 
 _BUTTON_HEIGHT = 32
-
-# Root of the menu holding this window's entry (see the package __init__).
-_WINDOW_MENU_ROOT = "Tools"
 
 CARB_MOUNTING_OVERLAY_COLOR = (
     "/persistent/exts/wandelbots.omni/mounting_assistant/overlay_color"
@@ -188,7 +186,7 @@ class MountingAssistantWindow:
                 self._auto_select_motion_group()
         # The menu tick (ticked_fn) is only re-evaluated on a menu refresh, so
         # closing the window via its title-bar X would leave the tick stale.
-        omni.kit.menu.utils.refresh_menu_items(_WINDOW_MENU_ROOT)
+        omni.kit.menu.utils.refresh_menu_items(MENU_ROOT)
 
     def _on_stage_event(self, event: carb.events.IEvent) -> None:
         if event.type == int(omni.usd.StageEventType.OPENED):
@@ -588,15 +586,7 @@ class MountingAssistantWindow:
     def _pose_filter(self, prim: Usd.Prim) -> bool:
         if self._grid_settings is not None and self._grid_settings.any_prim:
             return True
-        if GhostObjectUtils.is_ghost_object(prim):
-            return True
-        try:
-            custom_data = prim.GetCustomDataByKey("wandelbots")
-            if custom_data and custom_data.get("type") == "POSE":
-                return True
-        except Exception:
-            pass
-        return False
+        return is_pose_prim(prim)
 
     def _rebuild_target_prim_list(self) -> None:
         if self._pickers_section is not None:

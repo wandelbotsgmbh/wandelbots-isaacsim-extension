@@ -1,5 +1,179 @@
 # Changelog - Wandelbots NOVA x Nvidia Isaac Sim
 
+## 2.91.2 (2026-12-07)
+
+### Bug Fixes
+
+* Keep the viewport responsive during ghost mesh refinement (#73)
+
+## 2.91.1 (2026-12-07)
+
+### Bug Fixes
+
+* Keep the closing bracket of issue references in the packaged changelog (#76)
+
+## 2.91.0 (2026-12-07)
+
+### Features
+
+* **CSI-3630:** Watch and write controller and bus IOs with nova-sim-sdk (#79)
+
+## 2.90.2 (2026-12-04)
+
+### Bug Fixes
+
+* Store routines whose TCP sits on a gripper, confirm settings with Enter and keep routines in /WandelbotsNOVA (#78)
+
+## 2.90.1 (2026-12-02)
+
+### Bug Fixes
+
+* Draw collider hulls without bent faces or a hanging outline walk (#72)
+
+## 2.90.0 (2026-12-02)
+
+### Features
+
+* Play NOVA's motion streams back on their own clocks (#67)
+
+## 2.89.3 (2026-12-02)
+
+### Bug Fixes
+
+* Run routines on their controller, switch a virtual robot's TCP between parts and show the parts in the Dataset Exchange (#65)
+
+## 2.89.2 (2026-12-02)
+
+### Bug Fixes
+
+* Keep NovaFlow metadata, inline targets and resolved routines across a round trip (#64)
+
+## 2.89.1 (2026-12-01)
+
+### Bug Fixes
+
+* **CSI-3601:** Stop camera captures from leaking GPU memory (#70)
+
+## 2.89.0 (2026-12-01)
+
+### Features
+
+* Replace the Trajectory Planner with the Command Routine Planner (#60)
+
+## 2.88.1 (2026-12-01)
+
+### Bug Fixes
+
+* **ui:** Toggle a collapsible section that its window no longer keeps (#71)
+
+## 2.88.0 (2026-12-01)
+
+### Features
+
+* Replace the Motion Data Service window with the Dataset Exchange (#58)
+
+## 2.87.0 (2026-11-27)
+
+### Features
+
+* Take colours, icons and shared widgets from the NOVA design system (#51)
+
+## 2.86.0 (2026-11-25)
+
+### Features
+
+* Manage NOVA instances and sign-in with nova-sim-sdk (#27)
+
+## 2.85.1 (2026-11-23)
+
+### Bug Fixes
+
+* **CSI-2355:** Keep a TCP an older NOVA does not state unstated (#62)
+
+## 2.85.0 (2026-11-21)
+
+### Features
+
+* **CSI-2355:** Publish and import Motion Data Service poses in the dataset service 2.0 format (#49)
+
+## 2.84.0 (2026-11-20)
+
+### Features
+
+* **CSI-3562:** Answer capture failures with a stable error code and a fitting status (#41)
+
+## 2.83.0 (2026-11-20)
+
+### Features
+
+* **CSI-3561:** Choose the axes of camera poses and normals and read intrinsics without rendering (#40)
+
+## 2.82.0 (2026-11-20)
+
+### Features
+
+* **CSI-3560:** Capture color, depth and normals from one render (#39)
+
+## 2.81.1 (2026-11-20)
+
+### Bug Fixes
+
+* **sdk:** Drop the NOVA SDK dependency the generated client never imports (#19)
+
+## 2.81.0 (2026-11-20)
+
+### Features
+
+* **CSI-3557:** Return depth and normals as a binary npy file (#38)
+
+## 2.80.1 (2026-11-06)
+
+### Bug Fixes
+
+* Name the Quick Search section Commands and make long paths readable (#26)
+
+## 2.80.0 (2026-11-06)
+
+### Features
+
+* Group the Wandelbots NOVA menu and search it from Tab (#24)
+
+## 2.79.0 (2026-11-03)
+
+### Features
+
+* **CSI-2355:** Add the Motion Data Service window (#12)
+
+## 2.78.1 (2026-11-03)
+
+### Bug Fixes
+
+* **camera:** Take K from the lens distortion model and return the distortion with every capture (#21)
+
+## 2.78.0 (2026-11-02)
+
+### Features
+
+* **CSI-3375:** Add a Motion Group Inspector with safety zones and joint limits (#5)
+
+## 2.77.2 (2026-10-28)
+
+### Bug Fixes
+
+* **camera:** Capture with async rendering and on a stopped or paused timeline
+
+## 2.77.1 (2026-10-27)
+
+### Bug Fixes
+
+* **camera:** Report the principal point the lens shift moves
+
+## 2.77.0 (2026-10-27)
+
+### Features
+
+* Teach pose prims like ghost objects with one shared taught pose model
+
 ## 2.76.7 (2026-10-26)
 
 ### Bug Fixes

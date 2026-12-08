@@ -1,6 +1,6 @@
 {
     "OgnReadIO": {
-        "version": 2,
+        "version": 3,
         "description": "Read an IO value from a controller.",
         "language": "Python",
         "categories": {

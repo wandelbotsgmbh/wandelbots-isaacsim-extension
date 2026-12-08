@@ -19,7 +19,6 @@ from pxr import Gf
 from wandelbots.omni.instances.instances_api import get_instances_api
 from wandelbots.omni.instances.models import (
     NOVACellData,
-    NOVACloudInstance,
     NOVAInstance,
 )
 from wandelbots.omni.manipulators.model_base_offsets import MODEL_BASE_OFFSETS
@@ -119,7 +118,9 @@ class CellPreview:
         if not self._ensure_scene() or self._scene_view is None:
             return
 
-        api_client = self._make_api_client(instance)
+        api_client = await get_instances_api().create_api_client_for_instance_async(
+            instance
+        )
         if api_client is None:
             return
 
@@ -265,12 +266,6 @@ class CellPreview:
         self._scene_view = None
         self._vstack = None
         self._viewport = None
-
-    def _make_api_client(self, instance: NOVAInstance) -> wb_v2.ApiClient | None:
-        if isinstance(instance, NOVACloudInstance):
-            token = get_instances_api().get_auth_token_from_host(instance.host)
-            return instance.create_api_client(token=token)
-        return instance.create_api_client()
 
     def _compute_base_transform(
         self,

@@ -23,7 +23,12 @@ def register_setting_defaults() -> None:
     settings = carb.settings.get_settings()
     _register_ghost_teaching(settings)
     _register_overlay_colors(settings)
+    _register_safety_colors(settings)
+    _register_joint_labels(settings)
+    _register_zone_display(settings)
+    _register_motion_profile(settings)
     _register_diagnostics(settings)
+    _remove_retired_settings(settings)
 
 
 def _register_ghost_teaching(settings: carb.settings.ISettings) -> None:
@@ -75,6 +80,52 @@ def _register_overlay_colors(settings: carb.settings.ISettings) -> None:
     settings.set_default_string(
         CARB_REACHABILITY_PREVIEW_COLOR, float_array_to_hex(list(REACHABILITY_DEFAULT))
     )
+
+
+def _register_safety_colors(settings: carb.settings.ISettings) -> None:
+    from wandelbots.omni.visualization.overlay_colors import OVERLAY_COLORS
+
+    for color in OVERLAY_COLORS:
+        default = float_array_to_hex([*color.default.rgb, 1.0])
+        stored = settings.get_as_string(color.setting_path) or ""
+        if stored[:7].upper() in color.earlier_defaults:
+            settings.set_string(color.setting_path, default)
+        settings.set_default_string(color.setting_path, default)
+
+
+def _register_joint_labels(settings: carb.settings.ISettings) -> None:
+    from wandelbots.omni.visualization.joint_limits import JOINT_LABELS_SETTING
+
+    settings.set_default_bool(JOINT_LABELS_SETTING, False)
+
+
+def _register_zone_display(settings: carb.settings.ISettings) -> None:
+    from wandelbots.omni.visualization.zone_display import (
+        ZONE_DISPLAY_SETTING,
+        ZoneDisplay,
+    )
+
+    settings.set_default_string(ZONE_DISPLAY_SETTING, ZoneDisplay.SOLID.value)
+
+
+def _register_motion_profile(settings: carb.settings.ISettings) -> None:
+    from wandelbots.omni.ui.tool.command_routine_planner.widgets.motion_profile_panel import (
+        CARB_PLOT_HEIGHT,
+        DEFAULT_PLOT_HEIGHT,
+    )
+
+    settings.set_default_int(CARB_PLOT_HEIGHT, DEFAULT_PLOT_HEIGHT)
+
+
+# Settings an earlier version of the extension wrote and nothing reads any more.
+# A saved one stays in the user's settings file and would keep showing on the
+# Preferences page with a color picker that changes nothing.
+_RETIRED_SETTINGS = ("/persistent/exts/wandelbots.omni/joint_limits/blocked_color",)
+
+
+def _remove_retired_settings(settings: carb.settings.ISettings) -> None:
+    for path in _RETIRED_SETTINGS:
+        settings.destroy_item(path)
 
 
 def _register_diagnostics(settings: carb.settings.ISettings) -> None:

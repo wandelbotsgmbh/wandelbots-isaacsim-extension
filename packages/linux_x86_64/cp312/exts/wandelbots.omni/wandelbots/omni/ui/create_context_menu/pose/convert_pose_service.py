@@ -1,34 +1,51 @@
-"""Service logic for converting prims into ghost objects.
+"""Service logic for converting prims into ghost objects and pose prims.
 
-Holds the non-UI work behind the ``Convert Poses to Ghost Objects`` window:
+Holds the non-UI work behind ``Convert to Ghost Object`` and ``Convert to Pose``:
 resolving the convertible selection, enumerating motion groups and their TCP
-sources, matching the NOVA-configured TCP, and creating the ghost objects. Kept
-separate from ``convert_pose_window.py`` so the window only deals with widgets.
+sources, matching the NOVA-configured TCP, and creating the ghost objects or
+pose prims. Kept separate from ``convert_pose_window.py`` so the window only
+deals with widgets.
 """
 
 from __future__ import annotations
 
+import time
+from dataclasses import dataclass
+
 import carb
 import isaacsim.core.utils.prims as prims_utils
 import isaacsim.core.utils.stage as stage_utils
+import omni.kit.app
 import omni.usd
-from pxr import Sdf, Usd, UsdGeom
+from pxr import Sdf, Tf, Usd, UsdGeom
 
 import wandelbots_api_client.v2 as wb_v2
 
-from wandelbots.omni.datatypes import TCPSource
+from wandelbots.omni.datatypes import TCPSource, WSPose
 from wandelbots.omni.manipulators import get_motion_group_configuration_from_prim
 from wandelbots.omni.manipulators.utils import get_scene_motion_group_prim_paths
 from wandelbots.omni.usd import SchemaUtils, TcpUtils
 from wandelbots.omni.utils.api import get_api_client_from_config
 from wandelbots.omni.utils.prims import PrimUtils
-from wandelbots.omni.utils.teaching import GhostObjectUtils
+from wandelbots.omni.utils.pose_prim import (
+    get_motion_group_prim_path,
+    is_ghost_object,
+    is_pose_marker,
+    mark_as_pose_marker,
+    resolve_motion_group_prim,
+    resolve_tcp_name,
+    set_motion_group_prim_path,
+    set_pose_tcp_name,
+)
+from wandelbots.omni.utils.teaching import GhostObjectUtils, PreferredConfiguration
+
+_USD_ERRORS = (Tf.ErrorException, RuntimeError, ValueError)
 
 
 def is_nova_managed_prim(prim: Usd.Prim) -> bool:
     """True when *prim* is (or is nested inside) a robot/tool schema hierarchy.
 
-    Covers motion-group roots and their links, tools, and TCPs — none of these
+    Covers motion-group roots and their links, tools, and TCPs. None of these
     should be eligible for a generic scene-marker conversion, since overwriting
     them in place would destroy part of the robot/tool setup.
     """
@@ -39,23 +56,11 @@ def is_nova_managed_prim(prim: Usd.Prim) -> bool:
     )
 
 
-def is_pose_prim(prim: Usd.Prim) -> bool:
-    """True when *prim* is a Wandelbots POSE prim (custom data ``type == 'POSE'``).
-
-    Deliberately narrower than ``PoseListManager.is_pose_prim`` (which also matches
-    ghost objects): only genuine POSE prims can be converted.
-    """
-    if not prim or not prim.IsValid():
-        return False
-    custom_data = prim.GetCustomDataByKey("wandelbots")
-    return bool(custom_data) and custom_data.get("type") == "POSE"
-
-
 def is_convertible_prim(prim: Usd.Prim) -> bool:
     """True when *prim* can be converted to a ghost object.
 
-    Any transformable prim (Xform, mesh, POSE prim, …) qualifies, since the ghost
-    is created at the prim's transform. Ghost objects themselves are excluded — they
+    Any transformable prim (Xform, mesh, pose prim, ...) qualifies, since the ghost
+    is created at the prim's transform. Ghost objects themselves are excluded; they
     are already ghosts and would otherwise be re-cloned.
     """
     if not prim or not prim.IsValid():
@@ -66,68 +71,146 @@ def is_convertible_prim(prim: Usd.Prim) -> bool:
 
 
 def is_pose_convertible_prim(prim: Usd.Prim) -> bool:
-    """True when *prim* can be tagged as a POSE.
+    """True when *prim* can become a pose prim.
 
-    Any transformable prim that is neither a ghost object, already a POSE, nor
-    part of a robot/tool schema hierarchy (motion groups, links, tools, TCPs) —
-    the in-place conversion overwrites the prim's spec, which would destroy
-    those NOVA-managed prims instead of just tagging a generic scene marker.
+    Any transformable prim that is not already a pose and not part of a robot or
+    tool schema hierarchy (motion groups, links, tools, TCPs): the in-place
+    conversion overwrites the prim's spec, which would destroy those NOVA-managed
+    prims instead of just tagging a scene marker. A ghost object qualifies; it
+    keeps its robot, TCP and taught posture across the conversion.
     """
     if not prim or not prim.IsValid():
         return False
-    if (
-        GhostObjectUtils.is_ghost_object(prim)
-        or is_pose_prim(prim)
-        or is_nova_managed_prim(prim)
-    ):
+    if is_pose_marker(prim) or is_nova_managed_prim(prim):
         return False
     return bool(UsdGeom.Xformable(prim))
 
 
-def convert_prims_to_poses(prim_paths: list[str]) -> int:
-    """Convert each prim into a Wandelbots POSE gizmo. Returns the count converted.
+@dataclass(frozen=True)
+class _CarriedPoseData:
+    """What a prim keeps when the gizmo replaces its spec."""
 
-    Mirrors the "Add Pose" flow (``pose_utils.create_pose_prim``): it embeds the
-    gizmo so the prim is overridden to look like a normal pose, ensures the
-    translate/orient/scale xformOps exist (the scale op keeps the transform and
-    material intact when reparented into a scaled xform) and sets
-    ``customData["wandelbots"]["type"] = "POSE"``. The prim's current local pose is
-    preserved so the gizmo stays where the prim was. Ghost objects are excluded.
+    local_pose: WSPose
+    preferred: PreferredConfiguration
+    motion_group_prim_path: str | None
+    tcp_name: str | None
+    import_stamps: dict[str, object]
+
+
+def _read_import_stamps(prim: Usd.Prim) -> dict[str, object]:
+    # Imported on use: the dataset manager package loads its window, which the context
+    # menu has no reason to load when the extension starts.
+    from wandelbots.omni.ui.tool.dataset_manager.import_service import (
+        read_import_stamps,
+    )
+
+    return read_import_stamps(prim)
+
+
+def _write_import_stamps(prim: Usd.Prim, stamps: dict[str, object]) -> None:
+    from wandelbots.omni.ui.tool.dataset_manager.import_service import (
+        write_import_stamps,
+    )
+
+    write_import_stamps(prim, stamps)
+
+
+def _carried_pose_data(stage: Usd.Stage, prim: Usd.Prim) -> _CarriedPoseData:
+    path = prim.GetPath().pathString
+    return _CarriedPoseData(
+        local_pose=PrimUtils.get_prim_pose(
+            path, coordinate_system="local", stage=stage
+        ),
+        preferred=GhostObjectUtils.read_preferred_configuration(prim),
+        motion_group_prim_path=_explicit_motion_group_prim_path(prim),
+        tcp_name=resolve_tcp_name(prim),
+        import_stamps=_read_import_stamps(prim),
+    )
+
+
+def _explicit_motion_group_prim_path(prim: Usd.Prim) -> str | None:
+    """Only a robot link the prim states itself is carried over.
+
+    A parent robot found by walking up stays implicit, so moving the pose out
+    from under it later does not pin it to a robot it has left.
     """
-    from wandelbots.omni.ui.tool.trajectory_planner.pose_utils import embed_gizmo
+    if is_ghost_object(prim):
+        linked = resolve_motion_group_prim(prim)
+        return linked.GetPath().pathString if linked else None
+    return get_motion_group_prim_path(prim)
 
-    stage = omni.usd.get_context().get_stage()
+
+def _write_carried_pose_data(prim: Usd.Prim, carried: _CarriedPoseData) -> None:
+    mark_as_pose_marker(prim)
+    prim.SetMetadata("kind", "assembly")
+    set_pose_tcp_name(prim, carried.tcp_name)
+    set_motion_group_prim_path(prim, carried.motion_group_prim_path)
+    GhostObjectUtils.write_preferred_configuration(prim, carried.preferred)
+    _write_import_stamps(prim, carried.import_stamps)
+
+
+def convert_prims_to_poses(
+    prim_paths: list[str], stage: Usd.Stage | None = None
+) -> int:
+    """Convert each prim into a pose prim in place. Returns the count converted.
+
+    Mirrors "Add Pose" (``pose_prim.create_pose_prim``): the gizmo replaces the
+    prim's spec, the translate/orient/scale ops are added back and the prim is
+    tagged ``type: POSE``. The prim keeps its local pose, its taught posture, its
+    robot link, its TCP name and what ties it to a dataset import, so a converted
+    ghost object loses nothing but the mesh.
+    """
+    from wandelbots.omni.utils.pose_prim import (
+        add_pose_xform_ops,
+        embed_gizmo,
+    )
+
+    stage = stage or omni.usd.get_context().get_stage()
     if stage is None:
         return 0
     converted = 0
     for path in prim_paths:
         prim = stage.GetPrimAtPath(path)
-        if not prim or not prim.IsValid() or not is_pose_convertible_prim(prim):
+        if not is_pose_convertible_prim(prim):
             continue
         try:
-            # Keep the prim where it is: capture its local pose before the gizmo
-            # replaces the prim's content.
-            local_pose = PrimUtils.get_prim_pose(
-                path, coordinate_system="local", stage=stage
-            )
-            # Override the prim with the gizmo (this clears the spec, so it must
-            # run before the xformOps are (re)added below).
+            carried = _carried_pose_data(stage, prim)
+            # The gizmo embed clears the spec, so the ops, the pose and the
+            # metadata are all written back after it.
             embed_gizmo(stage, path)
             xform = UsdGeom.Xform.Get(stage, path) or UsdGeom.Xform.Define(stage, path)
-            prim = xform.GetPrim()
-            if not prim.HasAttribute("xformOp:translate"):
-                xform.AddTranslateOp()
-            if not prim.HasAttribute("xformOp:orient"):
-                xform.AddOrientOp()
-            if not prim.HasAttribute("xformOp:scale"):
-                xform.AddScaleOp()
-            PrimUtils.set_prim_pose(path, local_pose, stage=stage)
-            prim.SetCustomDataByKey("wandelbots", {"type": "POSE"})
-            prim.SetMetadata("kind", "assembly")
+            add_pose_xform_ops(xform)
+            PrimUtils.set_prim_pose(path, carried.local_pose, stage=stage)
+            _write_carried_pose_data(xform.GetPrim(), carried)
             converted += 1
-        except Exception as exc:
+        except _USD_ERRORS as exc:
             carb.log_error(f"Failed to convert prim '{path}' to pose: {exc}")
     return converted
+
+
+def ghost_has_hull(stage: Usd.Stage, prim_path: str) -> bool:
+    """Whether the ghost at *prim_path* already carries geometry."""
+    mesh = UsdGeom.Mesh(stage.GetPrimAtPath(prim_path))
+    if not mesh:
+        return False
+    points = mesh.GetPointsAttr().Get()
+    return points is not None and len(points) > 0
+
+
+async def wait_for_ghost_hull(
+    stage: Usd.Stage, prim_path: str, timeout_s: float
+) -> bool:
+    """Wait for the hull preview of a ghost whose mesh is still being built.
+
+    The hull takes about a second. The refined mesh that follows is not waited
+    for. Returns False when *timeout_s* passes first.
+    """
+    deadline = time.monotonic() + timeout_s
+    while not ghost_has_hull(stage, prim_path):
+        if time.monotonic() >= deadline:
+            return False
+        await omni.kit.app.get_app().next_update_async()
+    return True
 
 
 class ConvertPoseService:
@@ -185,11 +268,17 @@ class ConvertPoseService:
 
     @staticmethod
     async def match_nova_tcp_index(
-        mg_prim: Usd.Prim | None, tcp_sources: list[TCPSource]
+        mg_prim: Usd.Prim | None,
+        tcp_sources: list[TCPSource],
+        preferred_tcp_name: str | None = None,
     ) -> int | None:
-        """Index of the TCP source matching one configured for the motion group in
-        NOVA (by name), mirroring the ghost-teaching toolbar's TCP matching. Returns
-        ``None`` when nothing matches or the description can't be fetched."""
+        """Index of the TCP source to preselect, or ``None`` when nothing matches.
+
+        A source named like *preferred_tcp_name* wins, so a pose that names its
+        TCP (a converted ghost object does) gets the same TCP back. Otherwise the
+        first source configured for the motion group in NOVA is taken, mirroring
+        the ghost-teaching toolbar's TCP matching.
+        """
         if not mg_prim or not tcp_sources:
             return None
         mg_config = get_motion_group_configuration_from_prim(mg_prim)
@@ -197,7 +286,8 @@ class ConvertPoseService:
             return None
         msc = mg_config.motion_stream_configuration
         try:
-            async with get_api_client_from_config(msc.get_api_configuration()) as api:
+            api_configuration = await msc.get_api_configuration_async()
+            async with get_api_client_from_config(api_configuration) as api:
                 desc = await wb_v2.MotionGroupApi(api).get_motion_group_description(
                     cell=msc.cell,
                     controller=msc.controller,
@@ -213,6 +303,10 @@ class ConvertPoseService:
         def _nova_name(name: str) -> str:
             return name[4:] if name.lower().startswith("tcp_") else name
 
+        if preferred_tcp_name in nova_tcps:
+            for index, source in enumerate(tcp_sources):
+                if preferred_tcp_name in (source.name, _nova_name(source.name)):
+                    return index
         return next(
             (
                 i
@@ -234,8 +328,14 @@ class ConvertPoseService:
         The pose prim is replaced by the ghost at the same path/name (no ``_go``
         sibling). Returns the ghost prim path (== ``pose_path``) on success, or
         ``None`` on failure. The returned ghost serves as the reusable template for
-        :meth:`copy_ghost_to_pose` (the merged mesh/material/TCP link are identical
-        for every pose in the batch, so only this first one is built from scratch).
+        :meth:`copy_ghost_to_pose` (material and TCP link are identical for every
+        pose in the batch, so only this first one is built from scratch).
+
+        The ghost comes back before its mesh exists, like a freshly created one.
+        The copy carries the pending-mesh marker, and the stage's pending-mesh
+        repair builds the hull and then the refined mesh for it in the
+        background. Waiting here kept the window open for the whole refinement,
+        half an hour for a large tool.
         """
         tmp_path = stage_utils.get_next_free_path(f"{pose_path}_convert_tmp")
         try:
@@ -250,17 +350,16 @@ class ConvertPoseService:
                 pose_path, coordinate_system="world", stage=stage
             )
             preferred = GhostObjectUtils.read_preferred_configuration(pose_prim)
+            import_stamps = _read_import_stamps(pose_prim)
 
-            # Build the ghost at a scratch path first — a failure here (e.g. no
+            # Build the ghost at a scratch path first; a failure here (e.g. no
             # TCP source found) must not delete the pose it would have replaced.
             await GhostObjectUtils.add_ghost_object(
                 source_prim=tool_prim,
                 tcp_world_pose=world_pose,
                 target_path=tmp_path,
                 tcp_prim=tcp_prim,
-                # The ghost is CopySpec'd as the template right below, so its
-                # geometry must be finished, not just the prim structure.
-                wait_for_mesh=True,
+                wait_for_mesh=False,
             )
             tmp_prim = stage.GetPrimAtPath(tmp_path)
             if not tmp_prim or not GhostObjectUtils.is_ghost_object(tmp_prim):
@@ -279,9 +378,10 @@ class ConvertPoseService:
             # The ghost origin is the TCP; reuse the pose's local transform so the
             # TCP coincides with where the pose was.
             PrimUtils.set_prim_pose(pose_path, pose_local, stage=stage)
-            GhostObjectUtils.write_preferred_configuration(
-                stage.GetPrimAtPath(pose_path), preferred
-            )
+            ghost = stage.GetPrimAtPath(pose_path)
+            GhostObjectUtils.write_preferred_configuration(ghost, preferred)
+            # An imported pose stays the same pose of its dataset as a ghost.
+            _write_import_stamps(ghost, import_stamps)
             return pose_path
         except Exception as exc:
             carb.log_error(
@@ -293,15 +393,29 @@ class ConvertPoseService:
                 prims_utils.delete_prim(tmp_path)
 
     @staticmethod
-    def copy_ghost_to_pose(
-        stage: Usd.Stage, template_path: str, pose_path: str
+    async def copy_ghost_to_pose(
+        stage: Usd.Stage,
+        template_path: str,
+        pose_path: str,
+        hull_timeout_s: float = 5.0,
     ) -> bool:
         """Override the pose at *pose_path* with a copy of the *template_path* ghost.
 
-        Reuses the already-merged ghost (mesh + ``Looks`` material +
+        Reuses the already-built ghost (geometry + ``Looks`` material +
         ``GhostObjectAPI``/``SourceTcpRel``) via ``Sdf.CopySpec`` instead of
         re-merging the tool meshes, then re-applies the pose's local transform.
+
+        The template comes back from :meth:`create_ghost_override` before its
+        hull preview exists, so the copy waits for that hull, bounded by
+        *hull_timeout_s*. A copy made without it would have no body until the
+        pending-mesh repair lands the refined mesh, half an hour for a large
+        tool. The refined mesh reaches the copy through that repair either way.
         """
+        if not await wait_for_ghost_hull(stage, template_path, hull_timeout_s):
+            carb.log_warn(
+                f"Ghost template '{template_path}' has no hull yet; copying it to "
+                f"'{pose_path}' without geometry."
+            )
         try:
             pose_prim = stage.GetPrimAtPath(pose_path)
             if not pose_prim or not pose_prim.IsValid():
@@ -311,10 +425,11 @@ class ConvertPoseService:
                 pose_path, coordinate_system="local", stage=stage
             )
             preferred = GhostObjectUtils.read_preferred_configuration(pose_prim)
+            import_stamps = _read_import_stamps(pose_prim)
 
             # CopySpec replaces the destination spec in place (including stale
             # children/customData), so the pose is only ever overwritten once the
-            # copy has actually succeeded — it is never deleted up front, which
+            # copy has actually succeeded. It is never deleted up front, which
             # would otherwise lose the pose if the copy failed.
             layer = stage.GetEditTarget().GetLayer()
             if not Sdf.CopySpec(
@@ -327,12 +442,14 @@ class ConvertPoseService:
             PrimUtils.set_prim_pose(pose_path, pose_local, stage=stage)
             # CopySpec above also copied the template's own preferred
             # configuration (if any). Restore this pose's own preference, or
-            # clear the inherited template value if it didn't have one - otherwise
+            # clear the inherited template value if it didn't have one; otherwise
             # every pose without a manual selection would silently inherit the
             # first pose's preferred config.
-            GhostObjectUtils.write_preferred_configuration(
-                stage.GetPrimAtPath(pose_path), preferred
-            )
+            copy = stage.GetPrimAtPath(pose_path)
+            GhostObjectUtils.write_preferred_configuration(copy, preferred)
+            # The same holds for the template's import stamps: a copy that kept them
+            # would claim the template's identifier and name.
+            _write_import_stamps(copy, import_stamps)
             return True
         except Exception as exc:
             carb.log_error(f"Failed to copy ghost to pose '{pose_path}': {exc}")

@@ -86,3 +86,41 @@ def subscribe_to_ui_busy_changed(callback):
         on_event=lambda event: callback(event.payload),
         observer_name="ui_busy_changed_sub",
     )
+
+
+SAFETY_ZONES_CHANGED = "wandelbots.omni.SAFETY_ZONES_CHANGED"
+
+
+def push_safety_zones_changed(prim_path: str) -> None:
+    """Tell every view of a motion group's safety zones that they were drawn,
+    shown or hidden, so each eye button follows a change made in another."""
+    carb.eventdispatcher.get_eventdispatcher().dispatch_event(
+        SAFETY_ZONES_CHANGED, payload={"prim_path": prim_path}
+    )
+
+
+def subscribe_to_safety_zones_changed(callback):
+    return carb.eventdispatcher.get_eventdispatcher().observe_event(
+        event_name=SAFETY_ZONES_CHANGED,
+        on_event=lambda event: callback(event.payload),
+        observer_name="safety_zones_changed_sub",
+    )
+
+
+JOINT_LIMITS_CHANGED = "wandelbots.omni.JOINT_LIMITS_CHANGED"
+
+
+def push_joint_limits_changed(prim_path: str) -> None:
+    """Tell every view of a motion group's joint limits that they were drawn,
+    shown or hidden, so each eye button follows a change made in another."""
+    carb.eventdispatcher.get_eventdispatcher().dispatch_event(
+        JOINT_LIMITS_CHANGED, payload={"prim_path": prim_path}
+    )
+
+
+def subscribe_to_joint_limits_changed(callback):
+    return carb.eventdispatcher.get_eventdispatcher().observe_event(
+        event_name=JOINT_LIMITS_CHANGED,
+        on_event=lambda event: callback(event.payload),
+        observer_name="joint_limits_changed_sub",
+    )

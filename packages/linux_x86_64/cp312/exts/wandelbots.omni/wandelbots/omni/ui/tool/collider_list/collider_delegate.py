@@ -17,7 +17,7 @@ from wandelbots.omni.ui.tool.collider_list.collider_item import (
 )
 
 # Row background when a collider type is not compatible with Wandelbots NOVA:
-# a translucent red, matching the trajectory planner's unreachable-row highlight
+# a translucent red, matching the command routine planner's unreachable-row highlight
 # (pose_tree_widget.py — "#EF5350" at 0x30 alpha).
 _INCOMPATIBLE_HIGHLIGHT = ui.color("#EF535030")
 
@@ -55,7 +55,7 @@ class ColliderDelegate(ui.AbstractItemDelegate):
         with ui.ZStack(height=ROW_HEIGHT):
             # Highlight the whole row when the collider is not NOVA-compatible.
             # build_widget runs per column, so drawing the rectangle in every
-            # cell spans the full row (same approach as the trajectory planner).
+            # cell spans the full row (same approach as the command routine planner).
             if not item.is_nova_compatible:
                 ui.Rectangle(
                     style={"background_color": _INCOMPATIBLE_HIGHLIGHT},

@@ -73,12 +73,23 @@ class TcpSelector:
         select_first_tcp_fallback: bool = True,
         fallback_tcp: str | None = None,
         tcp_matcher: Callable[[dict], str | None] | None = None,
+        tcp_picked_fn: Callable[[str], None] | None = None,
+        combo_style: dict | None = None,
+        label_style: dict | None = None,
     ):
+        """``tcp_changed_fn`` reports the current TCP after every refresh of
+        the list as well, so a TCP that NOVA stopped reporting falls back
+        without anyone picking. ``tcp_picked_fn`` only reports a pick made in
+        the dropdown. ``combo_style`` and ``label_style`` style the dropdown
+        and the status text that stands in for it."""
+        self._combo_style = combo_style or {}
+        self._label_style = label_style or {}
         self._api_configuration = api_configuration
         self._cell = cell
         self._controller = controller
         self._motion_group = motion_group
         self._tcp_changed_fn = tcp_changed_fn
+        self._tcp_picked_fn = tcp_picked_fn
         self._tcp_names_model: TcpModel | None = None
         self._initial_selected_tcp = selected_tcp
         self._select_first_tcp_fallback = select_first_tcp_fallback
@@ -131,23 +142,22 @@ class TcpSelector:
                     select_first_tcp_fallback=self._select_first_tcp_fallback,
                     fallback_tcp=self._fallback_tcp,
                 )
-            if self._tcp_changed_fn is None:
-                return
 
             def assign_tcp(
                 model: TcpModel,
                 item: TcpItem,
                 weak_self: TcpSelector = weakref.proxy(self),
             ) -> None:
-                if weak_self._tcp_changed_fn is None:
-                    return
-                weak_self._tcp_changed_fn(item.tcp)
+                if weak_self._tcp_picked_fn is not None:
+                    weak_self._tcp_picked_fn(item.tcp)
+                if weak_self._tcp_changed_fn is not None:
+                    weak_self._tcp_changed_fn(item.tcp)
 
             self._tcp_names_model_sub = self._tcp_names_model.subscribe_item_changed_fn(
                 assign_tcp
             )
             initial = self._tcp_names_model.selected_tcp
-            if initial is not None:
+            if initial is not None and self._tcp_changed_fn is not None:
                 self._tcp_changed_fn(initial)
 
     def _refresh_tcp_names_with_ui_update(self):
@@ -166,13 +176,13 @@ class TcpSelector:
         self._frame.clear()
         with self._frame:
             if not self._tcp_names_model:
-                ui.Label("Loading tcps...")
+                ui.Label("Loading tcps...", style=self._label_style)
                 return
             if len(self._tcp_names_model.tcp_names) == 0:
-                ui.Label("No TCPs found")
+                ui.Label("No TCPs found", style=self._label_style)
                 return
 
-            ui.ComboBox(self._tcp_names_model)
+            ui.ComboBox(self._tcp_names_model, style=self._combo_style)
 
     @property
     def selected_tcp(self) -> str | None:
@@ -181,6 +191,18 @@ class TcpSelector:
             if self._tcp_names_model
             else self._initial_selected_tcp
         )
+
+    def select_tcp(self, tcp_name: str) -> bool:
+        """Pick *tcp_name* as a user would in the dropdown; False when unknown."""
+        if self._tcp_names_model is None:
+            return False
+        tcp_names = self._tcp_names_model.tcp_names
+        if tcp_name not in tcp_names:
+            return False
+        self._tcp_names_model.get_item_value_model(None, 0).set_value(
+            tcp_names.index(tcp_name)
+        )
+        return True
 
 
 @dataclass

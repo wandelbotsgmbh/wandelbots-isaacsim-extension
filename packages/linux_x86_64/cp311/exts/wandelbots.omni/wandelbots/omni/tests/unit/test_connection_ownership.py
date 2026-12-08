@@ -14,7 +14,7 @@ from wandelbots.omni.manipulators import MotionGroupConfiguration
 from wandelbots.omni.manipulators.motion_stream_configuration import (
     MotionStreamConfiguration,
 )
-from wandelbots.omni.utils.hosts import normalize_host
+from wandelbots.omni.nova_sdk.hosts import normalize_host
 
 
 def _config(host: str, secure: bool = False) -> MotionGroupConfiguration:

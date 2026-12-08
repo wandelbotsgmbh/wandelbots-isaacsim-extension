@@ -1,21 +1,4 @@
-from wandelbots.omni.ui.tool.trajectory_planner.trajectory_planner_window import (
-    register_trajectory_planner_window,
-)
-from wandelbots.omni.ui.tool.trajectory_planner.pose_tree_widget import (
-    PoseItem,
-    PoseModel,
-)
-from wandelbots.omni.ui.tool.trajectory_planner.trajectory_planner_store import (
-    TrajectoryPlannerConfig,
-    TrajectoryPlannerStore,
-    get_trajectory_planner_store,
-)
+"""Where the Command Routine Planner lived while it was the Trajectory Planner.
 
-__all__ = [
-    "register_trajectory_planner_window",
-    "PoseItem",
-    "PoseModel",
-    "TrajectoryPlannerConfig",
-    "TrajectoryPlannerStore",
-    "get_trajectory_planner_store",
-]
+Only what other extensions import from here is kept, see pose_utils.
+"""

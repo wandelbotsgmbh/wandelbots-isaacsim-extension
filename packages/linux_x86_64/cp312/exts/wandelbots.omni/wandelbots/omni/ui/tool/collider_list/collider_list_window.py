@@ -1,7 +1,4 @@
-"""Collider List window — flat TreeView of all prims with CollisionAPI.
-
-Registered under Tools -> Wandelbots NOVA -> Collider List.
-"""
+"""Collider List window: flat TreeView of all prims with CollisionAPI."""
 
 from __future__ import annotations
 
@@ -9,7 +6,6 @@ from dataclasses import dataclass
 from typing import Callable
 import weakref
 
-import omni.kit.actions.core
 import omni.kit.app
 import omni.kit.menu.utils
 import omni.kit.notification_manager as nm
@@ -17,8 +13,9 @@ import omni.ui as ui
 import omni.usd
 from pxr import Tf, Usd, UsdPhysics
 
-from wandelbots.omni.constants import EXTENSION_ID, EXTENSION_WINDOW_MENU_ROOT
 from wandelbots.omni.ui.colors import NOVAColor
+from wandelbots.omni.ui.menu_layout import MENU_ROOT
+from wandelbots.omni.ui.tool.tabbed_tool_window import add_toggle_menu_item
 from wandelbots.omni.ui.wb_theme import ICON_BTN_STYLE
 from wandelbots.omni.ui.utils import defer_call, get_icon
 
@@ -29,8 +26,6 @@ from wandelbots.omni.ui.tool.collider_list.collider_item import (
 )
 from wandelbots.omni.ui.tool.collider_list.collider_model import ColliderModel
 from wandelbots.omni.ui.tool.collider_list.collider_delegate import ColliderDelegate
-
-WINDOW_MENU_ROOT = "Tools"
 
 # Type-filter options — every collider type Isaac Sim supports: all mesh
 # approximations (omni.physx MESH_APPROXIMATIONS), the native collision shapes,
@@ -48,7 +43,7 @@ class ColliderListWindow:
     def __init__(self):
         self.window = ui.Window("Collider List", width=500, height=400)
         self.window.set_visibility_changed_fn(
-            lambda _: omni.kit.menu.utils.refresh_menu_items(WINDOW_MENU_ROOT)
+            lambda _: omni.kit.menu.utils.refresh_menu_items(MENU_ROOT)
         )
         self.window.visible = False
         self.window.deferred_dock_in("Property", ui.DockPolicy.CURRENT_WINDOW_IS_ACTIVE)
@@ -304,7 +299,7 @@ class ColliderListWindow:
         omni.ui's TreeView only re-runs the delegate when an item's identity
         changes; bulk edits reuse the same ColliderItem objects, so we clear
         the delegate's widget caches and explicitly mark the rows dirty (same
-        pattern as the trajectory planner's refresh_tree_view)."""
+        pattern as the command routine planner's refresh_tree_view)."""
         self._delegate._widgets.clear()
         self._delegate._subs.clear()
         if self._tree_view:
@@ -577,7 +572,7 @@ class ColliderListWindowSubscription:
             self.collider_list_window._stage_listener = None
             self.collider_list_window._pending_refresh_sub = None
             self.collider_list_window.window.visible = False
-        omni.kit.menu.utils.remove_menu_items(self.menu_subscriptions, WINDOW_MENU_ROOT)
+        omni.kit.menu.utils.remove_menu_items(self.menu_subscriptions, MENU_ROOT)
 
 
 def register_collider_list_window():
@@ -596,31 +591,12 @@ def register_collider_list_window():
         current_window = win_ref()
         return current_window.window.visible if current_window else False
 
-    ext_id = EXTENSION_ID
-    name = "Collider List"
-    action_name = "toggle_collider_list_window"
-    action_unique = f"{ext_id}_{name}_{action_name}"
-    action_registry = omni.kit.actions.core.get_action_registry()
-    action_registry.deregister_action(ext_id, action_unique)
-    action_registry.register_action(
-        ext_id, action_unique, toggle_visibility, display_name=name, tag="MenuItem"
-    )
-
     return ColliderListWindowSubscription(
         collider_list_window,
-        omni.kit.menu.utils.add_menu_items(
-            [
-                omni.kit.menu.utils.MenuItemDescription(
-                    name=EXTENSION_WINDOW_MENU_ROOT,
-                    sub_menu=[
-                        omni.kit.menu.utils.MenuItemDescription(
-                            name=name,
-                            onclick_action=(ext_id, action_unique),
-                            ticked_fn=_is_visible,
-                        )
-                    ],
-                )
-            ],
-            WINDOW_MENU_ROOT,
+        add_toggle_menu_item(
+            "Collider List",
+            "toggle_collider_list_window",
+            toggle_visibility,
+            _is_visible,
         ),
     )

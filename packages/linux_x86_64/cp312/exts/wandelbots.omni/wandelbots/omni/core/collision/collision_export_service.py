@@ -326,7 +326,9 @@ class CollisionExportService:
         if not cell_id:
             raise ValueError(f"Instance '{instance.display_name}' has no cell.")
 
-        api_client = get_instances_api().create_api_client_for_instance(instance)
+        api_client = await get_instances_api().create_api_client_for_instance_async(
+            instance
+        )
         if api_client is None:
             raise ValueError(f"Cannot connect to instance '{instance.display_name}'.")
 

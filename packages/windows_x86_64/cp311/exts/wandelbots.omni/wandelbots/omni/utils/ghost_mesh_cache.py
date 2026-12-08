@@ -53,6 +53,10 @@ class GhostMeshCache:
     # a repaired duplicate piggyback on a build for the same tool+TCP
     # instead of starting a redundant second one (see find_pending_build).
     _pending_builds: dict[str, _PendingBuild] = {}
+    # target_path -> the build whose mesh that ghost waits for. Keeps the
+    # repair pass from looking at a follower again on every hierarchy change
+    # while the build runs.
+    _followers: dict[str, asyncio.Task] = {}
 
     @staticmethod
     def compute_transforms(
@@ -187,6 +191,9 @@ class GhostMeshCache:
                 continue
             GhostMeshCache._pending_builds.pop(target_path, None)
             pending.task.cancel()
+        for target_path in list(GhostMeshCache._followers):
+            if not stage.GetPrimAtPath(target_path):
+                del GhostMeshCache._followers[target_path]
 
     @staticmethod
     def is_pending(prim: Usd.Prim) -> bool:
@@ -195,6 +202,28 @@ class GhostMeshCache:
     @staticmethod
     def is_building(target_path: str) -> bool:
         return target_path in GhostMeshCache._pending_builds
+
+    @staticmethod
+    def find_build(target_path: str) -> asyncio.Task | None:
+        pending = GhostMeshCache._pending_builds.get(target_path)
+        return pending.task if pending else None
+
+    @staticmethod
+    def is_following(target_path: str) -> bool:
+        return target_path in GhostMeshCache._followers
+
+    @staticmethod
+    def follow(target_path: str, build_task: asyncio.Task) -> None:
+        """Mark the ghost as waiting for the mesh build_task caches, until
+        that build ends."""
+        GhostMeshCache._followers[target_path] = build_task
+
+        def _stop_following(_task: asyncio.Task) -> None:
+            # A freed path can already belong to a newer follower.
+            if GhostMeshCache._followers.get(target_path) is build_task:
+                del GhostMeshCache._followers[target_path]
+
+        build_task.add_done_callback(_stop_following)
 
     @staticmethod
     def start_build(
@@ -278,6 +307,31 @@ class GhostMeshCache:
         return task
 
     @staticmethod
+    def start_preview_only(
+        source_prim: Usd.Prim,
+        target_path: str,
+        mesh_offset_transform: Gf.Matrix4d,
+    ) -> asyncio.Task:
+        """Give a ghost its hull preview and leave it mesh-pending.
+
+        For a ghost whose tool and TCP another ghost is already refining:
+        the refined mesh lands in the cache when that build ends, and the
+        caller repairs this ghost from there. Not tracked in _pending_builds,
+        so find_pending_build only ever returns a build that refines.
+        """
+        target_prim = source_prim.GetStage().GetPrimAtPath(target_path)
+        target_prim.SetCustomDataByKey(GHOST_MESH_PENDING_KEY, True)
+        build_token = uuid.uuid4().hex
+        target_prim.SetCustomDataByKey(GHOST_MESH_BUILD_TOKEN_KEY, build_token)
+        return MeshUtils.fill_ghost_mesh_progressively(
+            source_prim=source_prim,
+            target_path=target_path,
+            build_token=build_token,
+            mesh_offset_transform=mesh_offset_transform,
+            refine=False,
+        )
+
+    @staticmethod
     def clear() -> None:
         """Drop all cached ghost meshes and cancel the in-flight builds.
 
@@ -289,3 +343,4 @@ class GhostMeshCache:
         for pending in GhostMeshCache._pending_builds.values():
             pending.task.cancel()
         GhostMeshCache._pending_builds.clear()
+        GhostMeshCache._followers.clear()

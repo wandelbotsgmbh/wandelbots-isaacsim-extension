@@ -5,12 +5,12 @@ order = 1000      # Make sure all .dlls are loaded before this extension
 [package]
 target.python = ["cp312"]
 target.platform = ["linux-x86_64"]
-version = "2.76.7"
+version = "2.91.2"
 category = "Simulation"
 title = "Wandelbots NOVA"
 description = "Simulate your robotics cell running on Wandelbots NOVA."
 authors = ["Wandelbots GmbH"]
-repository = "https://code.wabo.run/platform/nvidia-omniverse/isaacsim-extension"
+repository = "https://github.com/wandelbotsgmbh/wandelbots-isaacsim-extension"
 keywords = [
     "Wandelbots",
     "WandelbotsNOVA",
@@ -56,8 +56,6 @@ writeTarget.python = true
 "isaacsim.sensors.camera" = {}
 "omni.isaac.ml_archive" = {}
 "omni.kit.property.usd" = {}
-"omni.kit.browser.folder.core" = {}
-"omni.kit.browser.core" = {}
 "omni.kit.commands" = {}
 "omni.usd" = {}
 "omni.kit.notification_manager" = {}
@@ -78,6 +76,9 @@ writeTarget.python = true
 "omni.kit.window.property" = {}
 # The Preferences page is registered into this window.
 "omni.kit.window.preferences" = {}
+# Quick access: Kit's Quick Search window opens on Tab and lists the menu entries.
+"omni.kit.window.quicksearch" = {}
+"omni.kit.mainwindow" = {}
 
 [settings]
 # External joint stream ("Sync with simulation"): reply with the measured

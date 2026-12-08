@@ -1,14 +1,20 @@
-from typing import Any, Literal, Optional, Union, overload
+import asyncio
+import time
+from contextlib import contextmanager
+from typing import Any, Iterator, Literal, Optional, Sequence, Union, overload
 
 import carb
+import carb.settings
 import numpy as np
 
+import omni.graph.core as og
 import omni.kit.app
 import omni.replicator.core as rep
+import omni.timeline
 from PIL import Image
 
 from omni.syntheticdata import SyntheticData
-from pxr import UsdGeom
+from pxr import Usd, UsdGeom
 
 import isaacsim.core.utils.stage as stage_utils
 
@@ -17,12 +23,19 @@ from wandelbots.omni.utils.scene import SceneUtils
 from wandelbots.omni.utils.synthetic_data import SyntheticDataUtils
 
 from wandelbots.omni.periphery.camera_configuration import (
+    CAPTURE_OUTPUT_ANNOTATORS,
     InstanceSegmentationInfo,
     SemanticSegmentationInfo,
     SYNTHETIC_DATA_CAPTURE_TYPES,
+    CaptureOutput,
+    NormalsFrame,
     DEPTH_UNIT_FROM_MILLIMETRES,
     DepthCaptureResult,
     DepthUnit,
+    LENS_MODEL_NONE,
+    OPENCV_LENS_COEFFICIENTS,
+    LensDistortion,
+    lens_model_intrinsics,
     PointCloud,
     BoundingBox2D,
     BoundingBox3D,
@@ -44,6 +57,14 @@ class NoCameraAtPathError(Exception):
     """Raised when the requested prim path holds no USD camera."""
 
 
+class CaptureBusyError(RuntimeError):
+    """Another capture was still running when this one's time ran out."""
+
+
+class CaptureTimeoutError(RuntimeError):
+    """The renderer delivered no data within CAPTURE_TIMEOUT_SECONDS."""
+
+
 def _finite_or_zero(data: np.ndarray) -> np.ndarray:
     """Replace inf / -inf / NaN with 0.0 so the result survives JSON encoding.
 
@@ -57,14 +78,88 @@ def _finite_or_zero(data: np.ndarray) -> np.ndarray:
     return np.where(np.isfinite(array), array, 0.0)
 
 
-CAPTURE_FRAME_LIMIT = 10
+# Wall time, not frames: a fresh render product needs about 3 s until its
+# annotator has data, which is 10 frames on a stopped timeline and 30 on a
+# playing one with async rendering. It covers the wait for a capture that is
+# still running too, and stays below the 15 s the session proxy waits, so the
+# caller gets this error and not a gateway timeout.
+CAPTURE_TIMEOUT_SECONDS = 10.0
 
-# Frames a capture that already answers in the right shape is given before an
-# empty result is believed. A fresh render product's bounding box and
+# Frames an annotator that already answers in the right shape is given before
+# an empty result is believed. A fresh render product's bounding box and
 # segmentation annotators report {"data": <empty>, "info": ...} for the first
 # few updates and only then the objects in frame, so the keys alone do not say
-# the capture is done.
+# the capture is done. Counted from the first answer, not from the first
+# frame, because with async rendering that answer comes about 30 frames late.
 EMPTY_RESULT_SETTLE_FRAMES = 6
+
+RENDER_GATE_PATH = "/Render/PostProcess/SDGPipeline/DispatchSync"
+
+LENS_MODEL_ATTRIBUTE = "omni:lensdistortion:model"
+
+ASYNC_RENDERING_SETTING = "/app/asyncRendering"
+
+
+@contextmanager
+def open_render_gate_while_idle() -> Iterator[None]:
+    """Let every frame through to the annotators while the orchestrator is idle.
+
+    Replicator's gate in front of the SDG pipeline only passes frames the
+    orchestrator scheduled for capture. A stopped or paused orchestrator,
+    which is the case whenever the timeline is stopped or paused, schedules
+    none and a new annotator never gets data. While it starts or runs it
+    schedules frames itself, so the gate is left alone there.
+    """
+    idle = (rep.orchestrator.Status.STOPPED, rep.orchestrator.Status.PAUSED)
+    gate = _render_gate_enabled_attribute()
+    if rep.orchestrator.get_status() not in idle or gate is None or not gate.get():
+        yield
+        return
+    gate.set(False)
+    try:
+        yield
+    finally:
+        # Looked up again: replicator removes the pipeline with the last
+        # render product and builds a new one with the next.
+        gate = _render_gate_enabled_attribute()
+        if gate is not None:
+            gate.set(True)
+
+
+@contextmanager
+def async_rendering_off() -> Iterator[None]:
+    """Render synchronously for as long as a capture's render product lives.
+
+    With async rendering on, RTX never frees the render graph textures of a
+    destroyed render product (isaac-sim/IsaacSim#964), which is 0.5 to 1 GB of
+    GPU memory per 5 MP capture. Isaac Sim turns it on whenever the timeline
+    stops, and Replicator's orchestrator turns it off for its own captures,
+    which these captures do not go through.
+    """
+    settings = carb.settings.get_settings()
+    if not settings.get(ASYNC_RENDERING_SETTING):
+        yield
+        return
+    settings.set(ASYNC_RENDERING_SETTING, False)
+    try:
+        yield
+    finally:
+        # A timeline started during the capture renders synchronously, as
+        # Isaac Sim keeps it while playing.
+        if not omni.timeline.get_timeline_interface().is_playing():
+            settings.set(ASYNC_RENDERING_SETTING, True)
+
+
+def _render_gate_enabled_attribute() -> Optional[og.Attribute]:
+    gate = og.get_node_by_path(RENDER_GATE_PATH)
+    if gate is None:
+        return None
+    return gate.get_attribute("inputs:enabled")
+
+
+# Overlapping captures break replicator for the rest of the session: once one
+# detaches its annotator, attaching any annotator fails.
+capture_lock = asyncio.Lock()
 
 
 class CameraCaptureService:
@@ -73,38 +168,120 @@ class CameraCaptureService:
         camera_path: str,
         capture_type: SYNTHETIC_DATA_CAPTURE_TYPES,
         resolution: tuple[int, int] = (512, 512),
+        semantic_labels: Optional[list[str]] = None,
     ) -> Any:
-        carb.log_info(f"Capturing {capture_type} data from camera {camera_path}")
+        captures = await self._capture_synthetic_outputs(
+            camera_path, (capture_type,), resolution, semantic_labels
+        )
+        return captures[capture_type]
 
+    async def _capture_synthetic_outputs(
+        self,
+        camera_path: str,
+        capture_types: Sequence[SYNTHETIC_DATA_CAPTURE_TYPES],
+        resolution: tuple[int, int] = (512, 512),
+        semantic_labels: Optional[list[str]] = None,
+    ) -> dict[str, Any]:
+        """One capture at a time, done within CAPTURE_TIMEOUT_SECONDS.
+
+        semantic_labels sets the shared semantic filter, inside the lock so a
+        waiting capture cannot change it under the running one.
+        """
+        names = ", ".join(capture_types)
+        carb.log_info(f"Capturing {names} data from camera {camera_path}")
+        deadline = time.monotonic() + CAPTURE_TIMEOUT_SECONDS
+        try:
+            await asyncio.wait_for(capture_lock.acquire(), CAPTURE_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError as error:
+            raise CaptureBusyError(
+                f"No {names} data from camera {camera_path}: another "
+                f"capture was still running after {CAPTURE_TIMEOUT_SECONDS} s"
+            ) from error
+        try:
+            if semantic_labels is not None:
+                SyntheticData.Get().set_instance_mapping_semantic_filter(
+                    SyntheticDataUtils.get_semantic_predicate(semantic_labels)
+                )
+            return await self._capture_with_new_render_product(
+                camera_path, capture_types, resolution, deadline
+            )
+        finally:
+            capture_lock.release()
+
+    async def _capture_with_new_render_product(
+        self,
+        camera_path: str,
+        capture_types: Sequence[SYNTHETIC_DATA_CAPTURE_TYPES],
+        resolution: tuple[int, int],
+        deadline: float,
+    ) -> dict[str, Any]:
+        with async_rendering_off():
+            captures = await self._capture_once(
+                camera_path, capture_types, resolution, deadline
+            )
+        missing = [
+            name for name, data in captures.items() if self._is_capture_pending(data)
+        ]
+        if missing:
+            raise CaptureTimeoutError(
+                f"No {', '.join(missing)} data from camera {camera_path} "
+                f"after {CAPTURE_TIMEOUT_SECONDS} s"
+            )
+        return captures
+
+    async def _capture_once(
+        self,
+        camera_path: str,
+        capture_types: Sequence[SYNTHETIC_DATA_CAPTURE_TYPES],
+        resolution: tuple[int, int],
+        deadline: float,
+    ) -> dict[str, Any]:
         render_product: HydraTexture = rep.create.render_product(
             camera_path, resolution=resolution
         )
-        annotator = rep.AnnotatorRegistry.get_annotator(capture_type)
-        annotator.attach(render_product)
+        annotators: dict[str, Any] = {
+            capture_type: rep.AnnotatorRegistry.get_annotator(capture_type)
+            for capture_type in capture_types
+        }
+        for annotator in annotators.values():
+            annotator.attach(render_product)
         try:
             # Plain app updates rather than rep.orchestrator.step_async: stepping
             # leaves the orchestrator gating the shared SDG pipeline, and every
             # lidar on the stage gets no frames until the timeline stops.
-            # A fresh render product needs a few frames until its annotator
-            # has data.
-            for frame in range(CAPTURE_FRAME_LIMIT):
-                await omni.kit.app.get_app().next_update_async()
-                data = annotator.get_data()
-                if self._is_capture_pending(data):
-                    continue
-                if (
-                    self._is_capture_empty(data)
-                    and frame + 1 < EMPTY_RESULT_SETTLE_FRAMES
-                ):
-                    continue
-                return data
+            with open_render_gate_while_idle():
+                return await self._wait_for_data(annotators, deadline)
         finally:
-            annotator.detach(render_product)
+            for annotator in annotators.values():
+                annotator.detach(render_product)
             render_product.destroy()
-        raise RuntimeError(
-            f"No {capture_type} data from camera {camera_path} "
-            f"after {CAPTURE_FRAME_LIMIT} frames"
-        )
+
+    async def _wait_for_data(
+        self, annotators: dict[str, Any], deadline: float
+    ) -> dict[str, Any]:
+        """Every annotator's settled data, read in one update, or None each
+        once the deadline passed.
+
+        Reading them all in the same update is what makes the outputs of one
+        render product belong to the same frame. An empty answer that has not
+        settled yet counts as no answer: the annotator may still be starting
+        up, and returning it would report an empty scene.
+        """
+        answers = 0
+        while True:
+            await omni.kit.app.get_app().next_update_async()
+            captures = {
+                name: annotator.get_data() for name, annotator in annotators.items()
+            }
+            if not any(self._is_capture_pending(data) for data in captures.values()):
+                answers += 1
+                settled = answers >= EMPTY_RESULT_SETTLE_FRAMES
+                if settled or not any(
+                    self._is_capture_empty(data) for data in captures.values()
+                ):
+                    return captures
+            if time.monotonic() > deadline:
+                return {name: None for name in annotators}
 
     @staticmethod
     def _is_capture_pending(data: object) -> bool:
@@ -146,28 +323,111 @@ class CameraCaptureService:
         )
         return Image.fromarray(color).convert("RGB")
 
+    async def get_distance_values(
+        self,
+        camera_path: str,
+        resolution: tuple[int, int],
+        unit: DepthUnit = "mm",
+    ) -> np.ndarray:
+        """Per-pixel range in `unit`, 0.0 where the camera sees no geometry."""
+        distance = await self._capture_synthetic_data(
+            camera_path, capture_type="distance_to_camera", resolution=resolution
+        )
+        return self._distance_in_unit(distance, unit)
+
+    @staticmethod
+    def _distance_in_unit(distance: np.ndarray, unit: DepthUnit) -> np.ndarray:
+        # Annotator data is in stage units. Millimetres are the house
+        # convention get_pointcloud already uses, so the conversion goes through
+        # there and then on to whatever the caller asked for.
+        millimetres = SceneUtils.value_to_millimeters(_finite_or_zero(distance))
+        return millimetres * DEPTH_UNIT_FROM_MILLIMETRES[unit]
+
     async def get_distance(
         self,
         camera_path: str,
         resolution: tuple[int, int],
         unit: DepthUnit = "mm",
     ) -> list[list[float]]:
-        distance = await self._capture_synthetic_data(
-            camera_path, capture_type="distance_to_camera", resolution=resolution
-        )
-        # Annotator data is in stage units. Millimetres are the house
-        # convention get_pointcloud already uses, so the conversion goes through
-        # there and then on to whatever the caller asked for.
-        millimetres = SceneUtils.value_to_millimeters(_finite_or_zero(distance))
-        depth: list[list[float]] = (
-            millimetres * DEPTH_UNIT_FROM_MILLIMETRES[unit]
-        ).tolist()
+        values = await self.get_distance_values(camera_path, resolution, unit)
+        depth: list[list[float]] = values.tolist()
         return depth
 
     def get_camera_intrinsics(
         self, camera_path: str, resolution: tuple[int, int]
     ) -> list[list[float]]:
         """The 3x3 camera intrinsics (K) matrix for the requested resolution.
+
+        The renderer projects through a camera's OpenCV lens model when it has
+        one, so K then comes from the model's values, not from the focal length
+        and aperture.
+        """
+        camera_prim = self._camera_prim(camera_path)
+        model = self._lens_model(camera_prim.GetPrim())
+        if model in OPENCV_LENS_COEFFICIENTS:
+            return self._read_lens_model_intrinsics(
+                camera_prim.GetPrim(), model, resolution
+            )
+        return self._aperture_intrinsics(camera_prim, resolution)
+
+    def get_camera_distortion(self, camera_path: str) -> LensDistortion:
+        prim = self._camera_prim(camera_path).GetPrim()
+        model = self._lens_model(prim)
+        if model is None:
+            return LensDistortion(model=LENS_MODEL_NONE, coefficients=[])
+        coefficients = [
+            float(prim.GetAttribute(f"omni:lensdistortion:{model}:{name}").Get())
+            for name in OPENCV_LENS_COEFFICIENTS.get(model, ())
+        ]
+        return LensDistortion(model=model, coefficients=coefficients)
+
+    @staticmethod
+    def _camera_prim(camera_path: str) -> UsdGeom.Camera:
+        stage = stage_utils.get_current_stage()
+        camera_prim = UsdGeom.Camera(stage.GetPrimAtPath(camera_path))
+        if not camera_prim:
+            # Without this the attribute reads return None and the caller
+            # sees a TypeError from the arithmetic rather than the path it
+            # got wrong.
+            raise NoCameraAtPathError(f"No camera prim at {camera_path}")
+        return camera_prim
+
+    @staticmethod
+    def _lens_model(prim: Usd.Prim) -> str | None:
+        """The camera's lens distortion model, None without a lens schema.
+
+        Removing a lens schema leaves its authored attributes behind, so the
+        model attribute counts only while a lens schema is applied.
+        """
+        has_lens_schema = any(
+            schema.startswith("OmniLensDistortion")
+            for schema in prim.GetAppliedSchemas()
+        )
+        if not has_lens_schema:
+            return None
+        model = prim.GetAttribute(LENS_MODEL_ATTRIBUTE).Get()
+        return str(model) if model else None
+
+    @staticmethod
+    def _read_lens_model_intrinsics(
+        prim: Usd.Prim, model: str, resolution: tuple[int, int]
+    ) -> list[list[float]]:
+        def lens_value(name: str) -> Any:
+            return prim.GetAttribute(f"omni:lensdistortion:{model}:{name}").Get()
+
+        image_size = lens_value("imageSize")
+        return lens_model_intrinsics(
+            focal_lengths=(lens_value("fx"), lens_value("fy")),
+            principal_point=(lens_value("cx"), lens_value("cy")),
+            image_size=(int(image_size[0]), int(image_size[1])),
+            resolution=resolution,
+        )
+
+    @staticmethod
+    def _aperture_intrinsics(
+        camera_prim: UsdGeom.Camera, resolution: tuple[int, int]
+    ) -> list[list[float]]:
+        """K from the focal length and aperture, for a camera without a lens model.
 
         fx/fy and cx/cy scale with the resolution because the USD camera prim
         only stores focal length and sensor aperture, both of which are
@@ -185,19 +445,20 @@ class CameraCaptureService:
         aspect ratios. Every consumer that unprojects the depth - which is what
         the intrinsics are returned for - then got a skewed result.
         """
-        stage = stage_utils.get_current_stage()
-        camera_prim = UsdGeom.Camera(stage.GetPrimAtPath(camera_path))
-        if not camera_prim:
-            # Without this the attribute reads below return None and the caller
-            # sees a TypeError from the multiplication rather than the path it
-            # got wrong.
-            raise NoCameraAtPathError(f"No camera prim at {camera_path}")
         focal_length = camera_prim.GetFocalLengthAttr().Get()
         horizontal_aperture = camera_prim.GetHorizontalApertureAttr().Get()
+        horizontal_offset = camera_prim.GetHorizontalApertureOffsetAttr().Get()
+        vertical_offset = camera_prim.GetVerticalApertureOffsetAttr().Get()
 
         width, height = resolution
-        fx = width * focal_length / horizontal_aperture
-        return [[fx, 0.0, width / 2.0], [0.0, fx, height / 2.0], [0.0, 0.0, 1.0]]
+        pixels_per_aperture_unit = width / horizontal_aperture
+        fx = focal_length * pixels_per_aperture_unit
+        # The aperture offset (lens shift) moves the film window, not the lens:
+        # shifted right, the optical axis lands left of the image centre. Film y
+        # points up and image rows run down, so a shift up lands it lower.
+        cx = width / 2.0 - horizontal_offset * pixels_per_aperture_unit
+        cy = height / 2.0 + vertical_offset * pixels_per_aperture_unit
+        return [[fx, 0.0, cx], [0.0, fx, cy], [0.0, 0.0, 1.0]]
 
     async def get_depth_capture(
         self,
@@ -216,6 +477,7 @@ class CameraCaptureService:
         return DepthCaptureResult(
             depth=await self.get_distance(camera_path, resolution, unit),
             camera_intrinsics=self.get_camera_intrinsics(camera_path, resolution),
+            camera_distortion=self.get_camera_distortion(camera_path),
             unit=unit,
         )
 
@@ -257,18 +519,112 @@ class CameraCaptureService:
             far = near + 1e-6
         return near, far
 
-    async def get_normals(
-        self, camera_path: str, resolution: tuple[int, int]
-    ) -> list[list[list[float]]]:
+    async def _capture_normals(
+        self,
+        camera_path: str,
+        resolution: tuple[int, int],
+        frame: NormalsFrame = "world",
+    ) -> np.ndarray:
         normals = await self._capture_synthetic_data(
             camera_path, capture_type="normals", resolution=resolution
         )
+        return await self._normals_in_frame(normals, camera_path, frame)
+
+    @staticmethod
+    async def _normals_in_frame(
+        normals: np.ndarray, camera_path: str, frame: NormalsFrame
+    ) -> np.ndarray:
+        """World-frame annotator normals, turned into `frame`.
+
+        Only x, y, z are turned; a fourth component is kept as it is.
+        """
         # Same trap as depth: pixels without geometry carry no normal, and a
         # non-finite float is not JSON serializable - the request would fail
         # with "Out of range float values are not JSON compliant" as soon as
         # the camera sees past the geometry.
-        normals_values: list[list[list[float]]] = _finite_or_zero(normals).tolist()
+        normals = _finite_or_zero(normals)
+        if frame == "world":
+            return normals
+        world_to_camera = await SyntheticDataUtils.get_camera_tfm(
+            camera_path, camera_axes=frame
+        )
+        normals[..., :3] = SyntheticDataUtils.transform_normals(
+            normals[..., :3], world_to_camera
+        )
+        return normals
+
+    async def get_normals(
+        self,
+        camera_path: str,
+        resolution: tuple[int, int],
+        frame: NormalsFrame = "world",
+    ) -> list[list[list[float]]]:
+        normals = await self._capture_normals(camera_path, resolution, frame)
+        normals_values: list[list[list[float]]] = normals.tolist()
         return normals_values
+
+    async def get_normal_vectors(
+        self,
+        camera_path: str,
+        resolution: tuple[int, int],
+        frame: NormalsFrame = "world",
+    ) -> np.ndarray:
+        """Per-pixel normals as x, y, z, 0.0 where no geometry is seen.
+
+        The annotator renders a fourth component that carries nothing a client
+        reads. The json form keeps it, because existing callers index into it.
+        """
+        normals = await self._capture_normals(camera_path, resolution, frame)
+        return normals[..., :3]
+
+    async def get_outputs(
+        self,
+        camera_path: str,
+        resolution: tuple[int, int],
+        outputs: Sequence[CaptureOutput],
+        unit: DepthUnit = "mm",
+        normals_frame: NormalsFrame = "world",
+    ) -> dict[str, np.ndarray]:
+        """Several outputs of one camera from one render product.
+
+        One render pays the per-capture start-up once, and the outputs belong
+        to the same frame. Each output has the shape and unit of its own
+        binary capture: color is RGB uint8, depth is in `unit`, normals are
+        x, y, z.
+        """
+        capture_types = {
+            output: CAPTURE_OUTPUT_ANNOTATORS[output]
+            for output in dict.fromkeys(outputs)
+        }
+        captures = await self._capture_synthetic_outputs(
+            camera_path, tuple(capture_types.values()), resolution
+        )
+        return {
+            output: await self._output_values(
+                output, captures[capture_type], camera_path, unit, normals_frame
+            )
+            for output, capture_type in capture_types.items()
+        }
+
+    @classmethod
+    async def _output_values(
+        cls,
+        output: CaptureOutput,
+        data: np.ndarray,
+        camera_path: str,
+        unit: DepthUnit,
+        normals_frame: NormalsFrame,
+    ) -> np.ndarray:
+        if output == "color":
+            # The annotator renders RGBA uint8; the alpha channel is always
+            # opaque. A cast would quietly turn a float frame into 0s and 1s.
+            if data.dtype != np.uint8:
+                raise RuntimeError(f"Color came as {data.dtype}, not uint8")
+            return data[..., :3]
+        if output == "depth":
+            return cls._distance_in_unit(data, unit)
+        normals = await cls._normals_in_frame(data, camera_path, normals_frame)
+        return normals[..., :3]
 
     async def get_normals_image(
         self, camera_path: str, resolution: tuple[int, int]
@@ -324,6 +680,7 @@ class CameraCaptureService:
             colors=colors.tolist(),
             normals=normals.tolist(),
             camera_intrinsics=self.get_camera_intrinsics(camera_path, resolution),
+            camera_distortion=self.get_camera_distortion(camera_path),
         )
         return point_cloud_data
 
@@ -357,13 +714,11 @@ class CameraCaptureService:
             "3D": "bounding_box_3d",
         }
         bbox_capture_type = bbox_capture_types[box_type]
-        SyntheticData.Get().set_instance_mapping_semantic_filter(
-            SyntheticDataUtils.get_semantic_predicate(labels)
-        )
         bbox_data = await self._capture_synthetic_data(
             camera_path=camera_path,
             capture_type=bbox_capture_type,
             resolution=resolution,
+            semantic_labels=labels,
         )
 
         if bbox_data is None or "data" not in bbox_data or bbox_data["data"].size == 0:
@@ -489,12 +844,12 @@ class CameraCaptureService:
             "instance": "instance_segmentation",
         }
         segmentation_capture_type = segmentation_capture_types[segmentation_type]
-        # No labels given means no filter, which is the predicate for every class.
-        SyntheticData.Get().set_instance_mapping_semantic_filter(
-            SyntheticDataUtils.get_semantic_predicate(labels or ["all"])
-        )
         segmented_data = await self._capture_synthetic_data(
-            camera_path, capture_type=segmentation_capture_type, resolution=resolution
+            camera_path,
+            capture_type=segmentation_capture_type,
+            resolution=resolution,
+            # No labels given means no filter, the predicate for every class.
+            semantic_labels=labels or ["all"],
         )
         if not segmented_data or "data" not in segmented_data:
             raise Exception(
@@ -521,6 +876,7 @@ class CameraCaptureService:
                     id_to_labels=segmented_data["info"]["idToSemantics"]
                 ),
                 camera_intrinsics=self.get_camera_intrinsics(camera_path, resolution),
+                camera_distortion=self.get_camera_distortion(camera_path),
             )
 
         return SemanticSegmentationData(
@@ -529,6 +885,7 @@ class CameraCaptureService:
                 id_to_labels=segmented_data["info"]["idToLabels"]
             ),
             camera_intrinsics=self.get_camera_intrinsics(camera_path, resolution),
+            camera_distortion=self.get_camera_distortion(camera_path),
         )
 
     async def get_segmentation_image(

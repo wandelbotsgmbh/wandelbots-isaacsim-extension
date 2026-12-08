@@ -24,6 +24,7 @@ from wandelbots.omni.ui.create_context_menu.pose.convert_pose_service import (
 )
 from wandelbots.omni.ui.utils import defer_call
 from wandelbots.omni.usd import SchemaUtils
+from wandelbots.omni.utils.pose_prim import resolve_tcp_name
 
 _LABEL_WIDTH = 140
 _DISABLED_STYLE = {"color": NOVAColor.TEXT_DISABLED.color}
@@ -115,9 +116,11 @@ class ConvertPoseWindow:
         run_coroutine(self._auto_select_tcp())
 
     async def _auto_select_tcp(self) -> None:
-        """Pre-select the TCP configured for the motion group in NOVA, if any."""
+        """Pre-select the TCP the poses name, else the one configured in NOVA."""
         match_idx = await ConvertPoseService.match_nova_tcp_index(
-            self._selected_mg_prim(), self._tcp_sources
+            self._selected_mg_prim(),
+            self._tcp_sources,
+            preferred_tcp_name=self._preferred_tcp_name(),
         )
         if match_idx is not None and match_idx != self._selected_tcp_idx:
             self._selected_tcp_idx = match_idx
@@ -134,6 +137,17 @@ class ConvertPoseWindow:
         ]
         prim = stage.GetPrimAtPath(path)
         return prim if (prim and prim.IsValid()) else None
+
+    def _preferred_tcp_name(self) -> str | None:
+        """The TCP the first selected pose names, so a converted ghost gets it back."""
+        stage = omni.usd.get_context().get_stage()
+        if stage is None:
+            return None
+        for path in self._pose_prim_paths:
+            tcp_name = resolve_tcp_name(stage.GetPrimAtPath(path))
+            if tcp_name:
+                return tcp_name
+        return None
 
     def _refresh_convert_enabled(self) -> None:
         """Enable Convert only when the selected motion group exposes a TCP source
@@ -417,7 +431,7 @@ class ConvertPoseWindow:
                     else:
                         failed.append(pose_name)
                 # Reuse the template ghost for every subsequent pose (no re-merge).
-                elif ConvertPoseService.copy_ghost_to_pose(
+                elif await ConvertPoseService.copy_ghost_to_pose(
                     stage, template_path, pose_path
                 ):
                     created += 1

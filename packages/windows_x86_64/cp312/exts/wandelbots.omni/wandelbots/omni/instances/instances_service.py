@@ -1,28 +1,20 @@
 from typing import Callable, Optional
 import carb
 import asyncio
-import re
-import ipaddress
-from urllib.parse import urlparse
+import omni.kit.notification_manager as nm
 from wandelbots.omni.instances.instances_api import NOVAInstancesAPI
-from wandelbots.omni.utils.auth import (
-    get_auth_token,
-    invalidate_auth_token,
-)
 from wandelbots.omni.instances.models import (
     NOVAInstance,
     NOVACustomInstance,
     NOVACloudInstance,
     NOVAControllerData,
     NOVACellData,
-    is_cloud_host,
 )
 from wandelbots.omni.instances.stage_discovery import (
     filter_unknown_host_instances,
     list_cells_for_host,
 )
 from wandelbots.omni.instances.events import push_motion_group_connection_changed
-from wandelbots.omni.environment import instance_store
 from wandelbots.omni.manipulators import (
     get_motion_group_service,
     get_motion_group_configuration_from_prim,
@@ -30,7 +22,9 @@ from wandelbots.omni.manipulators import (
     MotionGroupConfiguration,
     MotionStreamConfiguration,
 )
-from wandelbots.omni.utils.hosts import normalize_host
+from wandelbots.omni.nova_sdk.errors import NovaSdkError
+from wandelbots.omni.nova_sdk.hosts import is_cloud_host, normalize_host, validate_host
+from wandelbots.omni.nova_sdk.session import session
 from pxr import Usd
 from omni.kit.async_engine import run_coroutine
 
@@ -96,42 +90,21 @@ class NOVAInstancesService:
         self._selected_articulations: dict[str, str] = {}
 
     def find_instance_by_host(self, host: str) -> Optional[NOVAInstance]:
-        # Normalized: callers resolve an instance from a stored motion-group
-        # config, whose host was stripped of its scheme.
-        wanted = normalize_host(host)
+        """The instance under *host*. A cloud host resolves to the cloud
+        instance first: only that one can authenticate. Everything else looks in
+        the custom instances first, so an on-prem lookup sends no portal
+        request. A cloud lookup blocks on the portal; coroutines use
+        ``find_instance_by_host_async``."""
+        api = self._instances_api
+        if not is_cloud_host(host):
+            found = api.find_instance(host, include_cloud=False)
+            if found is not None:
+                return found
+        api.get_cloud_instances()
+        return api.find_instance(host)
 
-        def _custom() -> Optional[NOVAInstance]:
-            return next(
-                (
-                    i
-                    for i in self._instances_api.get_custom_instances()
-                    if normalize_host(i.host) == wanted
-                ),
-                None,
-            )
-
-        def _cloud() -> Optional[NOVAInstance]:
-            return next(
-                (
-                    i
-                    for instances in self._instances_api.get_cloud_instances().values()
-                    for i in instances
-                    if normalize_host(i.host) == wanted
-                ),
-                None,
-            )
-
-        # A cloud host resolves to the cloud instance first: only that one can
-        # authenticate, and a manually added custom duplicate would otherwise win
-        # and leave callers without a token. Everything else keeps looking in the
-        # local store first, so an on-prem lookup does not trigger a portal
-        # request.
-        order = (_cloud, _custom) if is_cloud_host(host) else (_custom, _cloud)
-        for lookup in order:
-            instance = lookup()
-            if instance is not None:
-                return instance
-        return None
+    async def find_instance_by_host_async(self, host: str) -> Optional[NOVAInstance]:
+        return await asyncio.to_thread(self.find_instance_by_host, host)
 
     def get_selected_articulation(self, identifier: str) -> Optional[str]:
         return self._selected_articulations.get(identifier, None)
@@ -180,23 +153,26 @@ class NOVAInstancesService:
             )
 
     def add_custom_instance(self, instance: NOVACustomInstance) -> None:
-        instance_store.store_instance(instance)
+        """Keep *instance* in the custom instances, replacing one under the same
+        host. Raises ValueError for an invalid host and NovaSdkError when the
+        instances file cannot be written."""
+        session().add_custom_instance(
+            instance.host, instance.name, instance.is_secure_connection
+        )
         carb.log_verbose(f"Custom instance added: {instance.host}")
 
     def sign_out(
         self, auth_config_id: str, callback: Optional[Callable[[], None]] = None
     ) -> None:
         carb.log_verbose("Signing out user - invalidating auth token")
-        invalidate_auth_token(auth_config_id)
+        session().sign_out(auth_config_id)
         self._cloud_instances.clear()
         if callback:
             callback()
 
     def is_signed_in(self, auth_config_id: str) -> bool:
-        auth_token = get_auth_token(auth_config_id)
-        if auth_token == "":
-            carb.log_verbose(f"Auth token is empty for config: {auth_config_id}")
-        return auth_token != "" and auth_token is not None
+        """Reads the stored tokens only; never waits on the network."""
+        return session().is_signed_in(auth_config_id)
 
     def remove_instance(
         self,
@@ -211,7 +187,7 @@ class NOVAInstancesService:
                 carb.log_verbose(
                     f"Instance {instance.name} stopped. Proceeding to disconnect motion groups."
                 )
-                instance_store.remove_instance(instance.instance_id)
+                self._forget_custom_instance(instance)
                 if on_complete_fn:
                     on_complete_fn()
 
@@ -219,9 +195,17 @@ class NOVAInstancesService:
                 _done
             )
         else:
-            instance_store.remove_instance(instance.instance_id)
+            self._forget_custom_instance(instance)
             if on_complete_fn:
                 on_complete_fn()
+
+    def _forget_custom_instance(self, instance: NOVACustomInstance) -> None:
+        try:
+            session().remove_custom_instance(instance.host)
+        except NovaSdkError as error:
+            message = f"Failed to remove instance {instance.host}: {error}"
+            carb.log_error(message)
+            nm.post_notification(message, status=nm.NotificationStatus.WARNING)
 
     async def _disconnect_motion_groups(self, instance: NOVAInstance) -> None:
         motion_group_service = get_motion_group_service()
@@ -345,6 +329,7 @@ class NOVAInstancesService:
                     )
                     self.add_to_connected_motion_groups(identifier, motion_group_config)
                     instance.is_reachable = True
+                    instance.is_probed = True
                     push_motion_group_connection_changed(
                         host=instance.host,
                         cell=controller.cell_name,
@@ -375,38 +360,12 @@ class NOVAInstancesService:
             if callback:
                 callback(False)
 
-    def validate_host(self, host: str) -> str | None:
-        if not host:
-            raise ValueError("Host address cannot be empty")
-
-        # Parse the host to extract hostname
-        parsed_host = urlparse(host if "://" in host else f"http://{host}")
-        hostname = parsed_host.hostname or parsed_host.netloc or parsed_host.path
-
-        if not hostname:
-            raise ValueError("You must provide a valid host address")
-
-        # Check if it's a valid IP address
-        try:
-            ipaddress.ip_address(hostname)
-        except ValueError:
-            # If not IP, check if it's a valid domain
-            # Accept localhost or domains with at least one dot
-            if hostname.lower() == "localhost":
-                pass  # localhost is valid
-            elif "." not in hostname:
-                raise ValueError(f"Invalid domain or IP address: {hostname}")
-            else:
-                # Check domain format with regex
-                domain_pattern = r"^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)+$"
-                if not re.match(domain_pattern, hostname):
-                    raise ValueError(f"Invalid domain or IP address: {hostname}")
-
-        # Return normalized URL with scheme
-        scheme = parsed_host.scheme or "https"
-        port_part = f":{parsed_host.port}" if parsed_host.port else ""
-        host = f"{scheme}://{hostname}{port_part}"
-        return host
+    def custom_instance_from_input(self, text: str) -> NOVACustomInstance:
+        """The custom instance a user typed: ``https://`` makes it secure,
+        ``http://`` or no scheme plain. Raises ValueError for an empty host, a
+        URL with a path or anything that is no host name or IP address."""
+        host, secure = validate_host(text)
+        return NOVACustomInstance(host=host, name=host, is_secure_connection=secure)
 
     def toggle_instance_status(
         self,
@@ -418,13 +377,13 @@ class NOVAInstancesService:
         # Kit main thread so clicking start/stop doesn't freeze the UI, then invoke
         # the callback on completion.
         async def _run():
-            loop = asyncio.get_event_loop()
-            await loop.run_in_executor(
-                None,
-                lambda: self._instances_api.toggle_instance_status(
-                    auth_config_id=auth_config_id, instance=instance
-                ),
+            failure = await asyncio.to_thread(
+                self._instances_api.toggle_instance_status,
+                auth_config_id,
+                instance,
             )
+            if failure is not None:
+                nm.post_notification(failure, status=nm.NotificationStatus.WARNING)
             if callback:
                 callback()
 
@@ -471,14 +430,14 @@ class NOVAInstancesService:
         # (assigned) and everything else stays discoverable as unassigned.
         try:
             self.clear_connected_motion_groups()
-            for config in self._get_stage_motion_group_configurations():
+            for config in self.get_stage_motion_group_configurations():
                 if config.motion_stream_configuration.host:
                     self.add_to_connected_motion_groups(config.identifier, config)
                     self.set_selected_articulation(config.identifier, config.prim_path)
         except Exception as e:
             carb.log_error(f"Failed to sync motion group connections: {e}")
 
-    def _get_stage_motion_group_configurations(self) -> list[MotionGroupConfiguration]:
+    def get_stage_motion_group_configurations(self) -> list[MotionGroupConfiguration]:
         stage = stage_utils.get_current_stage()
         if stage is None:
             return []
@@ -499,7 +458,7 @@ class NOVAInstancesService:
     ) -> list[NOVACustomInstance]:
         """Crawl the stage for prims with MotionGroupAPI whose host is not in
         *known_hosts* and return a `NOVACustomInstance` per unknown host."""
-        motion_group_configs = self._get_stage_motion_group_configurations()
+        motion_group_configs = self.get_stage_motion_group_configurations()
         instances = filter_unknown_host_instances(motion_group_configs, known_hosts)
         for inst in instances:
             carb.log_verbose(f"Discovered orphan instance from stage: {inst.host}")
@@ -512,7 +471,7 @@ class NOVAInstancesService:
         """Build cell / controller / motion-group data purely from the stage
         prims that reference *host*.  Used as a fallback when the NOVA
         instance is unreachable."""
-        motion_group_configs = self._get_stage_motion_group_configurations()
+        motion_group_configs = self.get_stage_motion_group_configurations()
         return list_cells_for_host(motion_group_configs, host)
 
     def find_stage_config_for_motion_group(
@@ -525,7 +484,7 @@ class NOVAInstancesService:
         """Return the stage configuration whose host, cell, controller and
         motion-group match the given values, or ``None``."""
         wanted_host = normalize_host(host)
-        for config in self._get_stage_motion_group_configurations():
+        for config in self.get_stage_motion_group_configurations():
             sc = config.motion_stream_configuration
             if (
                 normalize_host(sc.host) == wanted_host

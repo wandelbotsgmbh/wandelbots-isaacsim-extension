@@ -41,7 +41,6 @@ from typing import Callable
 
 import carb
 import carb.events
-import omni.kit.actions.core
 import omni.kit.app
 import omni.kit.menu.utils
 import omni.timeline
@@ -49,11 +48,10 @@ import omni.ui as ui
 import omni.usd
 import numpy as np
 from omni.kit.async_engine import run_coroutine
-from pxr import Sdf, Usd, UsdGeom
+from pxr import Sdf, Tf, Usd, UsdGeom
 
 import wandelbots_api_client.v2 as wb
 
-from wandelbots.omni.constants import EXTENSION_ID, EXTENSION_WINDOW_MENU_ROOT
 from wandelbots.omni.datatypes import WSPose
 from wandelbots.omni.manipulators import (
     MotionStreamConfiguration,
@@ -67,6 +65,7 @@ from wandelbots.omni.teaching.place_service import (
 from wandelbots.omni.manipulators import get_motion_group_service
 from wandelbots.omni.manipulators.utils import get_link_0_from_motion_group_prim
 from wandelbots.omni.ui.colors import NOVAColor
+from wandelbots.omni.ui.menu_layout import MENU_ROOT
 from wandelbots.omni.ui.overlay import (
     REACHABILITY_ENVELOPE_OVERLAY_NAME,
     get_overlay_registry,
@@ -103,22 +102,18 @@ from wandelbots.omni.ui.tool.planner_utils import (
     PlanSuccess,
     check_plannable_from_current_state,
 )
+from wandelbots.omni.ui.tool.tabbed_tool_window import add_toggle_menu_item
 from wandelbots.omni.utils.kinematics import fetch_joint_configs_for_pose
-from wandelbots.omni.ui.create_context_menu.pose import (
-    is_pose_prim as is_pose_marker_prim,
-)
-from wandelbots.omni.utils.teaching import (
-    GhostObjectUtils,
-    make_ghost_tcp_matcher,
-)
-from wandelbots.omni.ui.tool.trajectory_planner.pose_utils import (
-    get_pose_motion_metadata,
-    set_pose_motion_metadata,
+from wandelbots.omni.utils.pose_prim import (
+    is_ghost_object,
+    is_pose_prim,
+    make_tcp_matcher,
+    resolve_motion_group_prim,
+    set_pose_tcp_name,
 )
 from wandelbots.omni.utils.prims import PrimUtils, is_pose_xform_op
 from wandelbots.omni.utils.scene import SceneUtils
 
-WINDOW_MENU_ROOT = "Tools"
 WINDOW_TITLE = "Reachability Envelope"
 
 _HINT_STYLE = {"color": NOVAColor.TEXT_SECONDARY.color, "font_size": FONT_SIZE_SM}
@@ -399,7 +394,7 @@ class ReachabilityEnvelopeWindow:
 
         self._window = ui.Window(WINDOW_TITLE, width=340, height=380)
         # Same dock target as every other tool window (Collision Setup,
-        # Trajectory Planner, Mounting Assistant): the right-hand panel next to
+        # Command Routine Planner, Mounting Assistant): the right-hand panel next to
         # Property / Settings, instead of opening as a floating window.
         self._window.deferred_dock_in(
             "Property", ui.DockPolicy.CURRENT_WINDOW_IS_ACTIVE
@@ -504,30 +499,13 @@ class ReachabilityEnvelopeWindow:
         self._rebuild_mg_combo()
         self._on_mg_selected()
 
-    @staticmethod
-    def _is_pose_prim(prim: Usd.Prim | None) -> bool:
-        """A pose prim or a ghost object - the only two things this tool targets.
-
-        Both predicates come from the objects that define them (POSE custom data
-        via the convert-to-pose service, GhostObjectAPI via GhostObjectUtils)
-        rather than being re-derived here, so the dropdown lists exactly what the
-        rest of the extension calls a pose.
-        """
-        if prim is None or not prim.IsValid():
-            return False
-        try:
-            return is_pose_marker_prim(prim) or GhostObjectUtils.is_ghost_object(prim)
-        except Exception as e:
-            carb.log_verbose(f"Could not classify {prim.GetPath()} as a pose: {e}")
-            return False
-
     def _refresh_poses(self) -> None:
         selected = self._selected_pose_path()
         stage = self._stage()
         poses: set[str] = set()
         if stage:
             for prim in stage.Traverse():
-                if self._is_pose_prim(prim):
+                if is_pose_prim(prim):
                     poses.add(prim.GetPath().pathString)
         self._poses = sorted(poses)
         self._pose_index = self._poses.index(selected) if selected in self._poses else 0
@@ -596,9 +574,7 @@ class ReachabilityEnvelopeWindow:
         prim = stage.GetPrimAtPath(path)
         if not prim or not prim.IsValid():
             return None
-        if GhostObjectUtils.is_ghost_object(prim):
-            return make_ghost_tcp_matcher(prim)(tcps)
-        return get_pose_motion_metadata(prim)
+        return make_tcp_matcher(prim)(tcps)
 
     def _selected_tcp(self) -> str | None:
         if not self._tcps or not (0 <= self._tcp_index < len(self._tcps)):
@@ -1119,9 +1095,9 @@ class ReachabilityEnvelopeWindow:
         prim = stage.GetPrimAtPath(path)
         if not prim or not prim.IsValid():
             return
-        if GhostObjectUtils.is_ghost_object(prim):
+        if is_ghost_object(prim):
             return
-        set_pose_motion_metadata(stage, path, tcp_name=tcp_name)
+        set_pose_tcp_name(prim, tcp_name)
 
     def _update_joints_label(self) -> None:
         if self._joints_label is None:
@@ -1390,23 +1366,19 @@ class ReachabilityEnvelopeWindow:
             return None
 
         return resolve_pose_prim_path(
-            path, lambda candidate: self._is_pose_prim(stage.GetPrimAtPath(candidate))
+            path, lambda candidate: is_pose_prim(stage.GetPrimAtPath(candidate))
         )
 
     def _adopt_motion_group_of_pose(self, pose_path: str) -> None:
-        """Follow a ghost object's linked motion group into the dropdown."""
+        """Follow the pose prim's motion group into the dropdown."""
         stage = self._stage()
         prim = stage.GetPrimAtPath(pose_path) if stage else None
         if prim is None or not prim.IsValid():
             return
         try:
-            if not GhostObjectUtils.is_ghost_object(prim):
-                return  # a plain pose prim names no motion group
-            mg_prim = GhostObjectUtils.get_linked_motion_group_to_ghost_object_prim(
-                prim
-            )
-        except Exception as e:
-            carb.log_verbose(f"Could not resolve the ghost object's motion group: {e}")
+            mg_prim = resolve_motion_group_prim(prim)
+        except (Tf.ErrorException, RuntimeError, ValueError) as e:
+            carb.log_verbose(f"Could not resolve the pose's motion group: {e}")
             return
         if mg_prim is None or not mg_prim.IsValid():
             return
@@ -2063,9 +2035,7 @@ class ReachabilityEnvelopeWindowSubscription:
             self.window.destroy()
             self.window = None
         if self.menu_subscriptions:
-            omni.kit.menu.utils.remove_menu_items(
-                self.menu_subscriptions, WINDOW_MENU_ROOT
-            )
+            omni.kit.menu.utils.remove_menu_items(self.menu_subscriptions, MENU_ROOT)
 
 
 def register_reachability_envelope_window():
@@ -2080,30 +2050,8 @@ def register_reachability_envelope_window():
         current_window = ref()
         return current_window.window.visible if current_window else False
 
-    ext_id = EXTENSION_ID
-    name = WINDOW_TITLE
-    action_unique = f"{ext_id}_{name}_toggle"
-    registry = omni.kit.actions.core.get_action_registry()
-    registry.deregister_action(ext_id, action_unique)
-    registry.register_action(
-        ext_id, action_unique, toggle_visibility, display_name=name, tag="MenuItem"
+    menu_subscriptions = add_toggle_menu_item(
+        WINDOW_TITLE, "toggle", toggle_visibility, _is_visible
     )
     carb.log_info(f"Registered {WINDOW_TITLE} window")
-    return ReachabilityEnvelopeWindowSubscription(
-        win,
-        omni.kit.menu.utils.add_menu_items(
-            [
-                omni.kit.menu.utils.MenuItemDescription(
-                    name=EXTENSION_WINDOW_MENU_ROOT,
-                    sub_menu=[
-                        omni.kit.menu.utils.MenuItemDescription(
-                            name=name,
-                            onclick_action=(ext_id, action_unique),
-                            ticked_fn=_is_visible,
-                        )
-                    ],
-                )
-            ],
-            WINDOW_MENU_ROOT,
-        ),
-    )
+    return ReachabilityEnvelopeWindowSubscription(win, menu_subscriptions)

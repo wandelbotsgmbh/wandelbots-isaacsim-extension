@@ -1,4 +1,4 @@
-"""Payload data for the NOVA trajectory planner from the stage's rigid bodies.
+"""Payload data for the NOVA command routine planner from the stage's rigid bodies.
 
 The planner's ``Payload`` carries the mass [kg], the centre of mass [mm] and
 the moments of inertia [kg m^2] in the frame the payload hangs from (the

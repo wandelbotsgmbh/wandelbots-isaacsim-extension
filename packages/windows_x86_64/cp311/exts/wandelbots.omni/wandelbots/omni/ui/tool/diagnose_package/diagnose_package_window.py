@@ -79,22 +79,6 @@ class DiagnosePackageUIBuilder(BaseUIBuilder):
             }
         )
 
-    def _gather_instances(self) -> list[NOVAInstance]:
-        """Collect currently reachable/running instances (cloud + custom)."""
-        api = self._instances_service.instances_api
-        instances: list[NOVAInstance] = []
-
-        for cloud_instances in api.get_cloud_instances().values():
-            for instance in cloud_instances:
-                if instance.is_reachable and instance.is_running:
-                    instances.append(instance)
-
-        for custom_instance in api.get_custom_instances():
-            if custom_instance.is_reachable and custom_instance.is_running:
-                instances.append(custom_instance)
-
-        return instances
-
     def build_ui(self):
         if self._window is None:
             raise ValueError("build_ui called before setup created the window")
@@ -338,7 +322,13 @@ class DiagnosePackageUIBuilder(BaseUIBuilder):
             ui.Spacer(height=10)
 
     def _refresh_instances(self, *_):
-        self._instances = self._gather_instances()
+        # Listing and probing the instances waits on the network, so it runs on
+        # the event loop and the list fills in when it is done.
+        run_coroutine(self._refresh_instances_async())
+
+    async def _refresh_instances_async(self) -> None:
+        api = self._instances_service.instances_api
+        self._instances = await api.fetch_reachable_running_instances()
         self._selection = {inst.host: False for inst in self._instances}
         self._rebuild_instances_container()
         self._update_create_button_enabled()

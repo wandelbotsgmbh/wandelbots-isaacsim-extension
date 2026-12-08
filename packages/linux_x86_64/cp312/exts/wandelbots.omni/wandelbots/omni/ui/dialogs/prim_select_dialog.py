@@ -77,6 +77,11 @@ class PrimSelectDialog:
             self._show_result_future.set_result(self._selected_prims)
         self._window.visible = False
 
+    def hide(self) -> None:
+        """Close the window as if cancelled: a pending show() returns None."""
+        if self._window is not None:
+            self._window.visible = False
+
     def clean(self):
         self._window.set_visibility_changed_fn(None)
         self._window = None

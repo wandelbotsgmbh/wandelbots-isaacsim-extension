@@ -1,4 +1,4 @@
-#!/builds/platform/nvidia-omniverse/isaacsim-extension/_build/target-deps/python/bin/python3
+#!/home/runner/work/isaacsim-nova-extension/isaacsim-nova-extension/_build/target-deps/python/bin/python3
 import sys
 from email_validator.__main__ import main
 if __name__ == '__main__':

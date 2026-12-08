@@ -392,7 +392,7 @@ async def check_motion_group_geometry(
     stream = config.motion_stream_configuration
     try:
         async with get_api_client_from_config(
-            stream.get_api_configuration()
+            await stream.get_api_configuration_async()
         ) as api_client:
             description = await wb_v2.MotionGroupApi(
                 api_client

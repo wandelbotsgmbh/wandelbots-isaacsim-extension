@@ -1,6 +1,6 @@
 {
     "OgnWriteBusIO": {
-        "version": 1,
+        "version": 2,
         "description": "Write a Bus IO value to a cell.",
         "language": "Python",
         "categories": {

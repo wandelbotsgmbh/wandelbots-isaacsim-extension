@@ -551,7 +551,7 @@ class MotionGroupSection(ui.VStack):
     def _find_matching_articulation(self) -> Optional[str]:
         from wandelbots.omni.manipulators.utils import get_scene_motion_group_prim_paths
 
-        configs = self._instances_service._get_stage_motion_group_configurations()
+        configs = self._instances_service.get_stage_motion_group_configurations()
         articulations = get_scene_motion_group_prim_paths()
         suggestions = list_motion_group_prim_suggestions(
             configs,

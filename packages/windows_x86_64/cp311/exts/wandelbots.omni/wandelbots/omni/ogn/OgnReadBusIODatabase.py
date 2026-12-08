@@ -337,7 +337,7 @@ class OgnReadBusIODatabase(og.Database):
     @staticmethod
     def register(node_type_class):
         OgnReadBusIODatabase.NODE_TYPE_CLASS = node_type_class
-        og.register_node_type(OgnReadBusIODatabase.abi, 1)
+        og.register_node_type(OgnReadBusIODatabase.abi, 2)
 
     @staticmethod
     def deregister():

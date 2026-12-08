@@ -106,6 +106,42 @@ class TestPrimPoseRoundTripStageUnits(omni.kit.test.AsyncTestCase):
             # 200 mm is 20 cm, so 20 in a centimetre stage's own units.
             self.assertAlmostEqual(20.0, translate[0], places=6)
 
+    async def test_a_prim_without_ops_gets_translate_and_orient(self):
+        with stage_with_units(0.01) as stage:
+            UsdGeom.Xform.Define(stage, "/Frame")
+            written = WSPose(pose=[OFFSET_MILLIMETERS, 0.0, 0.0, 0.0, 0.0, 1.0])
+
+            PrimUtils.set_prim_pose("/Frame", written, stage)
+
+            read_back = PrimUtils.get_prim_pose("/Frame", stage=stage)
+            for expected, actual in zip(written.pose, read_back.pose):
+                self.assertAlmostEqual(expected, actual, places=4)
+
+    async def test_a_scale_op_is_kept_after_the_new_ops(self):
+        with stage_with_units(1.0) as stage:
+            xformable = UsdGeom.Xformable(UsdGeom.Xform.Define(stage, "/Scaled"))
+            xformable.AddScaleOp().Set(Gf.Vec3f(2.0, 2.0, 2.0))
+
+            PrimUtils.set_prim_pose("/Scaled", WSPose(pose=[0.0] * 6), stage)
+
+            names = [op.GetOpName() for op in xformable.GetOrderedXformOps()]
+            self.assertEqual(
+                ["xformOp:translate", "xformOp:orient", "xformOp:scale"], names
+            )
+            self.assertAlmostEqual(
+                2.0, xformable.GetOrderedXformOps()[2].Get()[0], places=6
+            )
+
+    async def test_a_matrix_op_stack_is_left_alone(self):
+        with stage_with_units(1.0) as stage:
+            xformable = UsdGeom.Xformable(UsdGeom.Xform.Define(stage, "/Matrix"))
+            xformable.AddTransformOp().Set(Gf.Matrix4d(1.0))
+
+            PrimUtils.set_prim_pose("/Matrix", WSPose(pose=[100.0] + [0.0] * 5), stage)
+
+            names = [op.GetOpName() for op in xformable.GetOrderedXformOps()]
+            self.assertEqual(["xformOp:transform"], names)
+
 
 class TestStageUnitScaleFactor(omni.kit.test.AsyncTestCase):
     """The scale factor the overlays and previews build their transforms from.

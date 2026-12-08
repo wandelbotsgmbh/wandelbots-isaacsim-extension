@@ -24,22 +24,30 @@ from wandelbots.omni.datatypes import (
     WSPose,
     TCPSource,
 )
-from wandelbots.omni.manipulators.utils import get_link_0_from_motion_group_prim
+from wandelbots.omni.core.planning_setup import CollisionSetupNotFoundError
 from wandelbots.omni.utils.kinematics import build_collision_free_algorithm
-from wandelbots.omni.utils.prims import PrimUtils
 
-
+from wandelbots.omni.core.teaching_datasets.routine_builder import (
+    effective_tcp,
+    fetch_motion_group_setups,
+    get_joint_config,
+    group_poses_by_tcp,
+    resolve_pose_for_prim,
+)
 from wandelbots.omni.utils.teaching import GhostObjectUtils
 
 if TYPE_CHECKING:
-    from wandelbots.omni.ui.tool.trajectory_planner.trajectory_planner_store import (
+    from wandelbots.omni.ui.tool.command_routine_planner.command_routine_planner_store import (
         PoseConfig,
-        TrajectoryPlannerConfig,
+        CommandRoutinePlannerConfig,
     )
 
 teaching_router = APIRouter(prefix="/teaching", tags=["Teaching"])
-trajectory_planner_router = APIRouter(
-    prefix="/trajectory-planner", tags=["Trajectory Planner"]
+command_routine_planner_router = APIRouter(
+    prefix="/command-routine-planner", tags=["Command Routine Planner"]
+)
+legacy_trajectory_planner_router = APIRouter(
+    prefix="/trajectory-planner", include_in_schema=False
 )
 
 
@@ -388,126 +396,11 @@ class ExportedTrajectoryPlan(BaseModel):
     skills: list[ExportedSkill] = Field(default_factory=list)
 
 
-def _resolve_pose_for_prim(
-    stage: Usd.Stage, prim_path: str, mg_prim_path: str | None
-) -> wb_v2_models.Pose | None:
-    prim = stage.GetPrimAtPath(prim_path)
-    if not prim or not prim.IsValid():
-        return None
-    if mg_prim_path:
-        mg_prim = stage.GetPrimAtPath(mg_prim_path)
-        if mg_prim and mg_prim.IsValid():
-            link_0 = get_link_0_from_motion_group_prim(mg_prim)
-            ref = str(link_0.GetPath()) if link_0 else mg_prim_path
-            ws_pose = PrimUtils.get_relative_prim_pose(
-                prim_path_a=ref,
-                prim_path_b=prim_path,
-                rotation_type="cartesian",
-            )
-            return ws_pose.to_nova_pose()
-    ws_pose = PrimUtils.get_prim_pose(
-        prim_path=prim_path,
-        coordinate_system="world",
-        rotation_type="cartesian",
-        stage=stage,
-    )
-    return ws_pose.to_nova_pose()
-
-
-def _get_joint_config(pose_cfg: "PoseConfig") -> list[float] | None:
-    joint_config: list[float] | None = pose_cfg.selected_joint_config
-    if (
-        joint_config is None
-        and pose_cfg.joint_configs
-        and pose_cfg.selected_config_idx < len(pose_cfg.joint_configs)
-    ):
-        joint_config = pose_cfg.joint_configs[pose_cfg.selected_config_idx]
-    return joint_config
-
-
-async def _fetch_motion_group_setups(
-    config: "TrajectoryPlannerConfig", stage: Usd.Stage, tcp_names: set[str | None]
-) -> dict[str | None, wb_v2_models.MotionGroupSetup]:
-    """Build one MotionGroupSetup per requested TCP from a single description fetch.
-
-    A ``PlanTrajectoryRequest`` carries the TCP only in
-    ``motion_group_setup.tcp_offset``, so segments with different TCPs each need
-    their own setup. The motion group description (mounting, model, limits, all
-    TCP offsets) is fetched once and reused; only ``tcp_offset`` differs per TCP.
-    """
-    from wandelbots.omni.manipulators.motion_group import (
-        get_motion_group_configuration_from_prim,
-    )
-    from wandelbots.omni.ui.tool.trajectory_planner.service.helpers import (
-        build_motion_group_setup,
-        fetch_motion_group_context,
-    )
-    from wandelbots.omni.utils.api import get_api_client_from_config
-
-    def _empty() -> dict[str | None, wb_v2_models.MotionGroupSetup]:
-        empty = wb_v2_models.MotionGroupSetup(motion_group_model="", cycle_time=4)
-        return {tcp: empty for tcp in tcp_names}
-
-    if not config.robot_prim_path:
-        return _empty()
-
-    prim = stage.GetPrimAtPath(config.robot_prim_path)
-    if not prim or not prim.IsValid():
-        return _empty()
-
-    mg_config = get_motion_group_configuration_from_prim(prim)
-    if not mg_config:
-        return _empty()
-
-    stream_config = mg_config.motion_stream_configuration
-    api_config = stream_config.get_api_configuration()
-
-    async with get_api_client_from_config(api_config) as api_client:
-        ctx = await fetch_motion_group_context(
-            api_client,
-            cell=stream_config.cell,
-            controller=stream_config.controller,
-            motion_group=stream_config.motion_group,
-            tcp_name=config.tcp_name,
-            collision_setup_name=config.collision_setup,
-            # Pin the lookup to the skill's robot prim; a registry match
-            # could pick a same-named robot of another instance.
-            motion_group_prim_path=config.robot_prim_path,
-        )
-        description = ctx.description
-        setups: dict[str | None, wb_v2_models.MotionGroupSetup] = {}
-        for tcp in tcp_names:
-            if tcp == config.tcp_name:
-                tcp_offset = ctx.tcp_offset
-            elif tcp and description.tcps:
-                tcp_data = description.tcps.get(tcp)
-                tcp_offset = tcp_data.pose if tcp_data else None
-            else:
-                tcp_offset = ctx.tcp_offset
-            setups[tcp] = build_motion_group_setup(
-                description,
-                tcp_offset,
-                tcp_velocity_limit=getattr(config, "tcp_velocity", None),
-                tcp_acceleration_limit=getattr(config, "tcp_acceleration", None),
-                payload_name=getattr(config, "payload_name", None),
-                payload_mass=getattr(config, "payload_mass", None),
-                # Without the stage base pose the exported skill replays an
-                # offset or gantry robot at the world origin.
-                mounting=ctx.mounting,
-            )
-        return setups
-
-
 def _build_metadata(
-    config: "TrajectoryPlannerConfig", stage: Usd.Stage | None = None
+    config: "CommandRoutinePlannerConfig", stage: Usd.Stage | None = None
 ) -> SkillMetadata:
     """Build metadata section with motion group, scene and per-pose prim paths."""
-    scene_path: str | None = None
-    if stage is not None:
-        try:
-            scene_path = stage.GetRootLayer().identifier
-        except Exception:
-            scene_path = None
+    scene_path = stage.GetRootLayer().identifier if stage is not None else None
     return SkillMetadata(
         motion_group_prim_path=config.robot_prim_path,
         scene_path=scene_path,
@@ -523,89 +416,70 @@ def _build_metadata(
     )
 
 
-def _effective_tcp(
-    pose_cfg: "PoseConfig", config: "TrajectoryPlannerConfig"
-) -> str | None:
-    """Per-pose TCP override, falling back to the skill's default TCP."""
-    tcp_name: str | None = getattr(pose_cfg, "tcp_name", None) or config.tcp_name
-    return tcp_name
+def _selected_kinematic_configuration(
+    pose_cfg: "PoseConfig",
+) -> wb_v2_models.KinematicConfiguration | None:
+    from wandelbots.omni.utils.kinematics import kinematic_configurations_from_dicts
+
+    configurations = kinematic_configurations_from_dicts(
+        pose_cfg.kinematic_configurations
+    )
+    if 0 <= pose_cfg.selected_config_idx < len(configurations):
+        return configurations[pose_cfg.selected_config_idx]
+    return None
 
 
-def _group_poses_by_tcp(
-    poses: list["PoseConfig"], config: "TrajectoryPlannerConfig"
-) -> list[list[int]]:
-    """Group the target poses (poses[1:]) into contiguous runs sharing one TCP.
-
-    Returns a list of runs, each a list of indices into ``poses``. The first pose
-    is the trajectory start and is never part of a run. Each run becomes its own
-    ``PlanTrajectoryRequest`` because a request carries a single TCP via
-    ``motion_group_setup.tcp_offset``.
-    """
-    runs: list[list[int]] = []
-    for idx in range(1, len(poses)):
-        tcp = _effective_tcp(poses[idx], config)
-        if runs and _effective_tcp(poses[runs[-1][-1]], config) == tcp:
-            runs[-1].append(idx)
-        else:
-            runs.append([idx])
-    return runs
-
-
-def _build_motion_command(pose_cfg, stage, config, global_blending, global_limits):
+def _build_motion_command(pose_cfg, stage, config, global_blending):
     """Build a single MotionCommand from a pose config, or None if unresolvable."""
-    from wandelbots.omni.ui.tool.trajectory_planner.widgets.motion_settings_dialog import (
-        blending_from_dict,
+    from wandelbots.omni.ui.tool.command_routine_planner.motion_paths import (
+        MotionTarget,
+        PathBuildError,
+        build_motion_command,
+    )
+    from wandelbots.omni.ui.tool.command_routine_planner.segment_settings import (
         limits_from_dict,
     )
 
-    nova_pose = _resolve_pose_for_prim(
-        stage, pose_cfg.prim_path, config.robot_prim_path
-    )
+    nova_pose = resolve_pose_for_prim(stage, pose_cfg.prim_path)
     if nova_pose is None:
         return None
-    mt = pose_cfg.motion_type or "PathCartesianPTP"
-    if mt == "PathJointPTP":
-        joint_pos = _get_joint_config(pose_cfg)
-        if joint_pos:
-            path = wb_v2_models.MotionCommandPath(
-                wb_v2_models.PathJointPTP(
-                    target_joint_position=joint_pos,
-                    path_definition_name="PathJointPTP",
-                )
-            )
-        else:
-            path = wb_v2_models.MotionCommandPath(
-                wb_v2_models.PathCartesianPTP(
-                    target_pose=nova_pose,
-                    path_definition_name="PathCartesianPTP",
-                )
-            )
-    elif mt == "PathLine":
-        path = wb_v2_models.MotionCommandPath(
-            wb_v2_models.PathLine(
-                target_pose=nova_pose, path_definition_name="PathLine"
-            )
-        )
-    else:
-        path = wb_v2_models.MotionCommandPath(
-            wb_v2_models.PathCartesianPTP(
-                target_pose=nova_pose, path_definition_name="PathCartesianPTP"
-            )
-        )
-
-    # Per-pose overrides take precedence over global
-    pose_blending = blending_from_dict(getattr(pose_cfg, "blending", None))
-    pose_limits = limits_from_dict(getattr(pose_cfg, "limits_override", None))
-    return wb_v2_models.MotionCommand(
-        path=path,
-        blending=pose_blending or global_blending,
-        limits_override=pose_limits or global_limits,
+    target = MotionTarget(
+        pose=nova_pose,
+        motion_type=pose_cfg.motion_type or "PathCartesianPTP",
+        path_options=pose_cfg.path_options,
+        joint_position=get_joint_config(pose_cfg),
+        kinematic_configuration=_selected_kinematic_configuration(pose_cfg),
+        # Per-pose overrides take precedence over global
+        blending=_pose_blending(pose_cfg, global_blending),
+        limits_override=limits_from_dict(pose_cfg.limits_override),
     )
+    try:
+        return build_motion_command(
+            target,
+            lambda prim_path: resolve_pose_for_prim(stage, prim_path),
+        )
+    except PathBuildError as error:
+        carb.log_warn(
+            f"Skill '{config.name}': pose '{pose_cfg.prim_path}' left out: {error}"
+        )
+        return None
+
+
+def _pose_blending(
+    pose_cfg: "PoseConfig",
+    global_blending: wb_v2_models.MotionCommandBlending | None,
+) -> wb_v2_models.MotionCommandBlending | None:
+    """The pose's own blending wins over the skill's."""
+    from wandelbots.omni.ui.tool.command_routine_planner.segment_settings import (
+        blending_from_dict,
+    )
+
+    return blending_from_dict(pose_cfg.blending) or global_blending
 
 
 def _segment_blending(
     pose_cfg: "PoseConfig",
-    config: "TrajectoryPlannerConfig",
+    config: "CommandRoutinePlannerConfig",
     global_blending: wb_v2_models.MotionCommandBlending | None,
 ) -> dict | None:
     """Inter-segment blend for a TCP boundary pose, as a BlendingPosition dict.
@@ -614,11 +488,7 @@ def _segment_blending(
     If the boundary pose's blend is a ``BlendingAuto`` (or absent), fall back to a
     hard transition (None) and log it.
     """
-    from wandelbots.omni.ui.tool.trajectory_planner.widgets.motion_settings_dialog import (
-        blending_from_dict,
-    )
-
-    blend = blending_from_dict(getattr(pose_cfg, "blending", None)) or global_blending
+    blend = _pose_blending(pose_cfg, global_blending)
     if blend is None:
         return None
     inner = getattr(blend, "actual_instance", None)
@@ -632,51 +502,38 @@ def _segment_blending(
 
 
 async def _build_normal_skill(
-    config: "TrajectoryPlannerConfig", stage: Usd.Stage
+    config: "CommandRoutinePlannerConfig", stage: Usd.Stage
 ) -> ExportedSkill:
-    from wandelbots.omni.ui.tool.trajectory_planner.widgets.motion_settings_dialog import (
+    from wandelbots.omni.ui.tool.command_routine_planner.segment_settings import (
         blending_from_dict,
-        limits_from_dict,
     )
 
     poses = config.poses or []
 
-    # Resolve global blending/limits override
-    global_blending = blending_from_dict(getattr(config, "global_blending", None))
-    global_limits = limits_from_dict(getattr(config, "global_limits_override", None))
-
-    # Legacy: auto_blending field for backward compat
-    if not global_blending and getattr(config, "auto_blending", False):
-        global_blending = wb_v2_models.MotionCommandBlending(
-            wb_v2_models.BlendingAuto(
-                min_velocity_in_percent=getattr(
-                    config, "blending_min_velocity_percent", 50
-                ),
-                blending_name="BlendingAuto",
-            )
-        )
+    global_blending = blending_from_dict(config.global_blending)
 
     # A PlanTrajectoryRequest can only carry a single TCP
     # (motion_group_setup.tcp_offset), so split into contiguous same-TCP runs. A
     # consumer plans each segment and merges them via the mergeTrajectories endpoint.
-    runs = _group_poses_by_tcp(poses, config)
+    runs = group_poses_by_tcp(poses, config)
 
     tcp_names: set[str | None] = (
-        {_effective_tcp(poses[run[0]], config) for run in runs}
+        {effective_tcp(poses[run[0]], config) for run in runs}
         if runs
         else {config.tcp_name}
     )
-    setups = await _fetch_motion_group_setups(config, stage, tcp_names)
+    setups = await fetch_motion_group_setups(config, stage, tcp_names)
 
     segments: list[PlanTrajectorySegment] = []
     if not runs:
         # No target poses: keep a single empty segment with the default TCP so the
         # exported structure stays consistent (matches prior behaviour).
-        start = _get_joint_config(poses[0]) if poses else []
+        start = get_joint_config(poses[0]) if poses else []
         request = wb_v2_models.PlanTrajectoryRequest(
             motion_group_setup=setups[config.tcp_name],
             start_joint_position=start or [],
             motion_commands=[],
+            singularity_handling=_singularity_handling(config.singularity_handling),
         )
         segments.append(
             PlanTrajectorySegment(
@@ -686,16 +543,16 @@ async def _build_normal_skill(
         )
     else:
         for run_pos, run in enumerate(runs):
-            seg_tcp = _effective_tcp(poses[run[0]], config)
+            seg_tcp = effective_tcp(poses[run[0]], config)
             # Segment starts at the pose right before its first target pose
             # (= the previous segment's last pose, chaining the trajectory).
-            seg_start = _get_joint_config(poses[run[0] - 1])
+            seg_start = get_joint_config(poses[run[0] - 1])
             seg_commands = [
                 cmd
                 for idx in run
                 if (
                     cmd := _build_motion_command(
-                        poses[idx], stage, config, global_blending, global_limits
+                        poses[idx], stage, config, global_blending
                     )
                 )
                 is not None
@@ -704,6 +561,7 @@ async def _build_normal_skill(
                 motion_group_setup=setups[seg_tcp],
                 start_joint_position=seg_start or [],
                 motion_commands=seg_commands,
+                singularity_handling=_singularity_handling(config.singularity_handling),
             )
             # Inter-segment blend lives on the boundary (last) pose of the run;
             # ignored for the final segment.
@@ -731,7 +589,7 @@ async def _build_normal_skill(
             motion_group_setup=segments[0].plan_trajectory_request.get(
                 "motion_group_setup", {}
             ),
-            limits_override=getattr(config, "global_limits_override", None),
+            limits_override=None,
             collision_setups=None,
             segments=segments,
         )
@@ -749,7 +607,7 @@ async def _build_normal_skill(
 
 
 async def _build_collision_free_skill(
-    config: "TrajectoryPlannerConfig", stage: Usd.Stage
+    config: "CommandRoutinePlannerConfig", stage: Usd.Stage
 ) -> ExportedSkill:
     cf_max_iterations = getattr(config, "cf_max_iterations", 10000)
     cf_step_size = getattr(config, "cf_step_size", None)
@@ -758,13 +616,13 @@ async def _build_collision_free_skill(
 
     # Collision-free planning operates in joint space and uses the skill's single
     # default TCP for the whole motion.
-    setups = await _fetch_motion_group_setups(config, stage, {config.tcp_name})
+    setups = await fetch_motion_group_setups(config, stage, {config.tcp_name})
     motion_group_setup = setups[config.tcp_name]
 
     requests = []
     for i in range(len(config.poses) - 1):
-        start_jc = _get_joint_config(config.poses[i])
-        target_jc = _get_joint_config(config.poses[i + 1])
+        start_jc = get_joint_config(config.poses[i])
+        target_jc = get_joint_config(config.poses[i + 1])
         if not start_jc or not target_jc:
             continue
         req = wb_v2_models.PlanCollisionFreeRequest(
@@ -787,19 +645,43 @@ async def _build_collision_free_skill(
 
 
 async def build_skill(
-    config: "TrajectoryPlannerConfig", stage: Usd.Stage
+    config: "CommandRoutinePlannerConfig", stage: Usd.Stage
 ) -> ExportedSkill:
-    # plan_collision_free is independent of collision_setup: a collision scene
-    # can be selected (e.g. for IK reachability checks) while the skill was
-    # actually planned in normal motion-type mode. Branching on collision_setup
-    # alone would export such a skill as plan_collision_free, silently dropping
-    # its motion types and TCP segmentation for downstream consumers.
-    if config.plan_collision_free:
-        return await _build_collision_free_skill(config, stage)
-    return await _build_normal_skill(config, stage)
+    # A collision scene means collision-free planning. Segments that opt out
+    # of the scene are exported like the rest; per-segment modes are a
+    # follow-up of the export format.
+    try:
+        if config.collision_setup:
+            return await _build_collision_free_skill(config, stage)
+        return await _build_normal_skill(config, stage)
+    except CollisionSetupNotFoundError as error:
+        # The caller can act on this: the routine names a scene the instance lacks.
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Skill '{config.name}': {error}",
+        ) from error
 
 
-@trajectory_planner_router.get(
+def _routine_configs(stage: Usd.Stage) -> list["CommandRoutinePlannerConfig"]:
+    """The open cards with their unsaved edits, else the routines the stage holds."""
+    # Imported here: the planner imports this module's helpers.
+    from wandelbots.omni.ui.tool.command_routine_planner.command_routine_planner_window import (
+        CommandRoutinePlannerWindow,
+    )
+    from wandelbots.omni.ui.tool.command_routine_planner.routine_exchange import (
+        read_stage_routines,
+    )
+
+    live_configs = CommandRoutinePlannerWindow.get_live_configs()
+    if live_configs is not None:
+        return live_configs
+    routines, warnings = read_stage_routines(stage)
+    for warning in warnings:
+        carb.log_warn(f"Command Routine Planner export: {warning}")
+    return [routine.config for routine in routines]
+
+
+@command_routine_planner_router.get(
     path="/export",
     operation_id="export_trajectory_plans",
     status_code=status.HTTP_200_OK,
@@ -811,28 +693,16 @@ async def build_skill(
     },
 )
 async def export_trajectory_plans():
-    """Export all trajectory planner skills as NOVA-compatible planning requests."""
-    from wandelbots.omni.ui.tool.trajectory_planner.trajectory_planner_window import (
-        TrajectoryPlannerWindow,
-    )
-    from wandelbots.omni.ui.tool.trajectory_planner.trajectory_planner_store import (
-        get_trajectory_planner_store,
-    )
-
-    configs = TrajectoryPlannerWindow.get_live_configs()
-    if configs is None:
-        store = get_trajectory_planner_store()
-        configs = store.load_configs()
-
+    """Export all command routine planner skills as NOVA-compatible planning requests."""
     stage = omni.usd.get_context().get_stage()
     if not stage:
         raise HTTPException(status_code=500, detail="No USD stage available.")
 
-    skills = [await build_skill(config, stage) for config in configs]
+    skills = [await build_skill(config, stage) for config in _routine_configs(stage)]
     return ExportedTrajectoryPlan(skills=skills)
 
 
-@trajectory_planner_router.get(
+@command_routine_planner_router.get(
     path="/{skill_name}/export",
     operation_id="export_trajectory_plan_skill",
     status_code=status.HTTP_200_OK,
@@ -845,27 +715,31 @@ async def export_trajectory_plans():
     },
 )
 async def export_trajectory_plan_skill(skill_name: str) -> ExportedSkill:
-    """Export a single trajectory planner skill by name."""
-    from wandelbots.omni.ui.tool.trajectory_planner.trajectory_planner_window import (
-        TrajectoryPlannerWindow,
-    )
-    from wandelbots.omni.ui.tool.trajectory_planner.trajectory_planner_store import (
-        get_trajectory_planner_store,
-    )
-
-    configs = TrajectoryPlannerWindow.get_live_configs()
-    if configs is None:
-        store = get_trajectory_planner_store()
-        configs = store.load_configs()
-
+    """Export a single command routine planner skill by name."""
     stage = omni.usd.get_context().get_stage()
     if not stage:
         raise HTTPException(status_code=500, detail="No USD stage available.")
 
-    for config in configs:
+    for config in _routine_configs(stage):
         if config.name == skill_name:
             return await build_skill(config, stage)
     raise HTTPException(
         status_code=status.HTTP_404_NOT_FOUND,
         detail=f"Skill '{skill_name}' not found.",
     )
+
+
+# The planner was the Trajectory Planner; clients written for it keep working.
+for _legacy_path, _legacy_endpoint, _legacy_model in (
+    ("/export", export_trajectory_plans, ExportedTrajectoryPlan),
+    ("/{skill_name}/export", export_trajectory_plan_skill, ExportedSkill),
+):
+    legacy_trajectory_planner_router.add_api_route(
+        _legacy_path, _legacy_endpoint, methods=["GET"], response_model=_legacy_model
+    )
+
+
+def _singularity_handling(
+    value: str | None,
+) -> wb_v2_models.SingularityHandling | None:
+    return wb_v2_models.SingularityHandling(value) if value else None

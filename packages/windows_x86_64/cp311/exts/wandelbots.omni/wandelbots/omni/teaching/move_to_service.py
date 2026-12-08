@@ -13,9 +13,10 @@ from wandelbots.omni.manipulators import (
     MotionStreamConfiguration,
     get_motion_group_service,
 )
-from wandelbots.omni.ui.tool.trajectory_planner.service.execution_service import (
+from wandelbots.omni.ui.tool.command_routine_planner.service.execution_service import (
     ExecutionLifecycle,
     ExecutionService,
+    ExecutionStoppedError,
 )
 from wandelbots.omni.datatypes import WSPose
 from wandelbots.omni.utils.math import rotvec_angle_between
@@ -414,7 +415,7 @@ async def execute_move_to(
         if on_motion_start:
             on_motion_start()
 
-        api_config = configuration.motion_stream_configuration.get_api_configuration()
+        api_config = await configuration.motion_stream_configuration.get_api_configuration_async()
         await _execution_service.execute_trajectory(
             api_configuration=api_config,
             cell=configuration.motion_stream_configuration.cell,
@@ -470,6 +471,12 @@ async def execute_move_to(
         # A verified shortfall is a failed move. None means the read-back could
         # not answer, which is not evidence of anything and stays a success.
         return diag.reached is not False
+
+    except ExecutionStoppedError:
+        carb.log_info("Move to target was stopped")
+        if on_stopped:
+            on_stopped()
+        return False
 
     except asyncio.CancelledError:
         carb.log_info("Move to target was cancelled")

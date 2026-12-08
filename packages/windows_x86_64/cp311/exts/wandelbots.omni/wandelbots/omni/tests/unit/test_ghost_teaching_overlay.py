@@ -15,9 +15,11 @@ import wandelbots.omni.ui.overlay as overlay
 import wandelbots.omni.ui.overlay.ghost_teaching.ghost_teaching_overlay as overlay_module
 from wandelbots.omni.datatypes import GhostObject, WSPose
 from wandelbots.omni.utils.kinematics import InverseKinematicsResult
+from wandelbots.omni.utils.pose_prim import mark_as_pose_marker
 from wandelbots.omni.utils.teaching import GhostObjectUtils
 
 GHOST = "/World/Ghost"
+POSE = "/World/ReloadTestPose"
 # The overlay keeps collider meshes per robot path for its whole life, so the
 # fake meshes of this test must never sit under a path a real scene uses.
 ROBOT = "/World/GhostTeachingOverlayTestRobot"
@@ -39,6 +41,10 @@ MOTION_GROUP_DESCRIPTION = SimpleNamespace(
     },
     operation_limits=SimpleNamespace(auto_limits=True),
 )
+
+
+async def _no_api_configuration():
+    return None
 
 
 class _FakeMotionGroupApi:
@@ -69,6 +75,7 @@ class _FakeColliderMesh:
                 controller="controller",
                 motion_group="0@controller",
                 get_api_configuration=lambda: None,
+                get_api_configuration_async=_no_api_configuration,
             )
         )
 
@@ -157,8 +164,8 @@ class TestGhostTeachingOverlayDeletionDuringLoad(omni.kit.test.AsyncTestCase):
                 return_value=WSPose(pose=[0.0] * 6),
             ),
             mock.patch.object(
-                GhostObjectUtils,
-                "create_ghost_object_pose_watcher",
+                overlay_module,
+                "create_pose_prim_watcher",
                 side_effect=create_pose_watcher,
             ),
             mock.patch.object(
@@ -243,6 +250,19 @@ class TestGhostTeachingOverlayDeletionDuringLoad(omni.kit.test.AsyncTestCase):
         self.assertTrue(update.done())
         self.assertEqual(len(self.ik_requests), 2)
 
+    async def test_an_unreachable_pose_clears_the_solutions(self):
+        await self._load_the_ghost()
+        reported: list[InverseKinematicsResult] = []
+        self.overlay.joint_configs_changed_fn = reported.append
+
+        # The ghost is dragged out of reach: the next answer has no solution.
+        self.pose_changed_fns[0](GHOST_POSE)
+        await self._wait_until(lambda: len(self.ik_requests) == 2)
+        self.ik_requests[1].set_result(InverseKinematicsResult())
+        await self._wait_until(lambda: self.overlay.cached_joints == [])
+
+        self.assertEqual([], reported[-1].joint_configs)
+
     async def test_a_pose_update_answered_after_deletion_is_dropped(self):
         await self._load_the_ghost()
 
@@ -275,3 +295,46 @@ class TestGhostTeachingOverlayDeletionDuringLoad(omni.kit.test.AsyncTestCase):
             await asyncio.sleep(0)
 
         self.assertNotEqual(self.overlay.cached_joints, STALE_SOLUTION.joint_configs)
+
+
+class TestGhostTeachingOverlayReload(omni.kit.test.AsyncTestCase):
+    """A pose selected before it had a robot is loaded again on request."""
+
+    async def setUp(self):
+        await omni.usd.get_context().new_stage_async()
+        stage = omni.usd.get_context().get_stage()
+        UsdGeom.Xform.Define(stage, "/World")
+        mark_as_pose_marker(UsdGeom.Xform.Define(stage, POSE).GetPrim())
+        for _ in range(3):
+            await omni.kit.app.get_app().next_update_async()
+        self.overlay = overlay_module.GhostTeachingOverlay("ReloadTestOverlay")
+
+    async def tearDown(self):
+        self.overlay = None
+        omni.usd.get_context().get_selection().clear_selected_prim_paths()
+        await omni.usd.get_context().new_stage_async()
+
+    async def _select(self, prim_paths: list[str]) -> None:
+        omni.usd.get_context().get_selection().set_selected_prim_paths(prim_paths, True)
+        for _ in range(3):
+            await omni.kit.app.get_app().next_update_async()
+
+    async def test_reload_loads_the_selected_pose_again(self):
+        await self._select([POSE])
+
+        with mock.patch.object(
+            self.overlay, "load_scene_models", new=mock.AsyncMock()
+        ) as load:
+            self.overlay.reload_selected_pose()
+            await omni.kit.app.get_app().next_update_async()
+            load.assert_awaited_once()
+
+    async def test_reload_without_a_selected_pose_loads_nothing(self):
+        await self._select([])
+
+        with mock.patch.object(
+            self.overlay, "load_scene_models", new=mock.AsyncMock()
+        ) as load:
+            self.overlay.reload_selected_pose()
+            await omni.kit.app.get_app().next_update_async()
+            load.assert_not_awaited()

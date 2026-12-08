@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import omni.ui as ui
 
-from wandelbots.omni.ui.colors import NOVAColor
-from wandelbots.omni.ui.wb_theme import FONT_SIZE_SM, PROGRESS_BAR_STYLE
+from wandelbots.omni.ui.wb_theme import HINT_LABEL_STYLE, PROGRESS_BAR_STYLE
+
+_HINT_ROW_HEIGHT = 16
 
 
 class ProgressStatusBar:
@@ -18,26 +19,29 @@ class ProgressStatusBar:
         self._percent_label: ui.Label | None = None
 
     def build(self) -> None:
-        with ui.HStack(height=16):
+        # The row keeps one line of height while empty and grows when a long
+        # hint, such as a planner error, wraps onto more lines. Without the
+        # wrap the label would widen the whole window to fit the text.
+        with ui.HStack(height=0):
+            ui.Spacer(width=0, height=_HINT_ROW_HEIGHT)
             ui.Spacer(width=5)
-            self._hint_label = ui.Label(
-                "",
-                visible=False,
-                style={
-                    "color": NOVAColor.TEXT_DISABLED.color,
-                    "font_size": FONT_SIZE_SM,
-                },
-            )
-            ui.Spacer()
+            # The container keeps the hint's column while the label is hidden,
+            # so the percent label stays at the right edge.
+            with ui.HStack(height=0):
+                self._hint_label = ui.Label(
+                    "",
+                    visible=False,
+                    word_wrap=True,
+                    height=0,
+                    style=HINT_LABEL_STYLE,
+                )
             self._percent_label = ui.Label(
                 "",
                 width=0,
+                height=0,
                 visible=False,
                 alignment=ui.Alignment.RIGHT,
-                style={
-                    "color": NOVAColor.TEXT_DISABLED.color,
-                    "font_size": FONT_SIZE_SM,
-                },
+                style=HINT_LABEL_STYLE,
             )
             ui.Spacer(width=5)
 

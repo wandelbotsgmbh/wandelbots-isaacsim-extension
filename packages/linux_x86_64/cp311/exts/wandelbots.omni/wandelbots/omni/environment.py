@@ -1,15 +1,8 @@
-from wandelbots.omni.utils.database import (
-    InMemoryDatabase,
-    CredentialStore,
-    InstanceStore,
-)
+from wandelbots.omni.utils.database import InMemoryDatabase
 from decouple import Config, RepositoryEnv
 import os
-import toml
 
 host_database = InMemoryDatabase()
-credential_store = CredentialStore()
-instance_store = InstanceStore()
 
 
 def find_env_file(start_path):
@@ -30,17 +23,9 @@ def load_env() -> Config | None:
     return config
 
 
-def load_config(filename: str | None = None) -> dict:
-    if filename is None:
-        return {}
-
+def config_file_path(filename: str) -> str | None:
+    """Path of *filename* in the extension's config folder, or None when the
+    file does not exist."""
     start_path = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
     config_path = os.path.join(start_path, "config", filename)
-    if not os.path.isfile(config_path):
-        return {}
-
-    if config_path is None:
-        return {}
-
-    config = toml.load(config_path)
-    return config
+    return config_path if os.path.isfile(config_path) else None

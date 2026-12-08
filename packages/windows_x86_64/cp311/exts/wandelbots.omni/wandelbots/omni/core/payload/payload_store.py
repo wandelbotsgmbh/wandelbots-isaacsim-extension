@@ -81,8 +81,12 @@ async def _resolve_cell(instance: NOVAInstance) -> str:
     return cell
 
 
-def _open_api_client(instance: NOVAInstance) -> wb_v2.ApiClient:
-    api_client = get_instances_api().create_api_client_for_instance(instance)
+async def _open_api_client(instance: NOVAInstance) -> wb_v2.ApiClient:
+    # The token lookup may list the cloud instances or refresh a token; that
+    # runs on a worker thread, not on the event loop.
+    api_client = await get_instances_api().create_api_client_for_instance_async(
+        instance
+    )
     if api_client is None:
         raise PayloadStoreError(
             f"Could not create an API client for '{instance.display_name}'."
@@ -95,14 +99,14 @@ async def store_payload_on_instance(
 ) -> str:
     """Store the payload in the instance's cell and return that cell's name."""
     cell = await _resolve_cell(instance)
-    async with _open_api_client(instance) as api_client:
+    async with await _open_api_client(instance) as api_client:
         await store_payload(wb_v2.StoreObjectApi(api_client), cell, payload)
     return cell
 
 
 async def list_payload_names_on_instance(instance: NOVAInstance) -> list[str]:
     cell = await _resolve_cell(instance)
-    async with _open_api_client(instance) as api_client:
+    async with await _open_api_client(instance) as api_client:
         return await list_payload_names(wb_v2.StoreObjectApi(api_client), cell)
 
 
@@ -110,5 +114,5 @@ async def load_payload_from_instance(
     instance: NOVAInstance, name: str
 ) -> wb_v2_models.Payload:
     cell = await _resolve_cell(instance)
-    async with _open_api_client(instance) as api_client:
+    async with await _open_api_client(instance) as api_client:
         return await load_payload(wb_v2.StoreObjectApi(api_client), cell, name)

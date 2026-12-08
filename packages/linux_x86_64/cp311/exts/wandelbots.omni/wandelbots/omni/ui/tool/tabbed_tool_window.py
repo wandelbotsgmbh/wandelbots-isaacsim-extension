@@ -1,5 +1,5 @@
 """Shared shell of the tool windows that export to and load from NOVA: a
-segmented tab bar over pages that are built once, plus the Tools menu entry."""
+segmented tab bar over pages that are built once, plus the menu entry."""
 
 from __future__ import annotations
 
@@ -11,13 +11,31 @@ import omni.kit.actions.core
 import omni.kit.menu.utils
 import omni.ui as ui
 
-from wandelbots.omni.constants import EXTENSION_ID, EXTENSION_WINDOW_MENU_ROOT
+from wandelbots.omni.constants import EXTENSION_ID
 from wandelbots.omni.ui.colors import NOVAColor
+from wandelbots.omni.ui.menu_layout import MENU_ROOT
 from wandelbots.omni.ui.utils import weak_cb
 from wandelbots.omni.ui.wb_theme import SECTION_GAP, SPACING_MD, SPACING_SM
 from wandelbots.omni.ui.widgets.segmented_tab_bar import SegmentedTabBar
 
-WINDOW_MENU_ROOT = "Tools"
+
+def paint_tool_window_ground(frame: ui.Frame) -> None:
+    """Give a tool window the shared ground colour.
+
+    Styled through a type name override, because a flat background_color
+    cascades into every descendant and overrides the scoped Button styles the
+    tab bar depends on.
+    """
+    frame.style_type_name_override = "RootFrame"
+    frame.style = {"RootFrame": {"background_color": NOVAColor.LAYER_BASE.color}}
+
+
+class ToolWindow(Protocol):
+    """A tool window may also define ``destroy()``; the subscription calls it
+    when it is dropped, so what the window keeps outside its frame (a shared
+    service, a viewport overlay) goes with it."""
+
+    window: ui.Window
 
 
 class ToolForm(Protocol):
@@ -61,13 +79,7 @@ class TabbedToolWindow:
 
     def _build_ui(self):
         self.window.frame.clear()
-        # The ground is styled through a type name override, because a flat
-        # background_color cascades into every descendant and overrides the
-        # scoped Button styles the tab bar depends on.
-        self.window.frame.style_type_name_override = "RootFrame"
-        self.window.frame.style = {
-            "RootFrame": {"background_color": NOVAColor.LAYER_BASE.color}
-        }
+        paint_tool_window_ground(self.window.frame)
         with self.window.frame:
             with ui.ScrollingFrame(
                 vertical_scroll_bar_policy=ui.ScrollBarPolicy.SCROLLBAR_AS_NEEDED,
@@ -105,7 +117,7 @@ class TabbedToolWindow:
             stack.visible = page_index == index
 
     def _on_visibility_changed(self, visible: bool) -> None:
-        omni.kit.menu.utils.refresh_menu_items(WINDOW_MENU_ROOT)
+        omni.kit.menu.utils.refresh_menu_items(MENU_ROOT)
         if not visible:
             return
         # The forms fetch their instance lists once at construction, so a
@@ -116,60 +128,71 @@ class TabbedToolWindow:
 
 @dataclass
 class ToolWindowSubscription:
-    tool_window: TabbedToolWindow | None = None
+    tool_window: ToolWindow | None = None
     menu_subscriptions: list | None = None
 
     def __del__(self):
         # Hide the window explicitly, the docking causes issues on deletion.
         if self.tool_window:
             self.tool_window.window.visible = False
+            destroy = getattr(self.tool_window, "destroy", None)
+            if callable(destroy):
+                destroy()
         # Dropping the menu items is not enough, they have to be removed.
         if self.menu_subscriptions:
-            omni.kit.menu.utils.remove_menu_items(
-                self.menu_subscriptions, WINDOW_MENU_ROOT
-            )
+            omni.kit.menu.utils.remove_menu_items(self.menu_subscriptions, MENU_ROOT)
 
 
-def register_tool_window(
-    tool_window: TabbedToolWindow, name: str, action_name: str
-) -> ToolWindowSubscription:
-    """Add the window under Tools > Wandelbots NOVA with a toggle action."""
+def toggle_action_id(name: str, action_name: str) -> str:
+    """The id a window's toggle action is registered under, for another tool to run it."""
+    return f"{EXTENSION_ID}_{name}_{action_name}"
 
-    def toggle_visibility():
-        tool_window.window.visible = not tool_window.window.visible
 
-    def _is_visible(
-        window_ref: Callable[[], TabbedToolWindow | None] = weakref.ref(tool_window),
-    ) -> bool:
-        current_window = window_ref()
-        return current_window.window.visible if current_window else False
+def add_toggle_menu_item(
+    name: str,
+    action_name: str,
+    toggle: Callable[[], None],
+    is_visible: Callable[[], bool],
+) -> list:
+    """Register a toggle action and its ticked item in the Wandelbots NOVA menu.
 
-    action_unique = f"{EXTENSION_ID}_{name}_{action_name}"
+    Returns the menu subscriptions; pass them to remove_menu_items with
+    MENU_ROOT when the window goes away.
+    """
+    action_unique = toggle_action_id(name, action_name)
     action_registry = omni.kit.actions.core.get_action_registry()
     action_registry.deregister_action(EXTENSION_ID, action_unique)
     action_registry.register_action(
         EXTENSION_ID,
         action_unique,
-        toggle_visibility,
+        toggle,
         display_name=name,
         tag="MenuItem",
     )
+    item = omni.kit.menu.utils.MenuItemDescription(
+        name=name,
+        onclick_action=(EXTENSION_ID, action_unique),
+        ticked_fn=is_visible,
+    )
+    subscriptions: list = omni.kit.menu.utils.add_menu_items([item], MENU_ROOT)
+    return subscriptions
+
+
+def register_tool_window(
+    tool_window: ToolWindow, name: str, action_name: str
+) -> ToolWindowSubscription:
+    """Add the window to the Wandelbots NOVA menu with a toggle action."""
+
+    def toggle_visibility():
+        tool_window.window.visible = not tool_window.window.visible
+
+    def _is_visible(
+        window_ref: Callable[[], ToolWindow | None] = weakref.ref(tool_window),
+    ) -> bool:
+        current_window = window_ref()
+        return current_window.window.visible if current_window else False
 
     return ToolWindowSubscription(
         tool_window,
-        omni.kit.menu.utils.add_menu_items(
-            [
-                omni.kit.menu.utils.MenuItemDescription(
-                    name=EXTENSION_WINDOW_MENU_ROOT,
-                    sub_menu=[
-                        omni.kit.menu.utils.MenuItemDescription(
-                            name=name,
-                            onclick_action=(EXTENSION_ID, action_unique),
-                            ticked_fn=_is_visible,
-                        )
-                    ],
-                )
-            ],
-            WINDOW_MENU_ROOT,
-        ),
+        add_toggle_menu_item(name, action_name, toggle_visibility, _is_visible),
     )

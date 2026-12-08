@@ -1,6 +1,6 @@
 {
     "OgnWriteIO": {
-        "version": 2,
+        "version": 3,
         "description": "Write an IO value to a controller.",
         "language": "Python",
         "categories": {

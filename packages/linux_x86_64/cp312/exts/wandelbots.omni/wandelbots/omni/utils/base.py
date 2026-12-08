@@ -74,6 +74,20 @@ def get_versions_of_enabled_extensions() -> dict[str, ExtensionInfo]:
     return versions
 
 
+def get_extension_version(extension_id: str) -> str:
+    """The version in the extension's manifest.
+
+    Works during the extension's own startup, before Kit lists it as enabled,
+    which get_current_version needs.
+    """
+    manager = omni.kit.app.get_app().get_extension_manager()
+    # carb's dictionary get() takes the default as a required second argument.
+    version: str = manager.get_extension_dict(extension_id).get(
+        "package/version", "Unknown"
+    )
+    return version
+
+
 def get_current_version() -> str:
     """
     Returns the version of the Wandelbots extension currently enabled.

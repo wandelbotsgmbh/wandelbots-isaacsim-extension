@@ -32,6 +32,10 @@ EXPECTED_ROTATION_VECTOR = [0.0, 0.0, math.pi / 2]
 EXPECTED_POSITION_WITHOUT_LINK_0_MILLIMETERS = [2000.0, 1100.0, 500.0]
 
 
+async def _no_api_configuration():
+    return None
+
+
 def _define_xform(stage: Usd.Stage, path: str, translation_meters, meters_per_unit):
     xformable = UsdGeom.Xformable(UsdGeom.Xform.Define(stage, path))
     xformable.AddTranslateOp().Set(
@@ -82,13 +86,16 @@ def _motion_group_configuration(_prim):
         controller="kuka",
         motion_group="0@kuka",
         get_api_configuration=lambda: None,
+        get_api_configuration_async=_no_api_configuration,
     )
     return SimpleNamespace(motion_stream_configuration=stream)
 
 
 def _reachable_instances():
+    instance = SimpleNamespace(is_reachable=True)
     return SimpleNamespace(
-        find_instance_by_host=lambda _host: SimpleNamespace(is_reachable=True)
+        find_instance_by_host_async=mock.AsyncMock(return_value=instance),
+        instances_api=SimpleNamespace(probe_instance=mock.AsyncMock(return_value=True)),
     )
 
 

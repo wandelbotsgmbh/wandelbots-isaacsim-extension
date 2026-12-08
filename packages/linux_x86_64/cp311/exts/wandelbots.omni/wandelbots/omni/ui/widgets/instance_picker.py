@@ -47,16 +47,21 @@ class InstancePicker:
             return None
         return self._instances[min(self._selected_index, len(self._instances) - 1)]
 
-    def build_row(self) -> None:
-        """Build the labelled instance row into the enclosing layout."""
+    def build_row(self, refresh_button: bool = True) -> None:
+        """Build the labelled instance row into the enclosing layout.
+
+        Without *refresh_button* the owner offers the refresh elsewhere and calls
+        :meth:`refresh` itself.
+        """
         with form_row("Instance", tooltip=self._tooltip):
             with ui.HStack(height=20, spacing=SPACING_SM):
                 self._frame = ui.Frame(width=ui.Fraction(1))
-                IconButton(
-                    icon="refresh.svg",
-                    tooltip="Refetch all available NOVA instances.",
-                    clicked_fn=weak_cb(self, "refresh"),
-                )
+                if refresh_button:
+                    IconButton(
+                        icon="refresh.svg",
+                        tooltip="Refetch all available NOVA instances.",
+                        clicked_fn=weak_cb(self, "refresh"),
+                    )
         self._rebuild_combo()
 
     def refresh(self) -> None:

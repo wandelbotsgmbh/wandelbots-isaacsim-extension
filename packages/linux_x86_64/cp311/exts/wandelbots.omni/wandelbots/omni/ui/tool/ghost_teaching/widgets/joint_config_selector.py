@@ -26,7 +26,7 @@ class JointConfigSelector:
         joint_config_changed_fn: Called with the selected index when the user picks a config.
         write_to_prim: If True (default), persist the selection as ``preferredJointValues``
             and ``preferredKinematicConfiguration`` on the prim. Set to False when the
-            selection is managed externally (e.g. the trajectory planner stores it per-pose
+            selection is managed externally (e.g. the command routine planner stores it per-pose
             so the same prim can have independent selections).
         selected_index: Initial combo box selection when *write_to_prim* is False.
             Ignored when *write_to_prim* is True (the index is read from the prim instead).

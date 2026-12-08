@@ -5,6 +5,7 @@ from typing import Any, Callable, Optional
 
 import carb
 import omni.ui as ui
+from wandelbots.omni.nova_sdk.hosts import is_cloud_host
 from omni.kit.async_engine import run_coroutine
 
 from wandelbots.omni.instances.instances_service import NOVAInstancesService
@@ -12,9 +13,8 @@ from wandelbots.omni.instances.models import (
     NOVACloudInstance,
     NOVACustomInstance,
     NOVAInstance,
-    MIN_VERSION_DISPLAY as MIN_NOVA_VERSION,
-    is_cloud_host,
 )
+from wandelbots.omni.nova_sdk.compat import minimum_nova_version
 from wandelbots.omni.ui.colors import NOVAColor
 from wandelbots.omni.ui.wb_theme import TOOLTIP_RESET, build_tooltip
 
@@ -184,6 +184,14 @@ class InstanceWidget(ui.VStack):
             ui.Spacer()
 
     def _build_status_and_content(self):
+        if self._instance.is_stopped:
+            self._label("Instance is not running. Press play to start it.")
+            return
+        if not self._instance.is_probed:
+            self._label("Connecting to the instance...")
+            if self._instance.cells:
+                self._build_assigned()
+            return
         if not self._instance.is_reachable:
             if self._instance.cells:
                 self._label(
@@ -225,7 +233,7 @@ class InstanceWidget(ui.VStack):
         if self._instance.cells is None:
             return "Loading instance data..."
         if not self._instance.is_compatible:
-            return f"Please update your Wandelbots NOVA instance to at least {MIN_NOVA_VERSION}."
+            return f"Please update your Wandelbots NOVA instance to at least {minimum_nova_version()}."
         if not self._instance.cells:
             return "No cells available."
         return None

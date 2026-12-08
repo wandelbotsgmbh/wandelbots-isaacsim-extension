@@ -2,10 +2,16 @@ import carb
 import re
 from collections.abc import Awaitable, Callable
 from fastapi import Body, FastAPI, HTTPException, Request, Response, status
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, PlainTextResponse
-from wandelbots.omni.datatypes import Auth0Credentials, AuthProvider, EntraIDCredentials
-from wandelbots.omni.periphery.camera_configuration import CAMERA_INTRINSICS_HEADER
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
+from wandelbots.omni.datatypes import Auth0Credentials, EntraIDCredentials
+from wandelbots.omni.periphery.capture_errors import CaptureFailure
+from wandelbots.omni.periphery.camera_configuration import (
+    CAMERA_DISTORTION_HEADER,
+    CAMERA_INTRINSICS_HEADER,
+)
 from wandelbots.omni.router.v2 import (
     cameras_router,
     ui_router,
@@ -13,18 +19,16 @@ from wandelbots.omni.router.v2 import (
     motion_groups_router,
     stage_router,
     teaching_router,
-    trajectory_planner_router,
+    command_routine_planner_router,
+    legacy_trajectory_planner_router,
     trajectory_router,
     collision_world_router,
     colliders_router,
     nucleus_router,
     robot_overlay_router,
 )
-from wandelbots.omni.utils.auth import (
-    store_auth_tokens,
-    validate_request,
-    get_auth_configs,
-)
+from wandelbots.omni.nova_sdk.errors import NovaSdkError, TokenUnavailable
+from wandelbots.omni.nova_sdk.session import session
 from wandelbots.omni.utils.base import get_versions_of_enabled_extensions
 import traceback
 
@@ -50,7 +54,7 @@ API_DESCRIPTION = (
 omniservice_app = FastAPI(
     title=API_TITLE,
     description=API_DESCRIPTION,
-    version="2.76.7",
+    version="2.91.2",
     docs_url=None,
     redoc_url=None,
 )
@@ -63,8 +67,9 @@ omniservice_app.add_middleware(
     allow_headers=["*"],
     # allow_headers governs what a browser may send; a response header stays
     # unreadable to a cross-origin caller unless it is named here. The colour
-    # capture has no json body, so this is the only way a browser gets its K.
-    expose_headers=[CAMERA_INTRINSICS_HEADER],
+    # capture has no json body, so this is the only way a browser gets its K
+    # and distortion.
+    expose_headers=[CAMERA_INTRINSICS_HEADER, CAMERA_DISTORTION_HEADER],
 )
 
 
@@ -91,6 +96,52 @@ async def http_exception_handler(
     return PlainTextResponse(exc.detail, status_code=exc.status_code)
 
 
+#: Every capture endpoint lives under this path.
+CAPTURE_ROUTES_PATH = "/periphery/cameras/capture"
+
+#: Seconds a client waits before it retries a capture that got a 503.
+CAPTURE_RETRY_AFTER_SECONDS = 1
+
+
+@omniservice_app.exception_handler(CaptureFailure)
+async def capture_failure_handler(
+    request: Request, exc: CaptureFailure
+) -> JSONResponse:
+    log_message = f"{request.method} {request.url.path} {exc.status_code} {exc.code}: {exc.detail}"
+    # Only a failure without a code of its own is an error here; the others
+    # are a request to fix or a renderer to wait for.
+    if exc.code == "capture_failed":
+        carb.log_error(log_message)
+    else:
+        carb.log_warn(log_message)
+    headers = (
+        {"Retry-After": str(CAPTURE_RETRY_AFTER_SECONDS)}
+        if exc.status_code == 503
+        else None
+    )
+    return JSONResponse(
+        {"code": exc.code, "detail": exc.detail},
+        status_code=exc.status_code,
+        headers=headers,
+    )
+
+
+@omniservice_app.exception_handler(RequestValidationError)
+async def request_validation_handler(
+    request: Request, exc: RequestValidationError
+) -> Response:
+    # Only the capture endpoints promise a code; every other route keeps
+    # FastAPI's own answer.
+    if CAPTURE_ROUTES_PATH not in request.url.path:
+        return await request_validation_exception_handler(request, exc)
+    detail = "; ".join(
+        f"{'.'.join(str(part) for part in error['loc'][1:])}: {error['msg']}"
+        for error in exc.errors()
+    )
+    carb.log_warn(f"{request.method} {request.url.path} 422 invalid_request: {detail}")
+    return JSONResponse({"code": "invalid_request", "detail": detail}, status_code=422)
+
+
 @omniservice_app.exception_handler(Exception)
 async def unhandled_exception_handler(
     request: Request, exc: Exception
@@ -106,7 +157,8 @@ omniservice_app.include_router(router=prims_router)
 omniservice_app.include_router(router=cameras_router)
 omniservice_app.include_router(router=ui_router)
 omniservice_app.include_router(router=teaching_router)
-omniservice_app.include_router(router=trajectory_planner_router)
+omniservice_app.include_router(router=command_routine_planner_router)
+omniservice_app.include_router(router=legacy_trajectory_planner_router)
 omniservice_app.include_router(router=motion_groups_router)
 omniservice_app.include_router(router=trajectory_router)
 omniservice_app.include_router(router=collision_world_router)
@@ -148,22 +200,14 @@ async def authenticate(
     This Endpoint allows you to authenticate with Wandelbots NOVA using your access token.
     """
     try:
-        # Get available auth configs
-        auth_configs = get_auth_configs()
-
-        # Validate identifier exists in auth configs
-        if credentials.id not in auth_configs:
-            available_identifiers = ", ".join(auth_configs.keys())
+        if not session().has_provider(credentials.id):
+            available_identifiers = ", ".join(
+                entry.identifier for entry in session().provider_entries()
+            )
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Invalid identifier '{credentials.id}'. Available identifiers: {available_identifiers}",
             )
-
-        # Get auth config for the identifier
-        auth_config = auth_configs[credentials.id]
-
-        host = auth_config.domain
-        provider = auth_config.provider
 
         if not credentials.access_token:
             raise HTTPException(
@@ -171,17 +215,23 @@ async def authenticate(
                 detail="access_token is required",
             )
 
-        if provider == AuthProvider.AUTH0:
-            base_url = f"https://api.{host.removeprefix('auth.')}/v1/instances"
-        else:
-            base_url = f"https://{host}/instances"
+        # The token is valid when the provider's portal lists its instances.
+        try:
+            await session().check_portal_token(credentials.id, credentials.access_token)
+        except TokenUnavailable as error:
+            raise HTTPException(
+                401,
+                "Authentication error: Unauthorized access. Please check your credentials",
+            ) from error
+        except NovaSdkError as error:
+            raise HTTPException(
+                400, f"Invalid authentication details: {error}"
+            ) from error
 
-        # Validate the token by making a request to the host
-        await validate_request(credentials.access_token, base_url, None)
-
-        # Store the access token
-        token_response = {"access_token": credentials.access_token}
-        store_auth_tokens(token_response, credentials.id)
+        try:
+            session().store_access_token(credentials.id, credentials.access_token)
+        except NovaSdkError as error:
+            raise HTTPException(500, f"Could not keep the token: {error}") from error
         carb.log_info(
             f"Successfully authenticated and stored token for id '{credentials.id}'"
         )

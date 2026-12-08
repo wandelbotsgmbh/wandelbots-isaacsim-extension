@@ -21,7 +21,6 @@ import wandelbots_api_client.v2.models as wb_v2_models
 from wandelbots.omni.instances.instances_api import get_instances_api
 from wandelbots.omni.instances.models import (
     NOVACellData,
-    NOVACloudInstance,
     NOVAInstance,
     NOVAMotionGroupData,
 )
@@ -380,12 +379,6 @@ class CellSpawnWindow:
         self._cells_task = None
         self._rebuild_cell_row()
 
-    def _make_api_client(self, instance: NOVAInstance) -> wb_v2.ApiClient | None:
-        if isinstance(instance, NOVACloudInstance):
-            token = get_instances_api().get_auth_token_from_host(instance.host)
-            return instance.create_api_client(token=token)
-        return instance.create_api_client()
-
     def _update_preview(self) -> None:
         if not self._instances or not self._cells:
             self._preview.clear()
@@ -506,7 +499,9 @@ class CellSpawnWindow:
         UsdGeom.Xform.Define(stage, cell_prim_path)
         parent_path = str(cell_prim_path)
 
-        api_client = self._make_api_client(instance)
+        api_client = await get_instances_api().create_api_client_for_instance_async(
+            instance
+        )
         if api_client is None:
             carb.log_error(f"Could not create API client for '{instance.display_name}'")
             return
@@ -573,7 +568,7 @@ class CellSpawnWindow:
             carb.log_warn(f"Could not fetch description for '{mg.name}': {exc}")
 
         try:
-            usd_bytes: bytearray = await models_api.get_motion_group_usd_model(
+            usd_bytes: bytes = await models_api.get_motion_group_usd_model(
                 motion_group_model=model_name
             )
         except Exception as exc:

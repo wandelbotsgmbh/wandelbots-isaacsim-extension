@@ -30,32 +30,19 @@ class CloudInstances:
         auth_config_id: str,
         auth_config_name: str,
         instances_service: NOVAInstancesService,
+        cloud_instances: list[NOVACloudInstance],
+        multi_provider: bool,
         on_sign_out_fn: Optional[Callable] = None,
         on_connection_changed: Optional[Callable[[], None]] = None,
-        cloud_instances: Optional[list[NOVACloudInstance]] = None,
-        multi_provider: Optional[bool] = None,
     ):
         self.container: Optional[ui.VStack] = None
         self._auth_config_id = auth_config_id
         self._auth_config_name = auth_config_name
         self._instances_service = instances_service
-        # Reuse the caller's already-fetched data when provided (the main window
-        # fetches every provider once per refresh); fall back to a fetch only for
-        # standalone construction. Avoids re-issuing the blocking portal request
-        # per provider on every window open.
-        self._cloud_instances: list[NOVACloudInstance] = (
-            cloud_instances
-            if cloud_instances is not None
-            else self._instances_service.instances_api.get_cloud_instances_by_auth(
-                auth_config_id
-            )
-        )
-        self._multi_provider = (
-            multi_provider
-            if multi_provider is not None
-            else len(self._instances_service.instances_api.get_cloud_instances().keys())
-            > 1
-        )
+        # The main window lists every provider once per refresh, off the main
+        # thread, and fills this in with set_cloud_instances.
+        self._cloud_instances = cloud_instances
+        self._multi_provider = multi_provider
         self._on_sign_out_fn = on_sign_out_fn
         self._on_connection_changed = on_connection_changed
         self._instance_widgets: list[InstanceWidget] = []
@@ -74,13 +61,6 @@ class CloudInstances:
                 self._display_provider_section()
             else:
                 self._display_instances()
-
-    def refresh_cloud_instances(self):
-        self._cloud_instances = (
-            self._instances_service.instances_api.get_cloud_instances_by_auth(
-                self._auth_config_id
-            )
-        )
 
     def set_cloud_instances(self, instances: list[NOVACloudInstance]) -> None:
         # Used by the main window's async cloud load to fill in this provider's

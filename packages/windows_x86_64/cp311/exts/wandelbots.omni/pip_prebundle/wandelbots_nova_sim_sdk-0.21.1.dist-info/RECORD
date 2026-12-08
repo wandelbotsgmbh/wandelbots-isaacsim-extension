@@ -1,0 +1,13 @@
+nova_sim_sdk/__init__.py,sha256=NcyBcLy0zpOwJAl3O05KuTRPZfWR7CaSScOKY4Fjawc,1066160
+nova_sim_sdk/__init__.pyi,sha256=zwRWPT966Z3fM1WK8ybFW4fCgq-8Q3X4iIeVYtEwWEM,314206
+nova_sim_sdk/__pycache__/__init__.cpython-311.pyc,,
+nova_sim_sdk/__pycache__/_runtime.cpython-311.pyc,,
+nova_sim_sdk/_runtime.py,sha256=eX0oXhWcaYuPVdxwJMIQsLnwaLQ71ZxKTSICwzXs0fw,47979
+nova_sim_sdk/nova_sim_sdk_ffi.dll,sha256=BbF4ZkrmbXqznx5QTbjlC-KvaTYyFEWpO3ZyUgNvAVY,13527552
+nova_sim_sdk/py.typed,sha256=47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU,0
+wandelbots_nova_sim_sdk-0.21.1.dist-info/INSTALLER,sha256=zuuue4knoyJ-UwPPXg8fezS7VCrXJQrAP7zeNuwvFQg,4
+wandelbots_nova_sim_sdk-0.21.1.dist-info/LICENSE,sha256=8DjTCfOq4-Gt99rkY-os_tayZGYY4Qv2A4byab1A4XM,11546
+wandelbots_nova_sim_sdk-0.21.1.dist-info/METADATA,sha256=_s9sV9-fd_owR7OE6VZyqbxfTPKd6HUgg2-0XnLDDSE,2878
+wandelbots_nova_sim_sdk-0.21.1.dist-info/RECORD,,
+wandelbots_nova_sim_sdk-0.21.1.dist-info/REQUESTED,sha256=47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU,0
+wandelbots_nova_sim_sdk-0.21.1.dist-info/WHEEL,sha256=UNBpsYKw0hHbuncCQH-jrh4hHf9C_OYX0H3U-3YBMi4,102

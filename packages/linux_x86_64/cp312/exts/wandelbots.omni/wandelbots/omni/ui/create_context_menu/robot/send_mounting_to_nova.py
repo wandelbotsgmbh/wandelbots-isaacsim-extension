@@ -36,7 +36,8 @@ async def create_nova_mounting_from_payload(payload: dict) -> None:
     motion_stream_configuration = motion_group_config.motion_stream_configuration
     host = motion_stream_configuration.host
 
-    instance = NOVAInstancesService().find_instance_by_host(host)
+    service = NOVAInstancesService()
+    instance = await service.find_instance_by_host_async(host)
     if instance is None:
         nm.post_notification(
             "No connected NOVA instances found. Please connect to a NOVA instance first.",
@@ -44,7 +45,7 @@ async def create_nova_mounting_from_payload(payload: dict) -> None:
             status=nm.NotificationStatus.WARNING,
         )
         return
-    if not instance.is_reachable:
+    if not await service.instances_api.probe_instance(instance):
         nm.post_notification(
             "The connected NOVA instance is not reachable. Please check your connection.",
             duration=5.0,

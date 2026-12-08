@@ -7,7 +7,7 @@ from wandelbots.omni.utils.api import ApiConfiguration
 from pydantic import BaseModel, Field, model_validator
 from wandelbots.omni.utils.api import get_api_client_from_config
 from wandelbots.omni.instances.instances_api import get_instances_api
-from wandelbots.omni.utils.hosts import strip_host_scheme
+from wandelbots.omni.nova_sdk.hosts import normalize_host
 
 
 class MotionStreamConfiguration(BaseModel):
@@ -30,7 +30,7 @@ class MotionStreamConfiguration(BaseModel):
                 f"secure_connection={self.secure_connection}. "
                 "Please check the 'secure_connection' parameter."
             )
-        self.host = strip_host_scheme(self.host)
+        self.host = normalize_host(self.host)
         return self
 
     cell: str = Field(json_schema_extra={"example": "cell"})
@@ -44,7 +44,12 @@ class MotionStreamConfiguration(BaseModel):
         json_schema_extra={"example": "ur10e"},
         description="Id of controller. A of <A>@<B> is used if motion group has this format",
     )
-    response_rate: int = Field(default=32, description="Response rate of motion stream")
+    # 8 ms is the slowest rate the playback follows without delay; a slower
+    # stream is played late by the difference. Robots connected earlier keep
+    # the rate their prim stores.
+    response_rate: int = Field(
+        default=8, description="Milliseconds between two motion stream messages"
+    )
     use_external_joint_stream: bool = Field(
         default=False,
         description="If true the robot will use the external joint stream endpoint to synchronize its articulation state with Wandelbots NOVA.",
@@ -67,10 +72,30 @@ class MotionStreamConfiguration(BaseModel):
         )
 
     def get_api_configuration(self, version: Literal["v2"] = "v2") -> ApiConfiguration:
+        """Waits only when the token has to be refreshed or the instances
+        listed for the first time; a stored token that stays valid is used at
+        once. Coroutines use ``get_api_configuration_async``."""
         return ApiConfiguration(
             host=self.host,
             secure_connection=self.secure_connection,
-            access_token=get_instances_api().get_auth_token_from_host(self.host),
+            access_token=get_instances_api().get_auth_token_from_host(
+                self.host, secure=self.secure_connection
+            ),
+            version=version,
+        )
+
+    async def get_api_configuration_async(
+        self, version: Literal["v2"] = "v2"
+    ) -> ApiConfiguration:
+        """``get_api_configuration`` for coroutines: a token lookup that lists
+        the cloud instances or refreshes a token runs on a worker thread, not
+        on the event loop."""
+        return ApiConfiguration(
+            host=self.host,
+            secure_connection=self.secure_connection,
+            access_token=await get_instances_api().get_auth_token_from_host_async(
+                self.host, secure=self.secure_connection
+            ),
             version=version,
         )
 

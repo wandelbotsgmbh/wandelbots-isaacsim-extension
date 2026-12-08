@@ -1,5 +1,5 @@
 from contextlib import contextmanager
-from pxr import Usd, UsdUtils
+from pxr import Tf, Usd, UsdUtils
 import omni.usd
 
 try:
@@ -33,3 +33,19 @@ def use_stage(stage: Usd.Stage):
         usd_context = omni.usd.get_context()
         usd_context.attach_stage_with_callback(stage_id)
         yield stage
+
+
+class EditCounter:
+    """Counts the notices the stage sends for edits, to tell a write from none."""
+
+    def __init__(self, stage):
+        self.count = 0
+        self._listener = Tf.Notice.Register(
+            Usd.Notice.ObjectsChanged, self._on_changed, stage
+        )
+
+    def _on_changed(self, _notice, _sender):
+        self.count += 1
+
+    def stop(self):
+        self._listener.Revoke()

@@ -1,12 +1,17 @@
 import asyncio
 import time
+from collections.abc import Callable, Coroutine
 from copy import deepcopy
+from enum import Enum
 import traceback
+from typing import Any, NamedTuple
 
 import carb
 import omni.kit.app
+import omni.kit.notification_manager as nm
 import omni.timeline
 import omni.usd
+from isaacsim.core.simulation_manager import IsaacEvents, SimulationManager
 from pxr import Sdf, Usd
 
 import wandelbots.usd as wb_schema
@@ -18,7 +23,8 @@ from wandelbots.omni.manipulators import (
 )
 
 from .motion_stream_configuration import MotionStreamConfiguration
-from .motion_stream_connector import MotionStreamConnector
+from .motion_stream_connector import MissingCycleTimeError, MotionStreamConnector
+from .stream_playback import CommandWaitLimits, PlaybackStep, SimulationPace
 from .utils import get_scene_motion_group_prim_paths
 
 # How long to wait for the PLAY-triggered start_streams to bring a motion group
@@ -30,28 +36,172 @@ _STREAM_READY_TIMEOUT_S = 12.0
 _STREAM_RESTART_TIMEOUT_S = 5.0
 
 
+class StreamIdentity(NamedTuple):
+    """What makes two stream configurations the same robot connection."""
+
+    host: str
+    cell: str
+    controller: str
+    motion_group: str
+
+
+class _StreamCall(Enum):
+    """The calls a stream gets on every physics step and frame, as the log
+    names the one that failed."""
+
+    ADVANCE_PLAYBACK = "Advancing the playback"
+    APPLY_STEP_TARGETS = "Writing the joint targets"
+    FRAME = "The frame update"
+    IDLE_SLEEP = "The idle sleep"
+
+
 class MotionGroupService:
-    def __init__(self):
+    def __init__(self, clock: Callable[[], float] = time.perf_counter):
+        """*clock* gives the seconds the physics steps are timed by."""
+        self._clock = clock
         self.stream_action_lock = asyncio.Lock()
         self.motion_group_lock = asyncio.Lock()
         self.timeline = omni.timeline.get_timeline_interface()
-        self._streams: dict[str, MotionStreamConnector] = {}
+        self.streams: dict[str, MotionStreamConnector] = {}
         self._apply_update_sub: carb.events.ISubscription | None = None
+        self._physics_step_callback_id: int | None = None
+        # Counts rendered frames, so the streams can tell which physics steps
+        # ran in the same one.
+        self._frame = 0
+        # How fast the simulation runs against the wall clock, measured once
+        # for all streams.
+        self._pace = SimulationPace()
+        # How long Kit's thread may still wait for NOVA's commands, shared by
+        # all streams because they all wait on it.
+        self._wait_limits = CommandWaitLimits()
         # A start_streams pass is probing hosts / opening streams right now.
         # ensure_stream_live waits for it instead of starting a second one.
         self._streams_starting = False
+        # Failures logged already, by stream and call. The stream itself, not
+        # its id: a stream built later can get the id of one that is gone.
+        self._failures_logged: set[tuple[MotionStreamConnector, _StreamCall]] = set()
+        # Cleanups started from callbacks that cannot await them, kept so
+        # they are not garbage-collected while they run.
+        self._cleanups: set[asyncio.Future[None]] = set()
+        # The connection of the stream that last wrote a target to a motion
+        # group and was closed since. A stream restarted for the same
+        # connection finds its robot where that one left it.
+        self._stream_identity_at_close_by_prim_path: dict[str, StreamIdentity] = {}
 
-    def _on_update(self, _event: carb.events.IEvent) -> None:
-        # Coalesced joint application: the websocket receive handlers only store
-        # the newest target per motion group (a plain per-connection cache, no
-        # USD involved) and reply their feedback inline from the per-frame
-        # measured-state sample; this hub refreshes that sample and applies the
-        # newest target once per rendered frame, then sleeps articulations
-        # that have been idle for a while (stops PhysX's per-frame transform
-        # writeback for a robot at rest; the next target wakes them).
-        for stream in list(self._streams.values()):
-            stream.apply_pending_joints()
-            stream.maybe_sleep_when_idle()
+    def on_frame(self, _event: carb.events.IEvent) -> None:
+        # Once per rendered frame, after its physics steps: the streams
+        # refresh the measured state their replies carry, and articulations
+        # that have been idle for a while go to sleep (stops PhysX's per-frame
+        # transform writeback for a robot at rest; the next sample wakes them).
+        self._frame += 1
+        for stream in list(self.streams.values()):
+            self._run_for_stream(stream, _StreamCall.FRAME, stream.on_frame)
+            self._run_for_stream(
+                stream, _StreamCall.IDLE_SLEEP, stream.maybe_sleep_when_idle
+            )
+
+    def on_pre_physics_step(self, step_s: float, *_context: object) -> None:
+        # Isaac Sim 5.1 passes the step length only, 6.x adds a step context.
+        streams = list(self.streams.values())
+        step_start_s = self._clock()
+        self._pace.note_step(step_s, step_start_s, self._frame)
+        self._wait_limits.start_step(step_s, step_start_s, self._frame)
+        # Every playback moves on before any target is written, so one
+        # robot's failing write cannot hold back another robot's controller.
+        for stream in streams:
+            # The clock is read anew: a stream before this one may have
+            # waited for its commands, and a state stream is placed by it.
+            step = PlaybackStep(
+                step_s, self._clock(), self._frame, self._pace, self._wait_limits
+            )
+            self._run_for_stream(
+                stream, _StreamCall.ADVANCE_PLAYBACK, stream.advance_playback, step
+            )
+        for stream in streams:
+            self._run_for_stream(
+                stream, _StreamCall.APPLY_STEP_TARGETS, stream.apply_step_targets
+            )
+
+    def _run_for_stream(
+        self,
+        stream: MotionStreamConnector,
+        stream_call: _StreamCall,
+        call: Callable[..., None],
+        *args: object,
+    ) -> None:
+        """Run one stream's part of a physics step or frame; log its failure once.
+
+        These run on every step and frame, so a failure is logged once per
+        stream and call rather than every time.
+        """
+        try:
+            call(*args)
+        # Broad on purpose: whatever one stream raises, the streams after it
+        # must still get their turn.
+        except Exception as error:
+            key = (stream, stream_call)
+            if key in self._failures_logged:
+                return
+            self._failures_logged.add(key)
+            carb.log_error(
+                f"{stream_call.value} failed for "
+                f"{stream.motion_group.identifier}: {error}\n"
+                + "".join(traceback.format_exception(error))
+            )
+
+    def _subscribe_physics_steps(self) -> None:
+        # SimulationManager forgets every callback when a stage opens or
+        # closes, so an id from before may stand for nothing. Registering anew
+        # each time is the only way to be sure the callback exists.
+        self._unsubscribe_physics_steps()
+        self._physics_step_callback_id = SimulationManager.register_callback(
+            self.on_pre_physics_step, event=IsaacEvents.PRE_PHYSICS_STEP
+        )
+
+    def _unsubscribe_physics_steps(self) -> None:
+        callback_id = self._physics_step_callback_id
+        self._physics_step_callback_id = None
+        if callback_id is None:
+            return
+        try:
+            SimulationManager.deregister_callback(callback_id)
+        except Exception as error:
+            # Isaac Sim 5.1 raises a bare Exception for an id it has dropped
+            # itself; 6.x only warns. Either way the callback is gone, and the
+            # streams still have to be closed after this.
+            carb.log_info(f"Physics step callback was already removed: {error}")
+
+    def on_stage_changed(self) -> None:
+        """A stage opened or closed.
+
+        SimulationManager has dropped its callbacks and counts its ids anew,
+        so the id kept here may soon be somebody else's callback.
+        Deregistering it later would remove that one.
+
+        Streams still open are closed: without the callback no target reaches
+        PhysX any more, and their motion groups belong to the stage that is
+        gone. The next PLAY builds them anew against the current stage.
+        """
+        self._physics_step_callback_id = None
+        # Dropped at once: stop_streams may wait for the lock, and no frame
+        # must run on the streams of the stage that is gone meanwhile.
+        self._apply_update_sub = None
+        self._forget_closed_streams()
+        if self.streams:
+            self._start_cleanup(self.stop_streams())
+
+    def _forget_closed_streams(self) -> None:
+        """The next streams set their joints with their first target.
+
+        After a stop, a pause or a stage change the robot does not stand
+        where a stream left it: it was reset, or NOVA's robot has moved on.
+        """
+        self._stream_identity_at_close_by_prim_path.clear()
+
+    def _start_cleanup(self, cleanup: Coroutine[Any, Any, None]) -> None:
+        task = asyncio.ensure_future(cleanup)
+        self._cleanups.add(task)
+        task.add_done_callback(self._cleanups.discard)
 
     def on_timeline_stop(self) -> None:
         """Tell every stream the timeline stopped, while the stage is still live.
@@ -60,7 +210,8 @@ class MotionGroupService:
         a frame or more later, by which time each stream has missed the frame
         the stop gave it.
         """
-        for stream in list(self._streams.values()):
+        self._forget_closed_streams()
+        for stream in list(self.streams.values()):
             try:
                 stream.wake_for_reset()
             except Exception as error:
@@ -95,15 +246,29 @@ class MotionGroupService:
     def get_all_motion_group_prim_paths(self) -> list[str]:
         return get_scene_motion_group_prim_paths(include_prims_without_api=False)
 
+    def get_connectable_motion_group_prim_paths(self) -> list[str]:
+        """Stage motion groups assigned to a controller, whether their stream is live or not."""
+        return [
+            motion_group_prim_path
+            for motion_group_prim_path in self.get_all_motion_group_prim_paths()
+            if self._is_connectable(motion_group_prim_path)
+        ]
+
+    def _is_connectable(self, motion_group_prim_path: str) -> bool:
+        configuration = self.get_motion_group_configuration(motion_group_prim_path)
+        return (
+            configuration is not None
+            and configuration.motion_stream_configuration.is_connectable
+        )
+
     def _get_motion_group_stream(
         self, motion_group_prim_path: str
     ) -> MotionStreamConnector | None:
-        return self._streams.get(motion_group_prim_path, None)
+        return self.streams.get(motion_group_prim_path, None)
 
     @staticmethod
-    def _stream_identity(configuration: MotionStreamConfiguration) -> tuple:
-        """What makes two stream configurations the same robot connection."""
-        return (
+    def _stream_identity(configuration: MotionStreamConfiguration) -> StreamIdentity:
+        return StreamIdentity(
             configuration.host,
             configuration.cell,
             configuration.controller,
@@ -115,7 +280,7 @@ class MotionGroupService:
     ) -> MotionStreamConnector | None:
         """Connector serving *configuration*, whether it is live yet or not."""
         identity = self._stream_identity(configuration)
-        for connector in self._streams.values():
+        for connector in self.streams.values():
             if self._stream_identity(connector.configuration) == identity:
                 return connector
         return None
@@ -182,9 +347,10 @@ class MotionGroupService:
         """
         if self.is_stream_live(configuration):
             return True
-        if self.timeline.is_stopped():
-            # Streams exist only while the timeline runs, and playing is the
-            # caller's decision - _start_stream refuses a stopped timeline.
+        if not self.timeline.is_playing():
+            # Streams exist only while the timeline plays, and playing is the
+            # caller's decision. An external joint stream opened while paused
+            # would hold NOVA's controller: its replies wait for physics steps.
             return False
         motion_group_prim_path = self._find_streamable_prim_path(configuration)
         if motion_group_prim_path is None:
@@ -200,7 +366,7 @@ class MotionGroupService:
         if self._streams_starting or self._find_stream_connector(configuration):
             if await self._wait_for_live_stream(configuration, timeout_s):
                 return True
-            if self.timeline.is_stopped():
+            if not self.timeline.is_playing():
                 return False
         # PLAY never brought this one up (host was unreachable back then, or the
         # motion group was assigned afterwards). Rebuild THIS stream only:
@@ -221,24 +387,31 @@ class MotionGroupService:
             await app.next_update_async()
             if self.is_stream_live(configuration):
                 return True
-            if self.timeline.is_stopped():
+            if not self.timeline.is_playing():
+                return False
+            if not self._is_stream_on_its_way(configuration):
+                # Its open failed and it was dropped: nothing left to wait for.
                 return False
         return False
+
+    def _is_stream_on_its_way(self, configuration: MotionStreamConfiguration) -> bool:
+        return (
+            self._streams_starting
+            or self.stream_action_lock.locked()
+            or self._find_stream_connector(configuration) is not None
+        )
 
     async def _restart_stream(self, motion_group_prim_path: str) -> bool:
         async with self.stream_action_lock:
             try:
-                await self._remove_stream(motion_group_prim_path)
-                stream = await self._create_stream(
-                    motion_group_prim_path, check_connection=False
-                )
-                await self._start_stream(stream)
+                await self._recreate_stream(motion_group_prim_path)
             except Exception as ex:
                 carb.log_warn(
                     f"Could not start the motion stream for "
                     f"{motion_group_prim_path}: {ex}"
                 )
                 return False
+            self._subscribe_joint_application()
         return True
 
     async def create_motion_group(
@@ -279,7 +452,7 @@ class MotionGroupService:
             except Exception as ex:
                 raise RuntimeError(
                     f"Connection validation failed {ex} ({ex.__class__.__name__})"
-                )
+                ) from ex
 
             updated_configuration.apply_to_prim(self._stage)
 
@@ -395,51 +568,76 @@ class MotionGroupService:
     async def _start_streams(self):
         async with self.stream_action_lock:
             candidates = self._collect_streamable_configurations()
-            for motion_group_prim_path in await self._probe_connections(candidates):
+            reachable = await self._probe_connections(candidates)
+            if not self.timeline.is_playing():
+                # Paused or stopped while the hosts were probed. The next
+                # Play opens the streams.
+                reachable = []
+            for motion_group_prim_path in reachable:
                 try:
-                    # Always recreate stream to ensure MotionGroup reflects current articulation structure
-                    # This handles cases where articulations are connected/disconnected between runs
-                    await self._remove_stream(motion_group_prim_path)
-                    stream = await self._create_stream(
-                        motion_group_prim_path, check_connection=False
-                    )
-                    try:
-                        await self._start_stream(stream)
-                    except Exception as start_ex:
-                        # Clean up the created stream if starting failed
-                        await self._remove_stream(motion_group_prim_path)
-                        raise start_ex
+                    await self._recreate_stream(motion_group_prim_path)
                 except Exception as ex:
                     carb.log_error(f"Failed to stream {motion_group_prim_path}. {ex}")
 
-            if self._streams and self._apply_update_sub is None:
-                self._apply_update_sub = (
-                    omni.kit.app.get_app()
-                    .get_update_event_stream()
-                    .create_subscription_to_pop(
-                        self._on_update,
-                        name="wandelbots.omni.motion_group_apply_pending",
-                    )
+            self._subscribe_joint_application()
+
+    async def _recreate_stream(self, motion_group_prim_path: str) -> None:
+        """A new stream connector for the motion group, started.
+
+        Always new, so that the MotionGroup reflects the articulation as it is
+        now: articulations may have been connected or disconnected since the
+        last run. One that fails to start is not left behind, or
+        ensure_stream_live would wait on a stream that never opens.
+        """
+        await self._remove_stream(motion_group_prim_path)
+        stream = await self._create_stream(
+            motion_group_prim_path, check_connection=False
+        )
+        try:
+            await self._start_stream(stream)
+        except Exception:
+            await self._remove_stream(motion_group_prim_path)
+            raise
+
+    def _subscribe_joint_application(self) -> None:
+        """Per-frame and per-physics-step hubs; without them no target reaches PhysX."""
+        if not self.streams:
+            return
+        if self._apply_update_sub is None:
+            self._apply_update_sub = (
+                omni.kit.app.get_app()
+                .get_update_event_stream()
+                .create_subscription_to_pop(
+                    self.on_frame,
+                    name="wandelbots.omni.motion_group_apply_pending",
                 )
+            )
+        self._subscribe_physics_steps()
 
     async def stop_streams(self):
         """Close and forget every stream.
 
         Removing the connector, not just closing its websocket, matters
         beyond bookkeeping: each connector's MotionGroup holds the Usd.Stage
-        it was built against, so a connector left in _streams keeps that
+        it was built against, so a connector left in streams keeps that
         stage resident and, once _apply_update_sub gets recreated by a later
         start_streams(), still runs its per-frame update loop against it.
         """
         async with self.stream_action_lock:
             self._apply_update_sub = None
-            for motion_group_prim_path in self.get_all_motion_group_prim_paths():
+            self._unsubscribe_physics_steps()
+            self._failures_logged.clear()
+            # The streams, not the stage's motion groups: a stream whose prim was
+            # deleted or whose stage was replaced must close too, or an external
+            # joint stream holds NOVA.
+            for motion_group_prim_path in list(self.streams):
                 try:
                     await self._remove_stream(motion_group_prim_path)
                 except Exception as ex:
                     carb.log_error(
                         f"Failed to stop stream {motion_group_prim_path}. {ex}"
                     )
+            self._forget_closed_streams()
 
     async def _create_stream(
         self, motion_group_prim_path: str, check_connection: bool = True
@@ -458,19 +656,25 @@ class MotionGroupService:
             configuration = self.get_motion_group_configuration(motion_group_prim_path)
             if configuration is None:
                 raise ValueError(f"{motion_group_prim_path} is not a motion group")
+            # The robot of another controller may stand anywhere, so only a
+            # stream for the same connection finds its robot where it was left.
+            left_in_place = self._stream_identity_at_close_by_prim_path.get(
+                motion_group_prim_path
+            ) == self._stream_identity(configuration.motion_stream_configuration)
             stream = MotionStreamConnector(
-                motion_group=MotionGroup(self._stage, configuration)
+                motion_group=MotionGroup(self._stage, configuration),
+                place_first_target=not left_in_place,
             )
             if check_connection:
                 await stream.check_connection()
         except Exception as e:
-            raise RuntimeError(f"Unable to connect stream: {str(e)}")
-        self._streams[motion_group_prim_path] = stream
+            raise RuntimeError(f"Unable to connect stream: {str(e)}") from e
+        self.streams[motion_group_prim_path] = stream
         return stream
 
     async def _start_stream(self, stream_connector: MotionStreamConnector) -> None:
-        if self.timeline.is_stopped():
-            raise RuntimeError("Simulation has to be started first")
+        if not self.timeline.is_playing():
+            raise RuntimeError("Simulation has to be playing first")
 
         try:
             carb.log_info(f"Opening {stream_connector.motion_group.identifier} stream")
@@ -495,46 +699,101 @@ class MotionGroupService:
                     f"Stream {stream_connector.motion_group.identifier} failed: {exception}"
                 )
                 carb.log_verbose(traceback_str)
+                if isinstance(exception, MissingCycleTimeError):
+                    # A robot that stands still with only a log line to say
+                    # why looks like a broken scene. The warning is long, so
+                    # it stays until the user closes it.
+                    nm.post_notification(
+                        f"{stream_connector.motion_group.identifier} does not "
+                        f"follow NOVA. {exception}",
+                        hide_after_timeout=False,
+                        status=nm.NotificationStatus.WARNING,
+                    )
+                self._start_cleanup(self._drop_stream(stream_connector))
 
             task.add_done_callback(_on_open_done)
         except Exception as e:
             raise RuntimeError(
                 f"Failed to start motion_group {stream_connector.motion_group.identifier}: {str(e)}",
-            )
+            ) from e
 
         carb.log_info(f"Stream {stream_connector.motion_group.identifier} started")
 
+    async def _drop_stream(self, stream_connector: MotionStreamConnector) -> None:
+        """Forget a stream whose open failed.
+
+        Left behind it would never connect, and ensure_stream_live would wait
+        for it every time.
+        """
+        async with self.stream_action_lock:
+            for motion_group_prim_path, candidate in list(self.streams.items()):
+                if candidate is not stream_connector:
+                    continue
+                try:
+                    await self._remove_stream(motion_group_prim_path)
+                except RuntimeError as error:
+                    carb.log_warn(
+                        f"Could not drop the stream of {motion_group_prim_path} "
+                        f"after its open failed: {error}"
+                    )
+
     async def _stop_stream(self, stream_connector: MotionStreamConnector) -> None:
         try:
-            stream = stream_connector.stream
-            if not stream:
-                carb.log_verbose(
-                    f"Stream for {stream_connector.motion_group.identifier} was never created"
-                )
-                return
-            if stream.streaming:
-                await stream.close()
+            await stream_connector.close()
         except Exception as e:
             raise RuntimeError(
                 f"Stream {stream_connector.motion_group.identifier} could not be stopped: {str(e)}",
-            )
+            ) from e
         carb.log_info(f"Stream:{stream_connector.motion_group.identifier} stopped")
 
     async def _remove_stream(self, motion_group_prim_path: str) -> None:
-        if not self.has_motion_group(motion_group_prim_path):
-            return
-
-        stream_connector = self._get_motion_group_stream(motion_group_prim_path)
+        # Popped without a stage lookup, which raises for a deleted prim.
+        stream_connector = self.streams.pop(motion_group_prim_path, None)
         if not stream_connector:
             return
+        self._remember_stream_identity_at_close(
+            motion_group_prim_path, stream_connector
+        )
+        self._forget_logged_failures(stream_connector)
 
-        if not stream_connector.stream:
-            carb.log_verbose(f"Stream for {motion_group_prim_path} was never created")
-        elif stream_connector.stream.streaming:
+        # Closed even before its websocket exists: open() may still be waiting
+        # for NOVA, and a stream it opened after this would hold NOVA forever.
+        try:
             await self._stop_stream(stream_connector)
+        except (RuntimeError, asyncio.CancelledError):
+            # Still running, also when the caller was cancelled during the
+            # close: kept, so that a later stop can reach it.
+            self.streams[motion_group_prim_path] = stream_connector
+            raise
+        finally:
+            # After the close, so that nothing here can keep the stream open.
+            self._hold_position_after_close(stream_connector)
 
-        # Delete the stream
-        del self._streams[motion_group_prim_path]
+    def _remember_stream_identity_at_close(
+        self, motion_group_prim_path: str, stream_connector: MotionStreamConnector
+    ) -> None:
+        if stream_connector.has_applied_target:
+            self._stream_identity_at_close_by_prim_path[motion_group_prim_path] = (
+                self._stream_identity(stream_connector.configuration)
+            )
+
+    def _forget_logged_failures(self, stream_connector: MotionStreamConnector) -> None:
+        for stream_call in _StreamCall:
+            self._failures_logged.discard((stream_connector, stream_call))
+
+    def _hold_position_after_close(
+        self, stream_connector: MotionStreamConnector
+    ) -> None:
+        """A stream still running overwrites the held target on its next step."""
+        try:
+            stream_connector.hold_position()
+        # Broad on purpose: whatever the write raises, the close's own error
+        # must reach the caller.
+        except Exception as error:
+            carb.log_warn(
+                f"Could not hold {stream_connector.motion_group.identifier} "
+                f"in place: {error}"
+            )
 
 
 _motion_group_service = MotionGroupService()

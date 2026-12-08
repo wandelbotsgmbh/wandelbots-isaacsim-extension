@@ -1,7 +1,12 @@
 from dataclasses import dataclass
 from typing import cast
 import weakref
-from .widgets import SchemaComponent, PropertyGroupFrameWidget
+from .widgets import (
+    CommandRoutinePropertiesWidget,
+    PoseDescriptionWidget,
+    PropertyGroupFrameWidget,
+    SchemaComponent,
+)
 import omni.kit.window.property as property_window_ext
 import carb
 from omni.kit.property.usd import PrimPathWidget
@@ -44,8 +49,8 @@ def _has_convertible_payload(payload: dict) -> bool:
 
 
 def _has_pose_convertible_payload(payload: dict) -> bool:
-    """Show "Convert to Pose" when at least one selected prim can be tagged as a
-    POSE (transformable, not a ghost object, not already a POSE)."""
+    """Show "Convert to Pose" when at least one selected prim can become a pose
+    prim (transformable and not already one; a ghost object qualifies)."""
     prim_list: list[Usd.Prim] = payload.get("prim_list", [])
     return any(is_pose_convertible_prim(prim) for prim in prim_list)
 
@@ -91,6 +96,9 @@ class SchemaExtensionUI:
 
         for component in schema_components:
             self._frame_widget.add_schema(component)
+        # Routines are stored as plain properties, not as an applied API.
+        self._frame_widget.add_widget(CommandRoutinePropertiesWidget())
+        self._frame_widget.add_widget(PoseDescriptionWidget())
 
         self._register()
 

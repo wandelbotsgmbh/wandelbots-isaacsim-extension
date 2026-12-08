@@ -71,7 +71,9 @@ def resolve_controller_type(model_name: str, available_types: list[str]) -> str 
 
 async def fetch_cells(instance: NOVAInstance) -> list[str]:
     api = get_instances_api()
-    token = api.get_auth_token_from_host(instance.host)
+    token = await api.get_auth_token_from_host_async(
+        instance.host, secure=instance.is_secure_connection
+    )
     try:
         async with get_api_client(
             host=instance.host,
@@ -87,7 +89,9 @@ async def fetch_cells(instance: NOVAInstance) -> list[str]:
 
 async def fetch_robot_configurations(instance: NOVAInstance) -> list[str]:
     api = get_instances_api()
-    token = api.get_auth_token_from_host(instance.host)
+    token = await api.get_auth_token_from_host_async(
+        instance.host, secure=instance.is_secure_connection
+    )
     try:
         async with get_api_client(
             host=instance.host,
@@ -129,7 +133,9 @@ async def fetch_configuration_for_motion_group(
         return _configuration_for_model_cache[cache_key]
 
     api = get_instances_api()
-    token = api.get_auth_token_from_host(instance.host)
+    token = await api.get_auth_token_from_host_async(
+        instance.host, secure=instance.is_secure_connection
+    )
     try:
         async with get_api_client(
             host=instance.host,
@@ -178,7 +184,9 @@ async def is_robot_model(instance: NOVAInstance, model_name: str) -> bool:
         return _robot_model_cache[cache_key]
 
     api = get_instances_api()
-    token = api.get_auth_token_from_host(instance.host)
+    token = await api.get_auth_token_from_host_async(
+        instance.host, secure=instance.is_secure_connection
+    )
     async with get_api_client(
         host=instance.host,
         secure=instance.is_secure_connection,
@@ -227,7 +235,9 @@ async def create_virtual_controller(
     _progress(0.25, "Creating virtual controller in NOVA...")
 
     api = get_instances_api()
-    token = api.get_auth_token_from_host(instance.host)
+    token = await api.get_auth_token_from_host_async(
+        instance.host, secure=instance.is_secure_connection
+    )
 
     async with get_api_client(
         host=instance.host,

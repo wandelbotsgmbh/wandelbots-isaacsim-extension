@@ -1,15 +1,19 @@
 # The Kit test runner only discovers the classes re-exported here, so a test
 # class missing from the imports or from __all__ never runs.
+from .test_joint_torques import TestDynamicModelFetch, TestJointTorques
+from .test_motion_profile_panel import (
+    TestDataCursor,
+    TestMotionProfilePanel,
+    TestPlotHeight,
+)
 from .test_articulation_root_relationship import TestAuthoredArticulationRoot
 from .test_intrinsics_header import (
     TestCaptureResultsCarryIntrinsics,
     TestIntrinsicsHeader,
     TestIntrinsicsReachTheBrowser,
+    TestDistortionHeader,
 )
-from .test_motion_group_order import (
-    TestConnectionEventRouting,
-    TestSortedMotionGroups,
-)
+from .test_motion_group_order import TestConnectionEventRouting, TestSortedMotionGroups
 from .test_joint_index_order import (
     TestJointIndicesInMotionGroupOrder,
     TestJointPositionsInMotionGroupOrder,
@@ -48,6 +52,24 @@ from .test_stage_discovery import (
 )
 from .test_authored_geometry import TestExpandColliderPrims
 from .test_connection_ownership import TestNormalizeHost, TestOwnsConnection
+from .test_sdk_standin import TestSessionAgainstStandIn
+from .test_api_configuration import TestApiConfigurationText
+from .test_sdk_session import (
+    TestAdapterBoundary,
+    TestLegacyCredentials,
+    TestProvidersFromToml,
+    TestSignIn,
+    TestTokens,
+)
+from .test_sdk_instances import (
+    TestCellDiscovery,
+    TestCloudInstances,
+    TestCorruptCredentials,
+    TestCustomInstancesFile,
+    TestHostInput,
+    TestSdkRecordsToModels,
+    TestVersionProbe,
+)
 from .test_contact_gripper import (
     TestContactGripperAttachAll,
     TestContactGripperCandidateScan,
@@ -65,22 +87,62 @@ from .test_collision_export_service import (
 )
 from .test_collision_utils import TestMergeLinkChainExtras
 from .test_diagnose_service import TestCreateDiagnosePackageWithoutInstances
-from .test_locations import (
-    TestUrlScheme,
-    TestNormalizeLocation,
-    TestParentAndJoin,
+from .test_locations import TestUrlScheme, TestNormalizeLocation, TestParentAndJoin
+from .test_motion_group_bool_model import (
+    TestMotionGroupBoolModelOutlivingItsStage,
+    TestMotionGroupBoolModelPathGuard,
 )
-from .test_motion_group_bool_model import TestMotionGroupBoolModelPathGuard
-from .test_bus_io_stream_service import TestBusIOUnsubscribe
+from .test_io_nodes import TestNodeVersionUpgrade, TestWatchNode, TestWriteNode
+from .test_nova_sdk_io import (
+    TestIoSignIn,
+    TestIoSubscriptionLifecycle,
+    TestIoWrites,
+)
+from .test_sdk_io_standin import (
+    TestIoNodesAgainstStandIn,
+    TestIosAgainstStandIn,
+    TestTokenAgainstStandIn,
+)
 from .test_extension_shutdown import TestStopTimelineWithTheStreams
+from .test_stream_playback import (
+    TestCommandPlayback,
+    TestCommandWaitLimits,
+    TestSimulationPace,
+    TestRemoteClockOffset,
+    TestStatePlayback,
+)
+from .test_assert_close import TestAssertClose
+from .test_background_event_loop import TestBackgroundEventLoop
+from .test_reconnecting_websocket import TestReconnectingWebsocketOnItsOwnLoop
 from .test_motion_stream_connector import (
     TestInvalidatedPhysicsView,
+    TestOnPrePhysicsStep,
     TestOnTimelineStop,
     TestWakeForReset,
-    TestPendingJointCoalescing,
+    TestStateStreamPlayback,
+    TestStateTimeStamps,
     TestApplyJointsDedupe,
+    TestApplyJointsVelocityTargets,
     TestExternalStreamPhysicsFeedback,
+    TestExternalStreamPacing,
+    TestExternalStreamOpen,
+    TestStopStreams,
+    TestStreamThatFailsToStart,
+    TestSleepWhenIdle,
     TestIdleSleepTargets,
+    TestHoldPosition,
+    TestPhysicsStepSubscription,
+    TestTargetWakesTheArticulation,
+    TestMonitorStreamJointLimits,
+    TestStatePlaybackWithJointLimits,
+    TestOnFrame,
+    TestStepWaitsForItsCommand,
+    TestFirstTargetAfterPlay,
+    TestAskForCommands,
+    TestStreamWhilePaused,
+    TestStreamThatFailsToOpen,
+    TestFirstTargetOfALaterStream,
+    TestPauseWhileStreamsStart,
 )
 from .test_nova_instance_compatibility import TestNovaInstanceCompatibility
 from .test_scene_configuration import TestReadSceneConfiguration
@@ -90,23 +152,15 @@ from .test_trajectory_export_segmentation import (
     TestSegmentBlending,
     TestSegmentedExport,
 )
-from .test_trajectory_planner_models import TestTrajectoryPlannerModels
-from .test_trajectory_planner_store import (
-    TestTrajectoryPlannerStore,
-    TestBlendingMigration,
-)
-from .test_trajectory_planner_helpers import (
+from .test_command_routine_planner_models import TestCommandRoutinePlannerModels
+from .test_planning_setup import (
     TestHostKey,
     TestExtractJointPositionLimits,
+    TestFindTcpOffset,
     TestBuildGlobalLimits,
     TestBuildMotionGroupSetup,
     TestFetchMotionGroupContext,
-)
-from .test_trajectory_planner_orchestrator_helpers import (
-    TestDecimateIndices,
-    TestSegmentSpeeds,
-    TestSpeedsToColors,
-    TestNovaConfigPayload,
+    TestSegmentCycleTimes,
 )
 from .test_reachability_service import TestCheckSingleModelCollisionGrouping
 from .test_envelope_service import (
@@ -140,32 +194,46 @@ from .test_reachability_envelope_indicators import (
     TestTransformAttribute,
     TestXformOpCarriesRotation,
 )
-from .test_trajectory_planner_ik_service import TestIKService, TestIKResult
-from .test_trajectory_planner_planning_service import (
-    TestParsePlanTrajectoryError,
-    TestFormatErrorFeedback,
-    TestPlanResult,
-    TestJointPositionFromFailedResponse,
-    TestPlanFailureFromRaw,
-    TestPlanTrajectory,
-    TestPlanTrajectorySegments,
-    TestPlanCollisionFree,
+from .test_command_routine_planner_ik_service import TestIKService, TestIKResult
+from .test_command_routine_planner_execution_service import (
+    TestExecutionService,
+    TestExecutingATrajectory,
+    TestExecutionTimeout,
+    TestPlacingTheRobot,
+    TestSelectingTheVirtualTcp,
 )
-from .test_trajectory_planner_execution_service import TestExecutionService
-from .test_execution_orchestrator import TestExecutionOrchestrator
-from .test_planning_orchestrator import (
-    TestPlanningOrchestrator,
-    TestFailedPoseIndex,
-    TestMarkPlanningFailure,
+from .test_trajectory_builder import TestTrajectoryBuilder
+from .test_rendering_settings_section import TestPlacementSettings
+from .test_trajectory_scrubber import (
+    TestJointsAt,
+    TestTimeAtDistance,
+    TestTrajectoryScrubber,
 )
+from .test_blending_form import TestBlendingForm
+from .test_limits_override_form import TestJointLimitsRow, TestLimitsOverrideForm
+from .test_planning_orchestrator import TestPlanningOrchestrator
 from .test_encode_image import TestEncodeImage
+from .test_encode_npy import TestEncodeNpy, TestEncodeNpz
+from .test_capture_errors import (
+    TestCaptureFailureCodes,
+    TestCaptureFailureResponse,
+    TestAnswersCaptureFailures,
+    TestRequestValidationResponse,
+    TestCaptureServiceErrors,
+)
 from .test_project_box_corners import TestDrawWireframe, TestProjectBoxCorners
 from .test_camera_capture_service import (
     TestCameraCaptureDataHandling,
     TestColorize3DBoundingBoxes,
     TestCameraCaptureRetry,
+    TestCaptureOutputs,
+    TestCameraFrames,
+    TestRenderGate,
+    TestAsyncRenderingDuringCapture,
+    TestOverlappingCaptures,
     TestCaptureWaitsForRows,
     TestDepthColourRamp,
+    TestLensModelIntrinsics,
 )
 from .test_ik_manager import TestIKManager
 from .test_nucleus_service import (
@@ -173,7 +241,12 @@ from .test_nucleus_service import (
     TestNucleusServerRoundTrip,
     TestRegistryServerSet,
 )
-from .test_pose_model import TestPoseItem, TestPoseModel
+from .test_pose_model import (
+    TestPoseItem,
+    TestPoseModel,
+    TestPoseListManagerInsert,
+    TestPoseListManagerRemove,
+)
 from .test_move_to_diagnostics import (
     TestTargetJointPosition,
     TestTargetTcpPose,
@@ -191,10 +264,13 @@ from .test_ghost_mesh_cache import (
     TestGhostMeshRepair,
     TestGhostMeshBuild,
     TestGhostMeshBuildOwnership,
+    TestGhostsSharingOneBuild,
     TestGhostMeshBuildQueue,
+    TestGhostListWithoutACurrentStage,
+    TestGhostListSkipsExpiredPrims,
 )
 from .test_watertight_mesh import TestWatertightMesh
-from .test_pose_gizmo import TestPoseGizmo
+from .test_pose_gizmo import TestGizmoTemplateInTheNovaScope, TestPoseGizmo
 from .test_semantic_labels import TestSemanticLabels
 from .test_prim_pose_stage_units import (
     TestColliderTransformStageUnits,
@@ -203,7 +279,11 @@ from .test_prim_pose_stage_units import (
     TestStageUnitScaleFactor,
 )
 from .test_mesh_merge_instancing import TestMergeInstancedToolMeshes
-from .test_collapsible_section import TestCollapsibleSection
+from .test_hull_face_merge import TestHullFaceMerge
+from .test_collapsible_section import TestCollapsibleSection, TestCollapsibleSectionCard
+from .test_progress_status_bar import TestProgressStatusBar
+from .test_override_row import TestOverrideRow
+from .test_tabbed_tool_window import TestToggleAction, TestToolWindowGround
 from .test_assigned_articulations import TestCollectAllGroups
 from .test_mounting_world_pose import TestMountingWorldPose
 from .test_virtual_controller_service import (
@@ -226,11 +306,129 @@ from .test_stage_resync_cache import (
     TestArticulationCacheResync,
     TestMotionGroupArticulationResync,
 )
-from .test_prim_pose_watcher import TestPrimPoseWatcherValidity
-from .test_motion_group_joint_positions import (
-    TestCurrentJointPositionsWithoutPhysics,
+from .test_publish_controller import TestMotionGroupControllers
+from .test_dataset_slugs import (
+    TestIsSlug,
+    TestPoseIdFromPrimName,
+    TestSlugAllocator,
+    TestSlugify,
 )
-from .test_ghost_teaching_overlay import TestGhostTeachingOverlayDeletionDuringLoad
+from .test_routine_retag import TestRoutineRetag
+from .test_merge_existing_poses import TestMergeExistingPoses
+from .test_pose_postures import (
+    TestPosePreviewValues,
+    TestPostureResolution,
+    TestStorePostures,
+    TestPlainPoseCarriesGhostData,
+)
+from .test_pose_export import (
+    TestAnUnknownTcpStaysUnknown,
+    TestEveryPrimHoldingPosesIsAFrame,
+    TestFramePosesReadFromTheStage,
+    TestIdempotentReExport,
+    TestIdentifiersStayBoundAcrossRevisions,
+    TestIdentifiersOfImportedPoses,
+    TestImportedIdentityReadFromTheStage,
+    TestReparentedFramesArePublishedWhereTheyStand,
+    TestFramesOnTheirAnchorReadFromTheStage,
+    TestImportedPoseIdentity,
+    TestImportedPoseWhoseFrameTheTargetLacks,
+    TestPublishedFramesFollowTheStage,
+    TestARobotTakingTheIdentifierOfAKeptFrame,
+    TestARobotTakingTheIdentifierAboveAKeptFrame,
+    TestPoseGeometry,
+    TestPoseIdentity,
+    TestPosture,
+    TestRelativePoseMath,
+    TestRequestEnvelope,
+    TestEveryPoseStatesItsFrameTcpAndPosture,
+    TestPoseDescriptionExport,
+    TestFramesWithoutPoses,
+)
+from .test_dataset_import_frames import (
+    TestFramesOnNamedPrims,
+    TestPosesInAFrameOfTheirOwnKeepTheirRobot,
+    TestJointsForImportedPoses,
+    TestMountedRobot,
+    TestFrameAnchors,
+    TestPlannedFramePaths,
+    TestPoseDataWithoutItsRobot,
+    TestFramesInsideARobot,
+)
+from .test_dataset_import_review import (
+    TestPoseNamesNeverCollideWithFrames,
+    TestMountedRobotWithAnOffsetLink,
+    TestLastPoseOfARobotIsRemoved,
+    TestNativeFramesKeepTheirLinkConvention,
+    TestFramesNobodyUses,
+    TestImportsOfAnEarlierBuild,
+    TestReimportHonorsTheChosenTargets,
+    TestMergeMovesFrames,
+    TestExistingImportBelongsToItsOrigin,
+    TestTheTcpAPoseNames,
+    TestChoosingTheTcpOfAGhost,
+    TestBuiltFramesAreStamped,
+    TestMergeComparesThePosture,
+    TestBuiltFramesNameTheFrameTheyHangFrom,
+    TestNothingIsImportedIntoARobot,
+    TestTheTcpTravelsWithThePose,
+    TestTcpOfARealTool,
+    TestMergeKeepsResetStackPosesInPlace,
+    TestImportsSharingAnAnchor,
+    TestImportToReplace,
+    TestImportsMakePlainPoses,
+    TestDatasetPoseOfImportPath,
+    TestFramesAreNamedAfterTheirId,
+    TestMergeRenamesTheContainer,
+    TestMergeTakesANewDescription,
+)
+from .test_pose_merge import (
+    TestChangeDetection,
+    TestPostureChanges,
+    TestTcpChanges,
+    TestGrouping,
+    TestMatching,
+    TestMatchingByIdentifier,
+    TestRoutineDiffs,
+    TestUnknownFrames,
+    TestDescriptionChanges,
+)
+from .test_wire_format import (
+    TestApiVersion,
+    TestUnknownTcpOnTheWire,
+    TestPublishingTo26_8,
+    TestReading,
+)
+from .test_teaching_frames import (
+    TestFrameBuilder,
+    TestRobotFramesKeepTheirIdentifier,
+    TestFrameIdentifiers,
+    TestWithinFrames,
+)
+from .test_teaching_kinematics import (
+    TestConfigurationsForJoints,
+    TestJointsForPoses,
+    TestPosesForJoints,
+)
+from .test_wspose_nova_conversion import TestWSPoseNovaConversion
+from .test_prim_pose_watcher import TestPrimPoseWatcherValidity
+from .test_motion_group_joint_positions import TestCurrentJointPositionsWithoutPhysics
+from .test_nova_colors import TestNovaColors
+from .test_ghost_teaching_overlay import (
+    TestGhostTeachingOverlayDeletionDuringLoad,
+    TestGhostTeachingOverlayReload,
+)
+from .test_ghost_teaching_tool_bar import TestGhostTeachingToolBarTarget
+from .test_tcp_selector import TestTcpSelectorPicks
+from .test_pose_prim import (
+    TestConvertGhostObjectToPose,
+    TestConvertPoseToGhostObject,
+    TestReadPosePrim,
+    TestResolveMotionGroupPrim,
+    TestResolveTcpName,
+    TestPosePrimKinds,
+    TestPosePrimMetadata,
+)
 from .test_payload_properties import (
     TestCombineBodies,
     TestBodyInFrame,
@@ -255,12 +453,261 @@ from .test_kinematic_configuration import (
     TestPreferredConfigurationAttributes,
     TestResolveConfiguredJointPosition,
 )
-
+from .test_quick_access import (
+    TestContextMenuEntries,
+    TestMenuBarEntries,
+    TestQuickAccessDelegate,
+    TestQuickAccessModel,
+    TestQuickAccessSearch,
+    TestQuickAccessWindow,
+)
+from .test_motion_profile import (
+    TestColorTopSpeed,
+    TestComputeMotionProfile,
+    TestJointSeries,
+)
+from .test_motion_group_service import TestConnectableMotionGroups
+from .test_motion_paths import TestBuildMotionPath
+from .test_safety_zones import (
+    TestSafetyZoneContainment,
+    TestSafetyZoneGrouping,
+    TestSafetyZonesInStage,
+    TestHullMarginAwayFromTheOrigin,
+    TestSafetyZoneShapes,
+    TestSafetyZonesInComposedStages,
+    TestSafetyZoneServiceIdentity,
+    TestSafetyZoneServiceLifecycle,
+    TestSafetyZoneReviewGeometry,
+    TestSafetyZoneFrameFollowing,
+    TestSafetyZonesDrawnWithoutShadows,
+    TestControllerSafetyStateExpiry,
+    TestZoneDisplayInStage,
+    TestZoneWiresInStage,
+    TestZoneOutlineWidth,
+    TestZonesToCount,
+)
+from .test_motion_group_inspector import (
+    TestMotionGroupInspector,
+    TestMotionGroupInspectorFollowsTheStage,
+)
+from .test_stage_generation import TestLateAnswersAcrossAReopenedFile, TestStageIdentity
+from .test_overlay_visibility_and_history import (
+    TestRingsLeaveWhatTheUserHidAlone,
+    TestWindingIsNeverGuessed,
+    TestZonesLeaveWhatTheUserHidAlone,
+)
+from .test_scene_feedback import (
+    TestAlertColors,
+    TestGlowingMaterials,
+    TestJointRingBoundaries,
+    TestJointRingColorChanges,
+    TestJointRingStateColors,
+    TestLegendGroups,
+    TestZoneAlertLogic,
+    TestZoneAlertsFollowTheRobot,
+    TestZoneAlertsInStage,
+    TestZoneDisplayFollowsTheSetting,
+    TestZoneDisplayInTheSection,
+    TestZoneWireMaterials,
+)
+from .test_overlay_colors import TestOverlayColorSettings, TestOverlayColorsInStage
+from .test_joint_limits import (
+    TestJointLimitServiceLateAnswers,
+    TestJointLimitServiceLifecycle,
+    TestJointLimitsFromAnEarlierVersion,
+    TestJointLimitsRedrawn,
+    TestNeedleWithoutAPosition,
+    TestJointPositionWinding,
+    TestJointLimitLogic,
+    TestJointLimitsInInspector,
+    TestJointLimitsInStage,
+)
+from .test_zone_display import TestZoneDisplayMode, TestZoneWireGeometry
+from .test_single_joint_limits import (
+    TestJointLabelPlacements,
+    TestJointLabelsInService,
+    TestJointLabelsOverlay,
+    TestInspectorTeardown,
+    TestSingleJointsInSection,
+    TestSingleJointsInService,
+    TestSingleJointVisibility,
+)
+from .test_menu_layout import TestGessbotControlMove, TestMenuGroups, TestWandelbotsMenu
+from .test_robot_spawn_window import TestRobotSpawnWindow
+from .test_status_line import TestStatusLine
+from .test_path_length_chip import TestPathLengthChip
+from .test_execution_time_chip import TestExecutionTimeChip
+from .test_command_routine_planner_preview import TestCommandRoutinePlannerPreview
+from .test_planning_settings import (
+    TestMotionGroupSetupDropdown,
+    TestMotionGroupSetupPayloadRow,
+    TestMotionGroupSetupRoutineEntries,
+    TestSettingsSection,
+)
+from .test_pose_action_bar import TestPoseActionBar
+from .test_command_routine_planner_store import (
+    TestCommandRoutinePlannerStore,
+    TestBlendingMigration,
+    TestRoutineOwnEntries,
+)
+from .test_command_routine_planner_orchestrator_helpers import (
+    TestDecimateIndices,
+    TestSpeedsToColors,
+)
+from .test_pose_tree_widget import TestCommandRows, TestPoseTreeColumnWidths
+from .test_command_settings_dialog import (
+    TestCommandSettingsDialogEnter,
+    TestCommandSettingsDialogKeys,
+    TestCommandSettingsDialogLayout,
+    TestOriginChange,
+)
+from .test_routine_prims import (
+    TestIoConditionTree,
+    TestIoTrigger,
+    TestPublishedRoutine,
+    TestRoutineNamesAndRobots,
+    TestRoutinesOfVersion290,
+    TestTcpOnAnAttachedTool,
+    TestRoutinePrims,
+    TestWriteCommandRoutine,
+)
+from .test_command_routine_widget import TestCommandRoutineSection
+from .test_routine_service import (
+    TestRoutineServiceFailures,
+    TestRoutineServiceRuns,
+)
+from .test_command_row_indexing import (
+    TestMotionIndex,
+    TestMotionRowIndex,
+    TestMotionRows,
+)
+from .test_command_summary import (
+    TestCommandNote,
+    TestFixedWaitSeconds,
+    TestSummarizeCommand,
+)
+from .test_io_matching import TestMatchIos, TestResolveIo
+from .test_dataset_publish import TestCarriedRoutines, TestPoseReferenceProblem
+from .test_dataset_manager_window import (
+    TestExportOfOneRoutine,
+    TestPreviewChoices,
+    TestPreviewTreeChoices,
+    TestDialogsCloseFromOutside,
+    TestPublishAsNew,
+    TestRevisionAnswers,
+    TestRefreshAll,
+    TestExportSelection,
+    TestRoutinesMissingPoses,
+    TestTickedFrames,
+    TestExportKeepsOnlyTickedDatasetRoutines,
+    TestUploadTarget,
+    TestRoutinesLeftOut,
+    TestRenamedRoutineReplacesItsOldName,
+    TestSubscriptionTeardown,
+    TestWorkStopsWithTheWindow,
+    TestPrimPickerClose,
+    TestParentPickerOnRebuild,
+)
+from .test_command_routine_builder import (
+    TestCollisionFreeSkill,
+    TestDegenerateSkills,
+    TestJointConfigSelection,
+    TestMotionSettings,
+    TestMultiTcpSkill,
+    TestPostureTargets,
+    TestSingleTcpSkill,
+    TestSegmentPaths,
+    TestTargetsAreWorldPoses,
+    TestRoutineOwnSetupInRequests,
+)
+from .test_routine_exchange import (
+    TestRoutineChoicesOnExport,
+    TestRoutineExport,
+    TestRoutineImport,
+    TestStageRoutinesInTheExchange,
+)
+from .test_command_routine_roundtrip import (
+    TestFieldPartition,
+    TestForeignDatasets,
+    TestMetadataIndependence,
+    TestPoseConfigReconstruction,
+    TestSkillRoundTrip,
+)
+from .test_overlay_origin import TestOverlayOrigin
+from .test_io_trigger_exchange import TestIoTriggerOnExport, TestIoTriggerOnImport
+from .test_overlay_placement import TestOverlayPlacement
+from .test_routine_parts import (
+    TestLastLocation,
+    TestOverallProgress,
+    TestOverallProgressClamp,
+    TestSinglePartTrajectory,
+    TestStartingWhere,
+    TestStitchedCommands,
+)
+from .test_trajectory_controls import TestRunProgress, TestTrajectoryControls
+from .test_routine_dataset_round_trip import (
+    TestChangedOutsideIsaacSim,
+    TestNovaFlowMetadata,
+    TestNovaFlowResolvedRoutine,
+    TestResolvedRoutine,
+    TestRoutineDatasetRoundTrip,
+    TestRoutineTargets,
+)
+from .test_routine_runner import TestPlanningStatus, TestRoutineRunner
+from .test_path_baking import TestGeneratedPathsByPose, TestPathBaker
+from .test_robot_mover import TestRobotMover
+from .test_command_routine_planner_controller import TestCommandRoutinePlannerController
+from .test_command_routine_planner_window import (
+    TestStageRoutines,
+    TestCommandRoutinePlannerWindow,
+    TestCreateRoutineButton,
+    TestRoutineNameEditor,
+    TestRoutineNameFieldKeys,
+    TestWindowAlignment,
+)
+from .test_planner_utils import (
+    TestParsePlanTrajectoryError,
+    TestFormatErrorFeedback,
+    TestPlanResult,
+    TestJointPositionFromFailedResponse,
+    TestPlanFailureFromRaw,
+    TestPlanTrajectory,
+)
+from .test_pose_description import (
+    TestPoseDescription,
+    TestPoseDescriptionField,
+    TestAuthoredPoseDescription,
+    TestPoseSection,
+    TestRoutineDescriptionField,
+)
+from .test_command_routine_planner_widgets import (
+    TestCommandRoutinePlannerWidgetBuild,
+    TestPosesMovedBy,
+    TestCommandRoutinePlannerWindowBuild,
+)
+from .test_motion_settings_dialog import (
+    TestHelperPoseBetween,
+    TestMotionSettingsDialog,
+    TestMotionSettingsDialogEnter,
+)
+from .test_enter_key import TestEnterKey
+from .test_command_routine_export_routes import TestCommandRoutineExportRoutes
+from .test_routine_part_preview import TestRoutinePartPreview
 
 __all__ = [
+    "TestDynamicModelFetch",
+    "TestDataCursor",
+    "TestJointTorques",
     "TestCaptureResultsCarryIntrinsics",
     "TestIntrinsicsHeader",
     "TestIntrinsicsReachTheBrowser",
+    "TestBuildMotionPath",
+    "TestConnectableMotionGroups",
+    "TestComputeMotionProfile",
+    "TestColorTopSpeed",
+    "TestJointSeries",
+    "TestMotionProfilePanel",
+    "TestPlotHeight",
     "TestFetchKinematicConfigurations",
     "TestKinematicConfigurationHelpers",
     "TestPreferredConfigurationAttributes",
@@ -293,6 +740,11 @@ __all__ = [
     "TestGhostTeachingToolBarFollowsCarb",
     "TestRegisterSettingDefaults",
     "TestCollapsibleSection",
+    "TestCollapsibleSectionCard",
+    "TestProgressStatusBar",
+    "TestOverrideRow",
+    "TestToggleAction",
+    "TestToolWindowGround",
     "TestCollectAllGroups",
     "TestMountingWorldPose",
     "TestPresetConfiguration",
@@ -303,6 +755,7 @@ __all__ = [
     "TestColliderTransformStageUnits",
     "TestStageUnitScaleFactor",
     "TestMergeInstancedToolMeshes",
+    "TestHullFaceMerge",
     "TestChainComparison",
     "TestFlangeComparison",
     "TestGeometryCheck",
@@ -317,6 +770,20 @@ __all__ = [
     "TestRobotPrimResolution",
     "TestStalePrimPaths",
     "TestNormalizeHost",
+    "TestCloudInstances",
+    "TestLegacyCredentials",
+    "TestSessionAgainstStandIn",
+    "TestApiConfigurationText",
+    "TestProvidersFromToml",
+    "TestSignIn",
+    "TestTokens",
+    "TestCustomInstancesFile",
+    "TestHostInput",
+    "TestCorruptCredentials",
+    "TestAdapterBoundary",
+    "TestSdkRecordsToModels",
+    "TestVersionProbe",
+    "TestCellDiscovery",
     "TestOwnsConnection",
     "TestContactGripperAttachAll",
     "TestContactGripperCandidateScan",
@@ -335,30 +802,63 @@ __all__ = [
     "TestUrlScheme",
     "TestNormalizeLocation",
     "TestParentAndJoin",
+    "TestMotionGroupBoolModelOutlivingItsStage",
     "TestMotionGroupBoolModelPathGuard",
-    "TestBusIOUnsubscribe",
-    "TestPendingJointCoalescing",
+    "TestIoSubscriptionLifecycle",
+    "TestIoWrites",
+    "TestIoSignIn",
+    "TestWriteNode",
+    "TestWatchNode",
+    "TestNodeVersionUpgrade",
+    "TestIoNodesAgainstStandIn",
+    "TestIosAgainstStandIn",
+    "TestTokenAgainstStandIn",
+    "TestRemoteClockOffset",
+    "TestSimulationPace",
+    "TestStatePlayback",
+    "TestCommandPlayback",
+    "TestCommandWaitLimits",
+    "TestAssertClose",
+    "TestBackgroundEventLoop",
+    "TestReconnectingWebsocketOnItsOwnLoop",
+    "TestStateStreamPlayback",
+    "TestStateTimeStamps",
     "TestApplyJointsDedupe",
+    "TestApplyJointsVelocityTargets",
     "TestExternalStreamPhysicsFeedback",
+    "TestExternalStreamPacing",
+    "TestExternalStreamOpen",
+    "TestStopStreams",
+    "TestStreamThatFailsToStart",
+    "TestSleepWhenIdle",
     "TestIdleSleepTargets",
+    "TestHoldPosition",
+    "TestPhysicsStepSubscription",
+    "TestTargetWakesTheArticulation",
+    "TestMonitorStreamJointLimits",
+    "TestStatePlaybackWithJointLimits",
+    "TestOnFrame",
+    "TestStepWaitsForItsCommand",
+    "TestFirstTargetAfterPlay",
+    "TestAskForCommands",
+    "TestStreamWhilePaused",
+    "TestStreamThatFailsToOpen",
+    "TestFirstTargetOfALaterStream",
+    "TestPauseWhileStreamsStart",
     "TestNovaInstanceCompatibility",
     "TestReadSceneConfiguration",
     "TestEffectiveTcp",
     "TestGroupPosesByTcp",
     "TestSegmentBlending",
     "TestSegmentedExport",
-    "TestTrajectoryPlannerModels",
-    "TestTrajectoryPlannerStore",
-    "TestBlendingMigration",
+    "TestCommandRoutinePlannerModels",
     "TestHostKey",
     "TestExtractJointPositionLimits",
+    "TestFindTcpOffset",
     "TestBuildGlobalLimits",
     "TestBuildMotionGroupSetup",
     "TestFetchMotionGroupContext",
-    "TestDecimateIndices",
-    "TestSegmentSpeeds",
-    "TestSpeedsToColors",
-    "TestNovaConfigPayload",
+    "TestSegmentCycleTimes",
     "TestCheckSingleModelCollisionGrouping",
     "TestComputeEnvelope",
     "TestComputeOrientedEnvelope",
@@ -382,19 +882,34 @@ __all__ = [
     "TestJointPositionFromFailedResponse",
     "TestPlanFailureFromRaw",
     "TestPlanTrajectory",
-    "TestPlanTrajectorySegments",
-    "TestPlanCollisionFree",
     "TestExecutionService",
-    "TestExecutionOrchestrator",
+    "TestExecutingATrajectory",
+    "TestExecutionTimeout",
+    "TestPlacingTheRobot",
     "TestPlanningOrchestrator",
-    "TestFailedPoseIndex",
-    "TestMarkPlanningFailure",
+    "TestTrajectoryBuilder",
+    "TestPlacementSettings",
+    "TestJointsAt",
+    "TestTrajectoryScrubber",
+    "TestTimeAtDistance",
     "TestCameraCaptureDataHandling",
     "TestColorize3DBoundingBoxes",
     "TestCameraCaptureRetry",
+    "TestCaptureOutputs",
+    "TestCameraFrames",
+    "TestRenderGate",
+    "TestAsyncRenderingDuringCapture",
+    "TestOverlappingCaptures",
     "TestCaptureWaitsForRows",
     "TestDepthColourRamp",
     "TestEncodeImage",
+    "TestEncodeNpy",
+    "TestEncodeNpz",
+    "TestCaptureFailureCodes",
+    "TestCaptureFailureResponse",
+    "TestAnswersCaptureFailures",
+    "TestRequestValidationResponse",
+    "TestCaptureServiceErrors",
     "TestDrawWireframe",
     "TestProjectBoxCorners",
     "TestIKManager",
@@ -425,20 +940,116 @@ __all__ = [
     "TestGhostMeshBuild",
     "TestInvalidatedPhysicsView",
     "TestGhostMeshBuildOwnership",
+    "TestGhostsSharingOneBuild",
     "TestGhostMeshBuildQueue",
+    "TestGhostListWithoutACurrentStage",
+    "TestGhostListSkipsExpiredPrims",
     "TestOnTimelineStop",
+    "TestOnPrePhysicsStep",
     "TestWakeForReset",
     "TestWatertightMesh",
     "TestPoseGizmo",
+    "TestCommandSettingsDialogEnter",
+    "TestCommandSettingsDialogKeys",
+    "TestMotionSettingsDialogEnter",
+    "TestEnterKey",
+    "TestGizmoTemplateInTheNovaScope",
     "TestSemanticLabels",
     "TestModelBaseOffsets",
     "TestSceneMotionGroupPrimCacheResync",
     "TestPoseXformOpFilter",
     "TestArticulationCacheResync",
     "TestMotionGroupArticulationResync",
+    "TestMotionGroupControllers",
+    "TestChangeDetection",
+    "TestConfigurationsForJoints",
+    "TestFrameBuilder",
+    "TestRobotFramesKeepTheirIdentifier",
+    "TestEveryPrimHoldingPosesIsAFrame",
+    "TestPosesInAFrameOfTheirOwnKeepTheirRobot",
+    "TestARobotTakingTheIdentifierOfAKeptFrame",
+    "TestARobotTakingTheIdentifierAboveAKeptFrame",
+    "TestFrameIdentifiers",
+    "TestGrouping",
+    "TestIdempotentReExport",
+    "TestFramePosesReadFromTheStage",
+    "TestIdentifiersStayBoundAcrossRevisions",
+    "TestIdentifiersOfImportedPoses",
+    "TestImportedIdentityReadFromTheStage",
+    "TestReparentedFramesArePublishedWhereTheyStand",
+    "TestFramesOnTheirAnchorReadFromTheStage",
+    "TestImportedPoseIdentity",
+    "TestImportedPoseWhoseFrameTheTargetLacks",
+    "TestPostureChanges",
+    "TestTcpChanges",
+    "TestPublishedFramesFollowTheStage",
+    "TestIsSlug",
+    "TestJointsForPoses",
+    "TestMatching",
+    "TestFramesOnNamedPrims",
+    "TestJointsForImportedPoses",
+    "TestMountedRobot",
+    "TestFrameAnchors",
+    "TestPlannedFramePaths",
+    "TestPoseDataWithoutItsRobot",
+    "TestChoosingTheTcpOfAGhost",
+    "TestBuiltFramesAreStamped",
+    "TestMergeComparesThePosture",
+    "TestBuiltFramesNameTheFrameTheyHangFrom",
+    "TestNothingIsImportedIntoARobot",
+    "TestTheTcpTravelsWithThePose",
+    "TestTcpOfARealTool",
+    "TestMergeKeepsResetStackPosesInPlace",
+    "TestImportsSharingAnAnchor",
+    "TestTheTcpAPoseNames",
+    "TestExistingImportBelongsToItsOrigin",
+    "TestMergeMovesFrames",
+    "TestReimportHonorsTheChosenTargets",
+    "TestImportsOfAnEarlierBuild",
+    "TestFramesNobodyUses",
+    "TestNativeFramesKeepTheirLinkConvention",
+    "TestLastPoseOfARobotIsRemoved",
+    "TestMountedRobotWithAnOffsetLink",
+    "TestPoseNamesNeverCollideWithFrames",
+    "TestMatchingByIdentifier",
+    "TestPoseGeometry",
+    "TestPosePreviewValues",
+    "TestRoutineRetag",
+    "TestMergeExistingPoses",
+    "TestPostureResolution",
+    "TestStorePostures",
+    "TestPlainPoseCarriesGhostData",
+    "TestPoseIdentity",
+    "TestPosesForJoints",
+    "TestPosture",
+    "TestRelativePoseMath",
+    "TestRequestEnvelope",
+    "TestEveryPoseStatesItsFrameTcpAndPosture",
+    "TestRoutineDiffs",
+    "TestApiVersion",
+    "TestUnknownTcpOnTheWire",
+    "TestAnUnknownTcpStaysUnknown",
+    "TestPublishingTo26_8",
+    "TestReading",
+    "TestPoseIdFromPrimName",
+    "TestSlugAllocator",
+    "TestSlugify",
+    "TestUnknownFrames",
+    "TestWSPoseNovaConversion",
     "TestPrimPoseWatcherValidity",
     "TestCurrentJointPositionsWithoutPhysics",
+    "TestNovaColors",
     "TestGhostTeachingOverlayDeletionDuringLoad",
+    "TestGhostTeachingOverlayReload",
+    "TestGhostTeachingToolBarTarget",
+    "TestTcpSelectorPicks",
+    "TestConvertGhostObjectToPose",
+    "TestConvertPoseToGhostObject",
+    "TestReadPosePrim",
+    "TestResolveMotionGroupPrim",
+    "TestResolveTcpName",
+    "TestPosePrimKinds",
+    "TestPosePrimMetadata",
     "TestCombineBodies",
     "TestBodyInFrame",
     "TestPlausibilityWarnings",
@@ -448,4 +1059,206 @@ __all__ = [
     "TestStaleResultsAreDropped",
     "TestPayloadCalculatorWindow",
     "TestPayloadValueRows",
+    "TestUploadTarget",
+    "TestPublishAsNew",
+    "TestRevisionAnswers",
+    "TestPreviewChoices",
+    "TestPreviewTreeChoices",
+    "TestDialogsCloseFromOutside",
+    "TestWorkStopsWithTheWindow",
+    "TestPrimPickerClose",
+    "TestParentPickerOnRebuild",
+    "TestSafetyZoneGrouping",
+    "TestSafetyZoneContainment",
+    "TestSafetyZonesInStage",
+    "TestHullMarginAwayFromTheOrigin",
+    "TestSafetyZoneShapes",
+    "TestSafetyZonesInComposedStages",
+    "TestSafetyZoneServiceIdentity",
+    "TestSafetyZoneServiceLifecycle",
+    "TestSafetyZoneReviewGeometry",
+    "TestSafetyZoneFrameFollowing",
+    "TestSafetyZonesDrawnWithoutShadows",
+    "TestControllerSafetyStateExpiry",
+    "TestMotionGroupInspector",
+    "TestMotionGroupInspectorFollowsTheStage",
+    "TestJointLimitLogic",
+    "TestJointLimitsInInspector",
+    "TestJointLimitServiceLifecycle",
+    "TestJointLimitServiceLateAnswers",
+    "TestJointLimitsRedrawn",
+    "TestJointLimitsFromAnEarlierVersion",
+    "TestJointLabelPlacements",
+    "TestJointLabelsInService",
+    "TestJointLabelsOverlay",
+    "TestInspectorTeardown",
+    "TestZoneDisplayMode",
+    "TestZoneWireGeometry",
+    "TestZoneDisplayFollowsTheSetting",
+    "TestZoneDisplayInTheSection",
+    "TestZoneWireMaterials",
+    "TestZoneDisplayInStage",
+    "TestZoneWiresInStage",
+    "TestZoneOutlineWidth",
+    "TestZonesToCount",
+    "TestSingleJointsInSection",
+    "TestSingleJointsInService",
+    "TestSingleJointVisibility",
+    "TestNeedleWithoutAPosition",
+    "TestJointPositionWinding",
+    "TestJointLimitsInStage",
+    "TestLateAnswersAcrossAReopenedFile",
+    "TestStageIdentity",
+    "TestRingsLeaveWhatTheUserHidAlone",
+    "TestWindingIsNeverGuessed",
+    "TestZonesLeaveWhatTheUserHidAlone",
+    "TestAlertColors",
+    "TestGlowingMaterials",
+    "TestJointRingBoundaries",
+    "TestJointRingColorChanges",
+    "TestJointRingStateColors",
+    "TestLegendGroups",
+    "TestZoneAlertLogic",
+    "TestZoneAlertsFollowTheRobot",
+    "TestZoneAlertsInStage",
+    "TestOverlayColorSettings",
+    "TestOverlayColorsInStage",
+    "TestDistortionHeader",
+    "TestLensModelIntrinsics",
+    "TestContextMenuEntries",
+    "TestMenuBarEntries",
+    "TestQuickAccessDelegate",
+    "TestQuickAccessModel",
+    "TestQuickAccessSearch",
+    "TestQuickAccessWindow",
+    "TestGessbotControlMove",
+    "TestMenuGroups",
+    "TestWandelbotsMenu",
+    "TestRobotSpawnWindow",
+    "TestStatusLine",
+    "TestDecimateIndices",
+    "TestSpeedsToColors",
+    "TestBlendingForm",
+    "TestJointLimitsRow",
+    "TestLimitsOverrideForm",
+    "TestPathLengthChip",
+    "TestPoseActionBar",
+    "TestMotionGroupSetupDropdown",
+    "TestMotionGroupSetupPayloadRow",
+    "TestSettingsSection",
+    "TestExecutionTimeChip",
+    "TestCommandRoutinePlannerPreview",
+    "TestMotionGroupSetupRoutineEntries",
+    "TestPoseTreeColumnWidths",
+    "TestCommandRows",
+    "TestCommandRoutinePlannerStore",
+    "TestBlendingMigration",
+    "TestPoseListManagerRemove",
+    "TestPoseListManagerInsert",
+    "TestMotionIndex",
+    "TestMotionRowIndex",
+    "TestMotionRows",
+    "TestSummarizeCommand",
+    "TestCommandNote",
+    "TestFixedWaitSeconds",
+    "TestMatchIos",
+    "TestResolveIo",
+    "TestRoutineOwnEntries",
+    "TestCommandSettingsDialogLayout",
+    "TestOriginChange",
+    "TestRoutinePrims",
+    "TestWriteCommandRoutine",
+    "TestPublishedRoutine",
+    "TestRoutineNamesAndRobots",
+    "TestRoutinesOfVersion290",
+    "TestTcpOnAnAttachedTool",
+    "TestIoConditionTree",
+    "TestIoTrigger",
+    "TestCommandRoutineSection",
+    "TestRoutineServiceFailures",
+    "TestRoutineServiceRuns",
+    "TestImportToReplace",
+    "TestCarriedRoutines",
+    "TestPoseReferenceProblem",
+    "TestWithinFrames",
+    "TestFramesInsideARobot",
+    "TestPoseDescriptionExport",
+    "TestDescriptionChanges",
+    "TestImportsMakePlainPoses",
+    "TestDatasetPoseOfImportPath",
+    "TestRoutinesLeftOut",
+    "TestRenamedRoutineReplacesItsOldName",
+    "TestFramesAreNamedAfterTheirId",
+    "TestMergeRenamesTheContainer",
+    "TestMergeTakesANewDescription",
+    "TestFramesWithoutPoses",
+    "TestRefreshAll",
+    "TestExportSelection",
+    "TestRoutinesMissingPoses",
+    "TestTickedFrames",
+    "TestExportKeepsOnlyTickedDatasetRoutines",
+    "TestSubscriptionTeardown",
+    "TestCollisionFreeSkill",
+    "TestDegenerateSkills",
+    "TestJointConfigSelection",
+    "TestMotionSettings",
+    "TestMultiTcpSkill",
+    "TestPostureTargets",
+    "TestSingleTcpSkill",
+    "TestFieldPartition",
+    "TestForeignDatasets",
+    "TestMetadataIndependence",
+    "TestPoseConfigReconstruction",
+    "TestSkillRoundTrip",
+    "TestOverlayOrigin",
+    "TestIoTriggerOnExport",
+    "TestIoTriggerOnImport",
+    "TestOverlayPlacement",
+    "TestSegmentPaths",
+    "TestTargetsAreWorldPoses",
+    "TestRoutineOwnSetupInRequests",
+    "TestRoutineExport",
+    "TestRoutineImport",
+    "TestStageRoutinesInTheExchange",
+    "TestRoutineChoicesOnExport",
+    "TestRoutineDatasetRoundTrip",
+    "TestResolvedRoutine",
+    "TestExportOfOneRoutine",
+    "TestOverallProgress",
+    "TestRunProgress",
+    "TestTrajectoryControls",
+    "TestRoutineRunner",
+    "TestPlanningStatus",
+    "TestGeneratedPathsByPose",
+    "TestPathBaker",
+    "TestRobotMover",
+    "TestLastLocation",
+    "TestOverallProgressClamp",
+    "TestSinglePartTrajectory",
+    "TestStartingWhere",
+    "TestStitchedCommands",
+    "TestCommandRoutinePlannerController",
+    "TestHelperPoseBetween",
+    "TestMotionSettingsDialog",
+    "TestCommandRoutinePlannerWidgetBuild",
+    "TestPosesMovedBy",
+    "TestCommandRoutinePlannerWindowBuild",
+    "TestCommandRoutinePlannerWindow",
+    "TestRoutineNameEditor",
+    "TestPoseDescription",
+    "TestPoseDescriptionField",
+    "TestAuthoredPoseDescription",
+    "TestPoseSection",
+    "TestRoutineDescriptionField",
+    "TestCommandRoutineExportRoutes",
+    "TestStageRoutines",
+    "TestCreateRoutineButton",
+    "TestWindowAlignment",
+    "TestRoutineNameFieldKeys",
+    "TestChangedOutsideIsaacSim",
+    "TestNovaFlowMetadata",
+    "TestNovaFlowResolvedRoutine",
+    "TestRoutineTargets",
+    "TestRoutinePartPreview",
+    "TestSelectingTheVirtualTcp",
 ]

@@ -328,7 +328,9 @@ class ReachabilityService:
         """All robot-arm motion group model names the instance offers, or []
         when the instance can't be reached - callers use this to seed
         manufacturer choices before any analysis has run."""
-        api_client = get_instances_api().create_api_client_for_instance(instance)
+        api_client = await get_instances_api().create_api_client_for_instance_async(
+            instance
+        )
         if api_client is None:
             return []
         try:
@@ -362,7 +364,9 @@ class ReachabilityService:
                 f"Instance '{instance.display_name}' has no cells available"
             )
 
-        api_client = get_instances_api().create_api_client_for_instance(instance)
+        api_client = await get_instances_api().create_api_client_for_instance_async(
+            instance
+        )
         if api_client is None:
             raise ValueError(f"Cannot connect to instance '{instance.display_name}'")
 
@@ -454,7 +458,9 @@ class ReachabilityService:
             if not cell_id:
                 return None
 
-            api_client = get_instances_api().create_api_client_for_instance(instance)
+            api_client = await get_instances_api().create_api_client_for_instance_async(
+                instance
+            )
             if api_client is None:
                 return None
             try:

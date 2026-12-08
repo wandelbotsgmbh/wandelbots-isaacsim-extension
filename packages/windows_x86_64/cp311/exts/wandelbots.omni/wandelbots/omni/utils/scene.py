@@ -1,8 +1,9 @@
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import TypeVar, cast
+from typing import Optional, TypeVar, cast
 
+import carb.events
 import numpy as np
 
 import omni.timeline
@@ -13,6 +14,34 @@ from pxr import UsdGeom, Usd
 # The conversions are called with single values and with whole point
 # arrays, which numpy broadcasts over.
 ScalarOrArray = TypeVar("ScalarOrArray", float, np.ndarray)
+
+# Counts every stage that is opened or closed. It tells apart two openings of the
+# same file, which share their root layer.
+_stage_openings = 0
+_stage_events_subscription: Optional[carb.events.ISubscription] = None
+
+
+def _count_stage_openings(event: carb.events.IEvent) -> None:
+    global _stage_openings
+    if event.type in (
+        int(omni.usd.StageEventType.OPENED),
+        int(omni.usd.StageEventType.CLOSED),
+    ):
+        _stage_openings += 1
+
+
+def _track_stage_openings() -> None:
+    """Start counting, once. A push subscription is called as the event is sent,
+    so the count is right the moment a stage is replaced."""
+    global _stage_events_subscription
+    if _stage_events_subscription is None:
+        _stage_events_subscription = (
+            omni.usd.get_context()
+            .get_stage_event_stream()
+            .create_subscription_to_push(
+                _count_stage_openings, name="wandelbots.omni.stage_openings"
+            )
+        )
 
 
 class SceneUtils:
@@ -58,9 +87,30 @@ class SceneUtils:
                     timeline.pause()
 
     @staticmethod
-    def get_stage_units(stage: Usd.Stage | None = None) -> float:
+    def stage_identity(stage: Usd.Stage | None = None) -> str:
+        """What tells one opening of a stage from another, also when both come
+        from the same file: the number of stages opened or closed so far plus the
+        session layer, which every stage instance has for itself. Empty without a
+        stage.
+
+        Capture it before an await and compare it with a new call afterwards. It
+        names the stage that is current when called, so an older stage object
+        gives the identity of the stage that replaced it."""
+        _track_stage_openings()
         if stage is None:
             stage = omni.usd.get_context().get_stage()
+        if stage is None:
+            return ""
+        return f"{_stage_openings}:{stage.GetSessionLayer().identifier}"
+
+    @staticmethod
+    def get_stage_units(stage: Usd.Stage | None = None) -> float:
+        """Metres per stage unit; 1.0 while no stage is open, as when a window
+        builds before the first stage, where USD would raise."""
+        if stage is None:
+            stage = omni.usd.get_context().get_stage()
+        if stage is None:
+            return 1.0
         stage_unit = cast(float, UsdGeom.GetStageMetersPerUnit(stage))
         return stage_unit
 
@@ -79,6 +129,6 @@ class SceneUtils:
     _UNIT_LABELS = {1.0: "m", 0.01: "cm", 0.001: "mm"}
 
     @staticmethod
-    def get_unit_label() -> str:
-        mpu = SceneUtils.get_stage_units()
+    def get_unit_label(stage: Usd.Stage | None = None) -> str:
+        mpu = SceneUtils.get_stage_units(stage)
         return SceneUtils._UNIT_LABELS.get(mpu, f"{mpu}m")

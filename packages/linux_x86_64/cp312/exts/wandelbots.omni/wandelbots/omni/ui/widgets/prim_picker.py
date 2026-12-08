@@ -5,7 +5,9 @@ from attr import dataclass
 from pxr import Usd
 import weakref
 import omni.ui as ui
+from wandelbots.omni.ui.colors import NOVAColor
 from wandelbots.omni.ui.dialogs import PrimSelectDialog
+from wandelbots.omni.ui.widgets.icon_button import ICON_BUTTON_SIZE, IconButton
 from wandelbots.omni.ui.utils import get_icon
 from wandelbots.omni.ui.wb_theme import TOOLTIP_RESET, build_tooltip
 import omni.usd
@@ -34,23 +36,42 @@ class PrimPicker:
         prim_picked_fn: Callable[[Usd.Prim], None],
         prim: Usd.Prim = None,
         dialog_properties: PrimPickerDialogProperties = PrimPickerDialogProperties(),
+        placeholder: str = "",
+        placeholder_tooltip: str = "",
+        pick_icon: str = "colorize.svg",
     ):
         self._stage = stage
+        self._pick_icon = pick_icon
         self._prim = prim
+        # Shown in place of the "Select prim" button while no prim is picked, for a
+        # picker whose empty state still means something.
+        self._placeholder = placeholder
+        self._placeholder_tooltip = placeholder_tooltip or placeholder
         self._prim_picked_fn = prim_picked_fn
         self._root_widget = ui.HStack(spacing=5)
         self._dialog_properties = dialog_properties
+        self._select_dialog: PrimSelectDialog | None = None
+        self._show_task: asyncio.Task | None = None
         self._build_ui()
 
     def set_stage(self, stage: Usd.Stage) -> None:
         self._stage = stage
 
-    def _pick_prim(self):
+    def close(self) -> None:
+        """Close the selection window this picker opened, as if it was cancelled."""
+        # The window opens on the next update, so a picker closed before then would
+        # still open it.
+        if self._show_task is not None:
+            self._show_task.cancel()
+        if self._select_dialog is not None:
+            self._select_dialog.hide()
+
+    def pick_prim(self):
         if self._stage is None:
             return
 
         def _on_prim_selected(future: asyncio.Future[list[Usd.Prim] | None]) -> None:
-            prims = future.result()
+            prims = None if future.cancelled() else future.result()
             self._prim = prims[0] if prims and len(prims) > 0 else None
             self._deferred_build_ui()
             self._prim_picked_fn(self._prim)
@@ -60,9 +81,11 @@ class PrimPicker:
             window_title=self._dialog_properties.title,
             modal_window=True,
         )
-        run_coroutine(
+        self._select_dialog = dialog
+        self._show_task = run_coroutine(
             dialog.show(1, self._dialog_properties.filter_fn)
-        ).add_done_callback(_on_prim_selected)
+        )
+        self._show_task.add_done_callback(_on_prim_selected)
 
     def _highlight_prim(self):
         if not self._prim:
@@ -91,10 +114,13 @@ class PrimPicker:
         _deferred_build(self._build_ui)
 
     def _build_prim_none_ui(self):
+        if self._placeholder:
+            self._build_placeholder_ui()
+            return
         with self._root_widget:
             ui.Button(
                 text="Select prim",
-                clicked_fn=lambda a=weakref.proxy(self): a._pick_prim(),
+                clicked_fn=lambda a=weakref.proxy(self): a.pick_prim(),
                 height=20,
                 alignment=ui.Alignment.CENTER,
                 tooltip_fn=lambda t=self._dialog_properties.title: build_tooltip(
@@ -104,6 +130,29 @@ class PrimPicker:
                 # layout bounds, breaking the shared right edge of form rows.
                 style={"margin": 0, **TOOLTIP_RESET},
             )
+
+    def _build_placeholder_ui(self):
+        with self._root_widget:
+            with ui.HStack(spacing=0):
+                ui.StringField(
+                    model=ui.SimpleStringModel(self._placeholder),
+                    read_only=True,
+                    height=20,
+                    width=ui.Fraction(1),
+                    tooltip_fn=lambda p=self._placeholder_tooltip: build_tooltip(p),
+                    style={"color": NOVAColor.TEXT_DISABLED.color, **TOOLTIP_RESET},
+                )
+                # Where the selected state has its clear button, so the pick buttons
+                # of a column of pickers line up.
+                ui.Spacer(width=ICON_BUTTON_SIZE)
+            self._build_pick_button()
+
+    def _build_pick_button(self):
+        IconButton(
+            self._pick_icon,
+            tooltip="Select a new prim",
+            clicked_fn=lambda a=weakref.proxy(self): a.pick_prim(),
+        )
 
     def _build_prim_selected_ui(self):
         with self._root_widget:
@@ -122,22 +171,12 @@ class PrimPicker:
                     ),
                     style=TOOLTIP_RESET,
                 )
-                ui.Button(
+                IconButton(
+                    "close.svg",
+                    tooltip="Clear selection",
                     clicked_fn=lambda a=weakref.proxy(self): a.clear(),
-                    image_url=get_icon("close.svg"),
-                    width=ui.Pixel(24),
-                    height=ui.Pixel(24),
-                    tooltip_fn=lambda: build_tooltip("Clear selection"),
-                    style={"margin": 0, "padding": 2, **TOOLTIP_RESET},
                 )
-            ui.Button(
-                clicked_fn=lambda a=weakref.proxy(self): a._pick_prim(),
-                image_url=get_icon("colorize.svg"),
-                width=ui.Pixel(24),
-                height=ui.Pixel(24),
-                tooltip_fn=lambda: build_tooltip("Select a new prim"),
-                style={"margin": 0, "padding": 2, **TOOLTIP_RESET},
-            )
+            self._build_pick_button()
 
     @property
     def prim(self):

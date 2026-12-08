@@ -91,8 +91,81 @@ def project_box_corners(
 #: the same meaning, and a reader of one has read them all.
 INTRINSICS_DESCRIPTION = (
     "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in "
-    "pixels, computed for the requested capture resolution."
+    "pixels, computed for the requested capture resolution. Pixel (u, v) covers "
+    "[u, u + 1) x [v, v + 1), so the centre of the top left pixel is at "
+    "(0.5, 0.5); tools that put it at (0, 0), such as OpenCV, need cx - 0.5 and "
+    "cy - 0.5. For a camera with an OpenCV lens model, K is that model's, scaled "
+    "to the capture width, and the image is distorted as `camera_distortion` "
+    "describes."
 )
+
+DISTORTION_DESCRIPTION = (
+    "Lens distortion the image is rendered with. `model` is the camera's "
+    "`omni:lensdistortion:model`, or 'none' for a camera without a lens "
+    "distortion schema. 'opencvPinhole' carries OpenCV's coefficients "
+    "[k1, k2, p1, p2, k3, k4, k5, k6, s1, s2, s3, s4], 'opencvFisheye' those of "
+    "cv2.fisheye [k1, k2, k3, k4]; both apply to normalized image coordinates "
+    "and do not change with the resolution. Any other model comes with no "
+    "coefficients, and K is then computed from the camera's aperture and does "
+    "not describe the image."
+)
+
+LENS_MODEL_NONE = "none"
+
+#: The lens models that carry a pinhole K (fx, fy, cx, cy for an imageSize),
+#: each with its coefficient attributes in the order OpenCV takes them.
+OPENCV_LENS_COEFFICIENTS: dict[str, tuple[str, ...]] = {
+    "opencvPinhole": (
+        "k1",
+        "k2",
+        "p1",
+        "p2",
+        "k3",
+        "k4",
+        "k5",
+        "k6",
+        "s1",
+        "s2",
+        "s3",
+        "s4",
+    ),
+    "opencvFisheye": ("k1", "k2", "k3", "k4"),
+}
+
+
+class LensDistortion(BaseModel):
+    model: str = Field(
+        ...,
+        description="The camera's lens distortion model, or 'none'.",
+    )
+    coefficients: list[float] = Field(
+        ...,
+        description="Distortion coefficients in OpenCV's order for the model.",
+    )
+
+    model_config = ConfigDict(title="Lens Distortion")
+
+
+def lens_model_intrinsics(
+    focal_lengths: tuple[float, float],
+    principal_point: tuple[float, float],
+    image_size: tuple[int, int],
+    resolution: tuple[int, int],
+) -> list[list[float]]:
+    """K of an OpenCV lens model for a capture of `resolution`.
+
+    The lens model's values belong to its own `image_size`. The renderer scales
+    them by the capture width and cuts or adds rows equally at top and bottom,
+    so a 640x480 lens captured at 640x360 keeps fx and moves cy up by 60.
+    """
+    width, height = resolution
+    lens_width, lens_height = image_size
+    scale = width / lens_width
+    fx = focal_lengths[0] * scale
+    fy = focal_lengths[1] * scale
+    cx = width / 2.0 + (principal_point[0] - lens_width / 2.0) * scale
+    cy = height / 2.0 + (principal_point[1] - lens_height / 2.0) * scale
+    return [[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]]
 
 
 #: Name of the response header every camera capture answers with. A capture may
@@ -100,6 +173,9 @@ INTRINSICS_DESCRIPTION = (
 #: the matrix cannot live in a response model the way it does on the depth
 #: capture. A header carries it whatever the content type is.
 CAMERA_INTRINSICS_HEADER = "X-Camera-Intrinsics"
+
+#: Sent next to the intrinsics header, for the same reason.
+CAMERA_DISTORTION_HEADER = "X-Camera-Distortion"
 
 
 def intrinsics_header_value(matrix: list[list[float]]) -> str:
@@ -109,6 +185,11 @@ def intrinsics_header_value(matrix: list[list[float]]) -> str:
     are explicit rather than left to json's defaults.
     """
     return json.dumps(matrix, separators=(",", ":"))
+
+
+def distortion_header_value(distortion: LensDistortion) -> str:
+    """The distortion as the header value: compact JSON on one line."""
+    return distortion.model_dump_json()
 
 
 IMAGE_RESULT_TYPES = ("rgb_png", "jpeg")
@@ -135,6 +216,69 @@ def encode_image(image: Image.Image, result_type: str) -> tuple[bytes, str]:
     else:
         image.save(buffer, format="PNG")
     return buffer.getvalue(), _MEDIA_TYPES[result_type]
+
+
+#: Media type of the binary depth and normals capture: a NumPy .npy file. It
+#: names its own dtype and shape, so numpy.load reads it with no other input.
+NPY_MEDIA_TYPE = "application/x-npy"
+
+#: Sent with a binary depth capture. The json form names its unit in the body;
+#: a .npy file has nowhere to put it.
+DEPTH_UNIT_HEADER = "X-Depth-Unit"
+
+
+def encode_npy(values: np.ndarray) -> bytes:
+    """The array as a .npy file of little-endian float32.
+
+    float32 is the precision the annotators render at, and half the bytes of
+    the float64 the json path computes in.
+    """
+    buffer = io.BytesIO()
+    np.save(buffer, np.ascontiguousarray(values, dtype="<f4"), allow_pickle=False)
+    return buffer.getvalue()
+
+
+#: Frame normals are returned in: the world, or the camera with the axes of
+#: that name (see CAMERA_AXES in datatypes).
+NormalsFrame = Literal["world", "isaac", "usd", "opencv"]
+
+NORMALS_FRAME_DESCRIPTION = (
+    "Frame the normals are expressed in. 'world' is the stage's world frame. "
+    "'isaac', 'usd' and 'opencv' are the camera's frame with those axes: isaac "
+    "+X forward and +Z up, usd -Z forward and +Y up, opencv +Z forward, +Y down "
+    "and +X right."
+)
+
+#: The outputs one capture can return together, and the annotator behind each.
+CaptureOutput = Literal["color", "depth", "normals"]
+CAPTURE_OUTPUT_ANNOTATORS: dict[str, "SYNTHETIC_DATA_CAPTURE_TYPES"] = {
+    "color": "LdrColor",
+    "depth": "distance_to_camera",
+    "normals": "normals",
+}
+
+#: Media type of a capture with several outputs: a NumPy .npz archive, one
+#: array per output, which numpy.load opens like a dict.
+NPZ_MEDIA_TYPE = "application/x-npz"
+
+
+def encode_npz(arrays: dict[str, np.ndarray]) -> bytes:
+    """The arrays as an uncompressed .npz archive, one entry per name.
+
+    Floating point arrays are written as little-endian float32, the same as
+    encode_npy; integer arrays such as colour keep their dtype. Uncompressed,
+    because compressing 60 MB of float noise costs seconds and saves little.
+    """
+    entries = {name: _wire_array(np.asarray(values)) for name, values in arrays.items()}
+    buffer = io.BytesIO()
+    np.savez(buffer, **entries)
+    return buffer.getvalue()
+
+
+def _wire_array(values: np.ndarray) -> np.ndarray:
+    if np.issubdtype(values.dtype, np.floating):
+        return np.ascontiguousarray(values, dtype="<f4")
+    return np.ascontiguousarray(values)
 
 
 # ------------------------- datatypes for camera -------------------------
@@ -258,6 +402,7 @@ class DepthCaptureResult(BaseModel):
         "without geometry (infinite range) are returned as 0.0.",
     )
     camera_intrinsics: IntrinsicsMatrix = Field(..., description=INTRINSICS_DESCRIPTION)
+    camera_distortion: LensDistortion = Field(..., description=DISTORTION_DESCRIPTION)
     unit: DepthUnit = Field(
         "mm",
         description="Length unit the depth values are expressed in.",
@@ -277,6 +422,7 @@ class PointCloud(BaseModel):
         ..., description="List of surface normals for each point"
     )
     camera_intrinsics: IntrinsicsMatrix = Field(..., description=INTRINSICS_DESCRIPTION)
+    camera_distortion: LensDistortion = Field(..., description=DISTORTION_DESCRIPTION)
 
     model_config = ConfigDict(title="Point Cloud")
 
@@ -329,6 +475,7 @@ class InstanceSegmentationData(BaseModel):
         ..., description="Instance segmentation metadata"
     )
     camera_intrinsics: IntrinsicsMatrix = Field(..., description=INTRINSICS_DESCRIPTION)
+    camera_distortion: LensDistortion = Field(..., description=DISTORTION_DESCRIPTION)
 
 
 class SemanticSegmentationData(BaseModel):
@@ -337,6 +484,7 @@ class SemanticSegmentationData(BaseModel):
         ..., description="Semantic segmentation metadata"
     )
     camera_intrinsics: IntrinsicsMatrix = Field(..., description=INTRINSICS_DESCRIPTION)
+    camera_distortion: LensDistortion = Field(..., description=DISTORTION_DESCRIPTION)
 
 
 class NormalsCaptureResult(BaseModel):
@@ -349,6 +497,16 @@ class NormalsCaptureResult(BaseModel):
         "non-finite value the annotator puts there.",
     )
     camera_intrinsics: IntrinsicsMatrix = Field(..., description=INTRINSICS_DESCRIPTION)
+    camera_distortion: LensDistortion = Field(..., description=DISTORTION_DESCRIPTION)
+
+
+class CameraIntrinsicsResult(BaseModel):
+    """What a capture at this resolution would be rendered with."""
+
+    camera_intrinsics: IntrinsicsMatrix = Field(..., description=INTRINSICS_DESCRIPTION)
+    camera_distortion: LensDistortion = Field(..., description=DISTORTION_DESCRIPTION)
+    width: int = Field(..., description="Width in px the intrinsics are for")
+    height: int = Field(..., description="Height in px the intrinsics are for")
 
 
 class BoundingBox2DCaptureResult(BaseModel):
@@ -358,6 +516,7 @@ class BoundingBox2DCaptureResult(BaseModel):
         ..., description="One entry per labelled object in view."
     )
     camera_intrinsics: IntrinsicsMatrix = Field(..., description=INTRINSICS_DESCRIPTION)
+    camera_distortion: LensDistortion = Field(..., description=DISTORTION_DESCRIPTION)
 
 
 class BoundingBox3DCaptureResult(BaseModel):
@@ -367,6 +526,7 @@ class BoundingBox3DCaptureResult(BaseModel):
         ..., description="One entry per labelled object in view."
     )
     camera_intrinsics: IntrinsicsMatrix = Field(..., description=INTRINSICS_DESCRIPTION)
+    camera_distortion: LensDistortion = Field(..., description=DISTORTION_DESCRIPTION)
 
 
 SYNTHETIC_DATA_CAPTURE_TYPES = Literal[

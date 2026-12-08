@@ -2,7 +2,7 @@
 """Fetch Isaac Sim trajectory plans from the NOVA object store and generate
 directly executable, fully editable Wandelbots NOVA programs.
 
-The Isaac Sim trajectory planner exports each skill as an ``ExportedSkill`` JSON
+The Isaac Sim command routine planner exports each skill as an ``ExportedSkill`` JSON
 payload and stores it, versioned, in the NOVA object store under the key prefix
 ``trajectory-plan/<name>``. This script:
 

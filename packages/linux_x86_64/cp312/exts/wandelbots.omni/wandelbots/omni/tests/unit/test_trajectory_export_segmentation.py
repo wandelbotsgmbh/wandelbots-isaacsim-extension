@@ -13,22 +13,24 @@ from unittest.mock import MagicMock, patch
 import omni.kit.test
 import wandelbots_api_client.v2.models as wb_v2_models
 
+from wandelbots.omni.core.teaching_datasets.routine_builder import (
+    effective_tcp,
+    group_poses_by_tcp,
+)
 from wandelbots.omni.router.v2.teaching import (
-    _effective_tcp,
-    _group_poses_by_tcp,
     _segment_blending,
     build_skill,
 )
-from wandelbots.omni.ui.tool.trajectory_planner.trajectory_planner_store import (
+from wandelbots.omni.ui.tool.command_routine_planner.command_routine_planner_store import (
     PoseConfig,
-    TrajectoryPlannerConfig,
+    CommandRoutinePlannerConfig,
 )
 
 
 def _config(
     default_tcp: str | None, pose_tcps: list[str | None]
-) -> TrajectoryPlannerConfig:
-    return TrajectoryPlannerConfig(
+) -> CommandRoutinePlannerConfig:
+    return CommandRoutinePlannerConfig(
         name="seg_test",
         tcp_name=default_tcp,
         poses=[
@@ -47,13 +49,13 @@ class TestEffectiveTcp(omni.kit.test.AsyncTestCase):
 
     async def test_per_pose_override_wins(self):
         config = _config("default", [None])
-        self.assertEqual(_effective_tcp(config.poses[0], config), "default")
+        self.assertEqual(effective_tcp(config.poses[0], config), "default")
         config.poses[0].tcp_name = "gripper"
-        self.assertEqual(_effective_tcp(config.poses[0], config), "gripper")
+        self.assertEqual(effective_tcp(config.poses[0], config), "gripper")
 
     async def test_falls_back_to_skill_tcp(self):
         config = _config("skill_tcp", [None])
-        self.assertEqual(_effective_tcp(config.poses[0], config), "skill_tcp")
+        self.assertEqual(effective_tcp(config.poses[0], config), "skill_tcp")
 
 
 class TestGroupPosesByTcp(omni.kit.test.AsyncTestCase):
@@ -65,29 +67,29 @@ class TestGroupPosesByTcp(omni.kit.test.AsyncTestCase):
 
     async def test_single_tcp_is_one_run(self):
         config = _config("a", [None, None, None])  # start + 2 targets
-        self.assertEqual(_group_poses_by_tcp(config.poses, config), [[1, 2]])
+        self.assertEqual(group_poses_by_tcp(config.poses, config), [[1, 2]])
 
     async def test_contiguous_runs_split_on_tcp_change(self):
         # start + targets: a, a, b, b, a  -> runs [1,2] [3,4] [5]
         config = _config("a", [None, None, None, "b", "b", "a"])
         self.assertEqual(
-            _group_poses_by_tcp(config.poses, config), [[1, 2], [3, 4], [5]]
+            group_poses_by_tcp(config.poses, config), [[1, 2], [3, 4], [5]]
         )
-        runs = _group_poses_by_tcp(config.poses, config)
-        tcps = [_effective_tcp(config.poses[r[0]], config) for r in runs]
+        runs = group_poses_by_tcp(config.poses, config)
+        tcps = [effective_tcp(config.poses[r[0]], config) for r in runs]
         self.assertEqual(tcps, ["a", "b", "a"])
 
     async def test_alternating_tcps(self):
         config = _config("a", [None, "a", "b", "a"])
-        self.assertEqual(_group_poses_by_tcp(config.poses, config), [[1], [2], [3]])
+        self.assertEqual(group_poses_by_tcp(config.poses, config), [[1], [2], [3]])
 
     async def test_no_target_poses(self):
         config = _config("a", [None])  # only the start pose
-        self.assertEqual(_group_poses_by_tcp(config.poses, config), [])
+        self.assertEqual(group_poses_by_tcp(config.poses, config), [])
 
     async def test_empty_poses(self):
         config = _config("a", [])
-        self.assertEqual(_group_poses_by_tcp(config.poses, config), [])
+        self.assertEqual(group_poses_by_tcp(config.poses, config), [])
 
 
 class TestSegmentBlending(omni.kit.test.AsyncTestCase):
@@ -122,10 +124,16 @@ class TestSegmentBlending(omni.kit.test.AsyncTestCase):
         self.assertIsNone(_segment_blending(config.poses[1], config, None))
 
 
-def _mg_setup() -> wb_v2_models.MotionGroupSetup:
+def _mg_setup(tcp_velocity: float | None = None) -> wb_v2_models.MotionGroupSetup:
+    global_limits = (
+        wb_v2_models.LimitSet(tcp=wb_v2_models.CartesianLimits(velocity=tcp_velocity))
+        if tcp_velocity is not None
+        else None
+    )
     return wb_v2_models.MotionGroupSetup(
         motion_group_model="UR10e",
         cycle_time=4,
+        global_limits=global_limits,
         tcp_offset=wb_v2_models.Pose(
             position=[0.0, 0.0, 0.0], orientation=[0.0, 0.0, 0.0]
         ),
@@ -133,7 +141,8 @@ def _mg_setup() -> wb_v2_models.MotionGroupSetup:
 
 
 async def _fake_fetch(config, stage, tcp_names):
-    return {t: _mg_setup() for t in tcp_names}
+    tcp_velocity = (config.global_limits or {}).get("velocity")
+    return {t: _mg_setup(tcp_velocity) for t in tcp_names}
 
 
 _FAKE_POSE = wb_v2_models.Pose(position=[1.0, 2.0, 3.0], orientation=[0.0, 0.0, 0.0])
@@ -155,17 +164,17 @@ class TestSegmentedExport(omni.kit.test.AsyncTestCase):
         return config
 
     @patch(
-        "wandelbots.omni.router.v2.teaching._resolve_pose_for_prim",
+        "wandelbots.omni.router.v2.teaching.resolve_pose_for_prim",
         return_value=_FAKE_POSE,
     )
     @patch(
-        "wandelbots.omni.router.v2.teaching._fetch_motion_group_setups",
+        "wandelbots.omni.router.v2.teaching.fetch_motion_group_setups",
         new=_fake_fetch,
     )
     async def test_multi_tcp_emits_segmented_plan(self, _mock_pose):
         # start(a), target(a), target(b), target(b) -> runs [[1],[2,3]] => 2 segments
         config = self._config_with_joints("a", [None, None, "b", "b"])
-        config.global_limits_override = {"tcp_velocity_limit": 250.0}
+        config.global_limits = {"velocity": 250.0}
         # position blend on the boundary pose (last of run 0) -> inter-segment blend
         pos = wb_v2_models.BlendingPosition(
             position_zone_radius=12.5, blending_name="BlendingPosition"
@@ -182,25 +191,34 @@ class TestSegmentedExport(omni.kit.test.AsyncTestCase):
         sp = skill.plan_segmented_trajectory
         self.assertIsNotNone(sp)
         self.assertEqual(len(sp.segments), 2)
-        self.assertEqual(sp.limits_override, {"tcp_velocity_limit": 250.0})
+        # The TCP limits live on the motion group setups, not on the merge.
+        self.assertIsNone(sp.limits_override)
+        self.assertAlmostEqual(
+            sp.motion_group_setup["global_limits"]["tcp"]["velocity"], 250.0
+        )
         self.assertIsNone(sp.collision_setups)
         # shared merge motion_group_setup is present and well-formed
         self.assertEqual(sp.motion_group_setup.get("motion_group_model"), "UR10e")
         # each segment request round-trips, and segment TCPs match the runs
         self.assertEqual([s.tcp_name for s in sp.segments], ["a", "b"])
         for seg in sp.segments:
-            wb_v2_models.PlanTrajectoryRequest.from_dict(seg.plan_trajectory_request)
+            request = wb_v2_models.PlanTrajectoryRequest.from_dict(
+                seg.plan_trajectory_request
+            )
+            self.assertAlmostEqual(
+                request.motion_group_setup.global_limits.tcp.velocity, 250.0
+            )
         # blend on the first (non-final) segment, none on the last
         self.assertIsNotNone(sp.segments[0].blending)
         self.assertAlmostEqual(sp.segments[0].blending["position_zone_radius"], 12.5)
         self.assertIsNone(sp.segments[-1].blending)
 
     @patch(
-        "wandelbots.omni.router.v2.teaching._resolve_pose_for_prim",
+        "wandelbots.omni.router.v2.teaching.resolve_pose_for_prim",
         return_value=_FAKE_POSE,
     )
     @patch(
-        "wandelbots.omni.router.v2.teaching._fetch_motion_group_setups",
+        "wandelbots.omni.router.v2.teaching.fetch_motion_group_setups",
         new=_fake_fetch,
     )
     async def test_single_tcp_emits_flat_request(self, _mock_pose):

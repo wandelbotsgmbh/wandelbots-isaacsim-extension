@@ -22,8 +22,8 @@ class ManipulatorMesh(sc.Manipulator):
         self._face_boundaries = MeshUtils.get_boundary_edges_from_triangles(
             self._vertices
         )
+        self._triangle_count = len(self._vertices) // 3
         self._color = color
-        self._color_array = self._calculate_color_array()
         self._filled = filled
         self._rendered = False
         self._scene_transform: sc.Transform | None = None
@@ -31,14 +31,16 @@ class ManipulatorMesh(sc.Manipulator):
     def on_build(self):
         with sc.Transform(transform=self._transform) as self._scene_transform:
             if self._filled:
-                # Render each face boundary as a filled polygon
-                for boundary_idx, boundary_vertices in enumerate(self._face_boundaries):
-                    sc.PolygonMesh(
-                        positions=boundary_vertices,
-                        colors=self._color_array[boundary_idx],
-                        vertex_counts=[len(boundary_vertices)],
-                        vertex_indices=[i for i in range(len(boundary_vertices))],
-                    )
+                # Filled faces come from the triangles themselves. A merged
+                # face is only an outline, and filling it is wrong wherever
+                # it is not flat and convex.
+                corner_count = 3 * self._triangle_count
+                sc.PolygonMesh(
+                    positions=self._vertices[:corner_count],
+                    colors=[self._color] * corner_count,
+                    vertex_counts=[3] * self._triangle_count,
+                    vertex_indices=list(range(corner_count)),
+                )
             else:
                 # Render each face boundary as wireframe edges
                 for boundary_vertices in self._face_boundaries:
@@ -63,7 +65,6 @@ class ManipulatorMesh(sc.Manipulator):
     @color.setter
     def color(self, value: color_utils.ColorRGBA) -> None:
         self._color = value
-        self._color_array = self._calculate_color_array()
         self.invalidate()
 
     @property
@@ -74,9 +75,6 @@ class ManipulatorMesh(sc.Manipulator):
     def filled(self, value: bool) -> None:
         self._filled = value
         self.invalidate()
-
-    def _calculate_color_array(self) -> list[list[color_utils.ColorRGBA]]:
-        return [[self._color for _ in face] for face in self._face_boundaries]
 
 
 def collider_pose_values(collider: wb.models.Collider) -> list[float]:

@@ -15,11 +15,9 @@ from omni.kit.window.preferences import (
     unregister_page,
 )
 
-from wandelbots.omni.constants import EXTENSION_ID, EXTENSION_WINDOW_MENU_ROOT
+from wandelbots.omni.constants import EXTENSION_ID
 from wandelbots.omni.ui.preferences.preferences_page import WandelbotsPreferencesPage
-
-MENU_ROOT = EXTENSION_WINDOW_MENU_ROOT
-MENU_ITEM_NAME = "Preferences"
+from wandelbots.omni.ui.menu_layout import MENU_ROOT, PREFERENCES_LABEL
 
 
 @dataclass
@@ -58,7 +56,7 @@ def register_preferences_page() -> PreferencesPageSubscription:
         EXTENSION_ID,
         action_unique,
         open_page,
-        display_name=MENU_ITEM_NAME,
+        display_name=PREFERENCES_LABEL,
         tag="MenuItem",
     )
 
@@ -67,7 +65,7 @@ def register_preferences_page() -> PreferencesPageSubscription:
         omni.kit.menu.utils.add_menu_items(
             [
                 omni.kit.menu.utils.MenuItemDescription(
-                    name=MENU_ITEM_NAME,
+                    name=PREFERENCES_LABEL,
                     onclick_action=(EXTENSION_ID, action_unique),
                 )
             ],

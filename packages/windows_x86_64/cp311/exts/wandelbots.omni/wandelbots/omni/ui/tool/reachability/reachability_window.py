@@ -13,7 +13,6 @@ import carb.dictionary
 import carb.events
 import carb.settings
 from omni.kit.app import SettingChangeSubscription
-import omni.kit.actions.core
 import omni.kit.menu.utils
 import omni.kit.notification_manager as nm
 import omni.ui as ui
@@ -24,12 +23,11 @@ from omni.usd import get_watcher
 from pxr import Sdf, Usd, UsdGeom
 import omni.client
 
-from wandelbots.omni.constants import EXTENSION_ID, EXTENSION_WINDOW_MENU_ROOT
 from wandelbots.omni.datatypes import WSPose
 from wandelbots.omni.utils.locations import is_url, join_location, parent_location
 from wandelbots.omni.utils.math import m_to_mm
 from wandelbots.omni.utils.prims import PrimUtils
-from wandelbots.omni.utils.teaching import GhostObjectUtils
+from wandelbots.omni.utils.pose_prim import is_pose_prim
 from wandelbots.omni.instances.instances_api import get_instances_api
 from wandelbots.omni.instances.models import NOVAInstance
 from wandelbots.omni.manipulators.model_base_offsets import MODEL_BASE_OFFSETS
@@ -81,8 +79,9 @@ from wandelbots.omni.ui.widgets.prim_picker import (
     MultiPrimPicker,
     PrimPickerDialogProperties,
 )
+from wandelbots.omni.ui.menu_layout import MENU_ROOT
+from wandelbots.omni.ui.tool.tabbed_tool_window import add_toggle_menu_item
 
-WINDOW_MENU_ROOT = "Tools"
 # Results-table row metrics (the setup form rows use the shared wb_theme
 # metrics instead).
 _BUTTON_HEIGHT = 32
@@ -590,7 +589,7 @@ class ReachabilityWindow:
             run_coroutine(self._refresh_instances_async(notify=False))
         # The menu tick (ticked_fn) is only re-evaluated on a menu refresh, so
         # closing the window via its title-bar X would leave the tick stale.
-        omni.kit.menu.utils.refresh_menu_items(WINDOW_MENU_ROOT)
+        omni.kit.menu.utils.refresh_menu_items(MENU_ROOT)
 
     def _on_stage_event(self, event: carb.events.IEvent) -> None:
         if event.type == int(omni.usd.StageEventType.OPENED):
@@ -876,7 +875,7 @@ class ReachabilityWindow:
                         # A plain staticmethod reference, not a
                         # weakref-wrapped closure like the other picker
                         # callbacks - it holds no reference to `self`.
-                        filter_fn=self._pose_filter,
+                        filter_fn=is_pose_prim,
                     ),
                     # The per-pose list below shows the selected paths; the
                     # picker's own "N prim(s) selected" summary is redundant.
@@ -1300,21 +1299,6 @@ class ReachabilityWindow:
         self._rebuild_target_prim_list()
         if self._watch_enabled:
             self._setup_watchers()
-
-    @staticmethod
-    def _pose_filter(prim: Usd.Prim) -> bool:
-        """Restrict the Target Poses picker to actual pose prims: ghost
-        objects (GhostObjectAPI) or prims tagged type=POSE, the same check
-        the trajectory planner uses (PoseListManager.is_pose_prim)."""
-        if GhostObjectUtils.is_ghost_object(prim):
-            return True
-        try:
-            custom_data = prim.GetCustomDataByKey("wandelbots")
-            if custom_data and custom_data.get("type") == "POSE":
-                return True
-        except Exception as exc:
-            carb.log_warn(f"Failed to check custom data for pose: {exc}")
-        return False
 
     def _on_tool_tcp_offset_picked(self, offset: list[float]) -> None:
         """Pre-fill the manual TCP offset fields from an attached tool's own
@@ -2014,7 +1998,9 @@ class ReachabilityWindow:
         if download_path is None:
             return
 
-        api_client = get_instances_api().create_api_client_for_instance(instance)
+        api_client = await get_instances_api().create_api_client_for_instance_async(
+            instance
+        )
         if api_client is None:
             nm.post_notification(
                 f"Cannot connect to instance '{instance.display_name}'",
@@ -2026,7 +2012,7 @@ class ReachabilityWindow:
         try:
             self._set_status(f"Downloading '{model_name}'...")
             models_api = wb_v2.MotionGroupModelsApi(api_client)
-            usd_bytes: bytearray = await models_api.get_motion_group_usd_model(
+            usd_bytes: bytes = await models_api.get_motion_group_usd_model(
                 motion_group_model=model_name
             )
             await self._write_usd_file(download_path, usd_bytes)
@@ -2088,7 +2074,7 @@ class ReachabilityWindow:
         return stage_url
 
     @staticmethod
-    async def _write_usd_file(download_path: str, usd_bytes: bytearray) -> None:
+    async def _write_usd_file(download_path: str, usd_bytes: bytes) -> None:
         if is_url(download_path):
             write_result = await omni.client.write_file_async(
                 download_path, bytes(usd_bytes)
@@ -2151,9 +2137,7 @@ class ReachabilityWindowSubscription:
             self.reachability_window.destroy()
             self.reachability_window = None
         if self.menu_subscriptions:
-            omni.kit.menu.utils.remove_menu_items(
-                self.menu_subscriptions, WINDOW_MENU_ROOT
-            )
+            omni.kit.menu.utils.remove_menu_items(self.menu_subscriptions, MENU_ROOT)
 
 
 def register_reachability_window():
@@ -2170,35 +2154,12 @@ def register_reachability_window():
         current_window = window_ref()
         return current_window.window.visible if current_window else False
 
-    ext_id = EXTENSION_ID
-    name = "Reachability Analysis"
-    action_name = "toggle_reachability_window"
-    action_unique = f"{ext_id}_{name}_{action_name}"
-    action_registry = omni.kit.actions.core.get_action_registry()
-    action_registry.deregister_action(ext_id, action_unique)
-    action_registry.register_action(
-        ext_id,
-        action_unique,
-        toggle_visibility,
-        display_name=name,
-        tag="MenuItem",
-    )
-
     return ReachabilityWindowSubscription(
         reachability_window,
-        omni.kit.menu.utils.add_menu_items(
-            [
-                omni.kit.menu.utils.MenuItemDescription(
-                    name=EXTENSION_WINDOW_MENU_ROOT,
-                    sub_menu=[
-                        omni.kit.menu.utils.MenuItemDescription(
-                            name=name,
-                            onclick_action=(ext_id, action_unique),
-                            ticked_fn=_is_visible,
-                        )
-                    ],
-                )
-            ],
-            WINDOW_MENU_ROOT,
+        add_toggle_menu_item(
+            "Reachability Analysis",
+            "toggle_reachability_window",
+            toggle_visibility,
+            _is_visible,
         ),
     )

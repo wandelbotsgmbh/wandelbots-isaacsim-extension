@@ -14,6 +14,7 @@ from unittest import mock
 import omni.kit.app
 import omni.timeline
 import wandelbots.omni.utils.prims as prims_module
+from wandelbots.omni.tests.unit.test_fixtures import start_patch
 
 
 class TestPrimUtils(omni.kit.test.AsyncTestCase):
@@ -245,6 +246,21 @@ class TestPrimUtils(omni.kit.test.AsyncTestCase):
                     places=1,
                 )
 
+    async def test_a_pose_written_to_a_reset_stack_prim_stays_in_world_space(self):
+        with self.use_test_stage() as stage:
+            parent = UsdGeom.Xform.Define(stage, "/Parent")
+            parent.AddTranslateOp().Set(Gf.Vec3d(10, 0, 0))
+            child = UsdGeom.Xform.Define(stage, "/Parent/Child")
+            child.SetResetXformStack(True)
+
+            PrimUtils.set_prim_pose(
+                "/Parent/Child", WSPose(pose=[1000, 0, 0, 0, 0, 0]), stage
+            )
+
+            self.assertTrue(child.GetResetXformStack())
+            world = child.ComputeLocalToWorldTransform(Usd.TimeCode.Default())
+            self.assertAlmostEqual(1.0, world.ExtractTranslation()[0], places=6)
+
     # --- set_relative_pose (SE(3) composition) ---------------------------------
 
     def _define_posed_xform(self, stage, path, initial_pose):
@@ -457,9 +473,9 @@ class TestRigidPrimCache(omni.kit.test.AsyncTestCase):
         UsdPhysics.RigidBodyAPI.Apply(cube.GetPrim())
         UsdPhysics.CollisionAPI.Apply(cube.GetPrim())
         self._FakeRigidPrim.created = 0
-        patcher = mock.patch.object(prims_module, "RigidPrim", self._FakeRigidPrim)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        start_patch(
+            self, mock.patch.object(prims_module, "RigidPrim", self._FakeRigidPrim)
+        )
 
     async def test_stop_drops_the_cached_view(self):
         PrimUtils.get_prim_pose(_CUBE_PATH)

@@ -5,24 +5,29 @@ from typing import Any, Callable, cast
 import weakref
 from attr import dataclass
 from pxr import Usd
-import omni.kit.actions.core
 import omni.ui as ui
 import omni.kit.app
 import omni.kit.viewport.utility
-from wandelbots.omni.constants import EXTENSION_ID, EXTENSION_WINDOW_MENU_ROOT
 from wandelbots.omni.instances.events import (
     subscribe_to_motion_group_connection_changed,
     push_open_instances_panel,
 )
-from .widgets.ghost_object_selector import GhostObjectSelector
+from .widgets.pose_prim_selector import PosePrimSelector
 from omni.kit.async_engine import run_coroutine
 import omni.kit.menu.utils
-from wandelbots.omni.utils.teaching import (
-    CARB_SETTINGS_PREFIX,
-    GhostObjectUtils,
-    GhostObject,
-    make_ghost_tcp_matcher,
+from wandelbots.omni.datatypes import PosePrim, PosePrimKind
+from wandelbots.omni.utils.pose_prim import (
+    is_pose_prim,
+    list_pose_prims,
+    make_tcp_matcher,
+    read_pose_prim,
+    resolve_motion_group_prim,
+    selected_pose_prim_from,
+    set_motion_group_prim_path,
+    set_pose_tcp_name,
+    pose_prim_kind,
 )
+from wandelbots.omni.utils.teaching import CARB_SETTINGS_PREFIX, GhostObjectUtils
 from wandelbots.omni.utils.kinematics import (
     fetch_joint_configs_for_pose,
     InverseKinematicsResult,
@@ -38,6 +43,7 @@ from wandelbots.omni.teaching.ghost_teaching_follow_service import (
 from wandelbots.omni.manipulators import (
     MotionStreamConfiguration,
     get_motion_group_configuration_from_prim,
+    get_scene_motion_group_prim_paths,
 )
 from wandelbots.omni.manipulators.utils import get_link_0_from_motion_group_prim
 import omni.kit.notification_manager as nm
@@ -55,35 +61,42 @@ from .widgets.ghost_teaching_settings_window import (
 from .widgets.move_to_button import MoveToButton, MoveToExecuteSettings
 import wandelbots_api_client.v2.models as wb_models
 import wandelbots.omni.ui.tool.planner_utils as planner_utils
-from .utils import GhostObjectsSubscription
+from .utils import PosePrimsSubscription
 from .widgets.joint_config_selector import JointConfigSelector
 import wandelbots.omni.ui.overlay as overlay
+from wandelbots.omni.ui.menu_layout import MENU_ROOT
+from wandelbots.omni.ui.tool.tabbed_tool_window import add_toggle_menu_item
 
-WINDOW_MENU_ROOT = "Tools"
+_PRIMARY_BUTTON_STYLE = {
+    "margin": 0,
+    "background_color": NOVAColor.PRIMARY_MAIN.color,
+    "color": NOVAColor.PRIMARY_CONTRAST_TEXT.color,
+    ":hovered": {
+        "background_color": NOVAColor.PRIMARY_LIGHT.color,
+    },
+}
 
 
 class GhostTeachingToolBar:
     def __init__(self):
         self._tool_bar: ui.ToolBar = None
-        self._ghost_objects: dict[str, GhostObject] = {}
+        self._pose_prims: dict[str, PosePrim] = {}
         self._motion_group_prim: Usd.Prim = None
-        self._selected_ghost_object: GhostObject | None = None
+        self._selected_pose_prim: PosePrim | None = None
         self._move_to_settings: MoveToExecuteSettings | None = None
         self._move_to_button: MoveToButton | None = None
         self._settings_model: SettingsModel = load_ghost_teaching_carb_settings()
         self._settings_window: GhostTeachingSettingsWindow | None = None
         self._tcp_selector: TcpSelector | None = None
-        self._ghost_object_selector: GhostObjectSelector | None = None
+        self._pose_prim_selector: PosePrimSelector | None = None
         self._deferred_build_task: asyncio.Task | None = None
         self._connectivity_check_task: asyncio.Task | None = None
         self._motion_group_reachable: bool | None = None
         self._follow_button: ui.Button = None
         self._joint_config_selector: JointConfigSelector | None = None
-        self._selected_ghost_object_path: str | None = None
-        self._ghost_objects_subscription: GhostObjectsSubscription = (
-            GhostObjectsSubscription(
-                ghost_object_changed_fn=weak_cb(self, "_ghost_object_changed_fn")
-            )
+        self._selected_pose_prim_path: str | None = None
+        self._pose_prims_subscription: PosePrimsSubscription = PosePrimsSubscription(
+            pose_prims_changed_fn=weak_cb(self, "_pose_prims_changed_fn")
         )
 
         self._tcp_selection_cache: dict[
@@ -163,6 +176,12 @@ class GhostTeachingToolBar:
             ):
                 with ui.HStack(spacing=4):
                     if self._motion_group_prim is not None and stream_config is None:
+                        if (
+                            pose_prim_kind(self._motion_group_prim)
+                            is PosePrimKind.MARKER
+                        ):
+                            self._build_robot_picker(self._motion_group_prim)
+                            return
                         ui.Spacer(width=ui.Pixel(10))
                         ui.Label(
                             self._motion_group_prim.GetPath().pathString,
@@ -173,23 +192,12 @@ class GhostTeachingToolBar:
                             style={"color": NOVAColor.TEXT_SECONDARY.color},
                         )
                         ui.Spacer(width=ui.Fraction(1))
-                        ui.Button(
-                            "Open connector",
-                            clicked_fn=push_open_instances_panel,
-                            width=ui.Pixel(110),
-                            height=ui.Fraction(1),
-                            style={
-                                "margin": 0,
-                                "background_color": NOVAColor.PRIMARY_MAIN.color,
-                                "color": NOVAColor.PRIMARY_CONTRAST_TEXT.color,
-                                ":hovered": {
-                                    "background_color": NOVAColor.PRIMARY_LIGHT.color,
-                                },
-                            },
-                        )
+                        self._build_open_connector_button()
                         return
                     if stream_config is None:
-                        ui.Label("Select a ghost object from the scene", height=30)
+                        ui.Label(
+                            "Select a pose or ghost object in the scene", height=30
+                        )
                         return
 
                     ui.Spacer(width=ui.Pixel(10))
@@ -210,44 +218,32 @@ class GhostTeachingToolBar:
                             style={"color": NOVAColor.TEXT_SECONDARY.color},
                         )
                         ui.Spacer(width=ui.Fraction(1))
-                        ui.Button(
-                            "Open connector",
-                            clicked_fn=push_open_instances_panel,
-                            width=ui.Pixel(110),
-                            height=ui.Fraction(1),
-                            style={
-                                "margin": 0,
-                                "background_color": NOVAColor.PRIMARY_MAIN.color,
-                                "color": NOVAColor.PRIMARY_CONTRAST_TEXT.color,
-                                ":hovered": {
-                                    "background_color": NOVAColor.PRIMARY_LIGHT.color,
-                                },
-                            },
-                        )
+                        self._build_open_connector_button()
                         return
 
                     ui.Spacer(width=ui.Fraction(1))
 
                     with ui.HStack(width=ui.Pixel(200)):
-                        selected_ghost = (
-                            self._selected_ghost_object
-                            or GhostObjectUtils.get_selected_ghost_object_from_scene(
-                                self._ghost_objects
-                            )
+                        # The stage selection is what Move to targets; a pick
+                        # made in the dropdown only stands in while nothing
+                        # is selected.
+                        selected_pose = (
+                            selected_pose_prim_from(self._pose_prims)
+                            or self._selected_pose_prim
                         )
-                        ghost_prim_path = (
-                            selected_ghost.prim_path if selected_ghost else None
+                        selected_pose_path = (
+                            selected_pose.prim_path if selected_pose else None
                         )
                         cached_tcp = (
-                            self._tcp_selection_cache.get(ghost_prim_path)
-                            if ghost_prim_path
+                            self._tcp_selection_cache.get(selected_pose_path)
+                            if selected_pose_path
                             else None
                         )
 
                         def cache_tcp_selection(
                             tcp_name: str,
                             obj: GhostTeachingToolBar = weakref.proxy(self),
-                            path: str | None = ghost_prim_path,
+                            path: str | None = selected_pose_path,
                         ) -> None:
                             if path is not None:
                                 obj._tcp_selection_cache[path] = tcp_name
@@ -257,6 +253,14 @@ class GhostTeachingToolBar:
                             if isinstance(ghost_overlay, overlay.GhostTeachingOverlay):
                                 run_coroutine(ghost_overlay.update_tcp_offset(tcp_name))
 
+                        def remember_tcp_pick(
+                            tcp_name: str,
+                            obj: GhostTeachingToolBar = weakref.proxy(self),
+                            path: str | None = selected_pose_path,
+                        ) -> None:
+                            if path is not None:
+                                obj._remember_tcp_pick(path, tcp_name)
+
                         if cached_tcp is not None:
                             self._tcp_selector = TcpSelector(
                                 api_configuration=stream_config.get_api_configuration(),
@@ -265,17 +269,18 @@ class GhostTeachingToolBar:
                                 motion_group=stream_config.motion_group,
                                 selected_tcp=cached_tcp,
                                 tcp_changed_fn=cache_tcp_selection,
+                                tcp_picked_fn=remember_tcp_pick,
                             )
                         else:
-                            ghost_stage = omni.usd.get_context().get_stage()
-                            ghost_prim = (
-                                ghost_stage.GetPrimAtPath(ghost_prim_path)
-                                if ghost_prim_path
+                            stage = omni.usd.get_context().get_stage()
+                            selected_prim = (
+                                stage.GetPrimAtPath(selected_pose_path)
+                                if selected_pose_path
                                 else None
                             )
                             matcher = (
-                                make_ghost_tcp_matcher(ghost_prim)
-                                if ghost_prim and ghost_prim.IsValid()
+                                make_tcp_matcher(selected_prim)
+                                if selected_prim and selected_prim.IsValid()
                                 else None
                             )
                             self._tcp_selector = TcpSelector(
@@ -286,39 +291,34 @@ class GhostTeachingToolBar:
                                 tcp_matcher=matcher,
                                 fallback_tcp="flange",
                                 tcp_changed_fn=cache_tcp_selection,
+                                tcp_picked_fn=remember_tcp_pick,
                             )
 
-                    # Refresh ghost objects in case it moved
+                    # Refresh the pose prims in case one moved
 
-                    if len(self._ghost_objects) > 0:
+                    if len(self._pose_prims) > 0:
 
-                        def ghost_object_changed_fn(
-                            ghost_object: GhostObject,
+                        def pose_prim_changed_fn(
+                            pose_prim: PosePrim,
                             obj: GhostTeachingToolBar = weakref.proxy(self),
                         ) -> None:
-                            obj._assign_ghost_object(ghost_object)
+                            obj._assign_pose_prim(pose_prim)
 
                         with ui.VStack(width=ui.Pixel(300)):
-                            self._ghost_object_selector = GhostObjectSelector(
-                                list(self._ghost_objects.values()),
-                                GhostObjectUtils.get_selected_ghost_object_from_scene(
-                                    self._ghost_objects
-                                ),
-                                ghost_object_changed_fn=ghost_object_changed_fn,
+                            self._pose_prim_selector = PosePrimSelector(
+                                list(self._pose_prims.values()),
+                                selected_pose_prim_from(self._pose_prims),
+                                pose_prim_changed_fn=pose_prim_changed_fn,
                                 can_select_in_scene=self._settings_model.select_ghost_object_in_scene,
                                 can_select_from_scene=True,
                             )
 
                     # Joint config selector
-                    selected_ghost = (
-                        GhostObjectUtils.get_selected_ghost_object_from_scene(
-                            self._ghost_objects
-                        )
-                    )
-                    if selected_ghost:
+                    selected_pose = selected_pose_prim_from(self._pose_prims)
+                    if selected_pose:
                         stage = omni.usd.get_context().get_stage()
-                        ghost_prim = stage.GetPrimAtPath(selected_ghost.prim_path)
-                        if ghost_prim and ghost_prim.IsValid():
+                        selected_prim = stage.GetPrimAtPath(selected_pose.prim_path)
+                        if selected_prim and selected_prim.IsValid():
                             ghost_overlay = overlay.get_overlay_registry().get_overlay(
                                 overlay.GHOST_TEACHING_OVERLAY_NAME
                             )
@@ -330,7 +330,7 @@ class GhostTeachingToolBar:
                                 in ("joint_p2p", "cartesian_p2p"),
                             ):
                                 self._joint_config_selector = JointConfigSelector(
-                                    ghost_object_prim=ghost_prim,
+                                    ghost_object_prim=selected_prim,
                                     initial_joint_configs=[],
                                     initial_joint_limits=[],
                                 )
@@ -409,6 +409,77 @@ class GhostTeachingToolBar:
                         },
                     )
 
+    @staticmethod
+    def _build_open_connector_button() -> None:
+        ui.Button(
+            "Open connector",
+            clicked_fn=push_open_instances_panel,
+            width=ui.Pixel(110),
+            height=ui.Fraction(1),
+            style=_PRIMARY_BUTTON_STYLE,
+        )
+
+    def _build_robot_picker(self, marker_prim: Usd.Prim) -> None:
+        """A pose marker without a robot: let the user link one, remembered on the prim."""
+        motion_group_paths = get_scene_motion_group_prim_paths(
+            include_prims_without_api=False
+        )
+        ui.Spacer(width=ui.Pixel(10))
+        ui.Label(
+            f"Robot for {marker_prim.GetName()}:",
+            width=0,
+            style={"color": NOVAColor.TEXT_SECONDARY.color},
+        )
+        if not motion_group_paths:
+            ui.Label(
+                "No configured robot in the scene",
+                style={"color": NOVAColor.TEXT_SECONDARY.color},
+            )
+            ui.Spacer(width=ui.Fraction(1))
+            self._build_open_connector_button()
+            return
+        combo = ui.ComboBox(0, *motion_group_paths, width=ui.Pixel(300))
+        ui.Button(
+            "Assign",
+            width=ui.Pixel(80),
+            height=ui.Fraction(1),
+            clicked_fn=lambda obj=weakref.proxy(self), pose_path=marker_prim.GetPath().pathString, paths=motion_group_paths, model=combo.model: (
+                obj.assign_robot_to_pose(
+                    pose_path, paths[model.get_item_value_model().as_int]
+                )
+            ),
+            style=_PRIMARY_BUTTON_STYLE,
+        )
+        ui.Spacer(width=ui.Fraction(1))
+
+    def assign_robot_to_pose(self, pose_path: str, motion_group_path: str) -> None:
+        stage = omni.usd.get_context().get_stage()
+        prim = stage.GetPrimAtPath(pose_path) if stage else None
+        if not prim or not prim.IsValid():
+            return
+        set_motion_group_prim_path(prim, motion_group_path)
+        # The overlay loaded for this selection before the pose had a robot
+        # and found nothing to draw; it only reloads on a selection change.
+        ghost_overlay = overlay.get_overlay_registry().get_overlay(
+            overlay.GHOST_TEACHING_OVERLAY_NAME
+        )
+        if isinstance(ghost_overlay, overlay.GhostTeachingOverlay):
+            ghost_overlay.reload_selected_pose()
+        self._select_motion_group_from_stage_selection()
+
+    def _remember_tcp_pick(self, prim_path: str, tcp_name: str) -> None:
+        """Store a TCP picked in the dropdown on a pose prim.
+
+        Only a pick counts. The selector also reports the TCP it fell back to
+        when NOVA stopped listing the chosen one, and writing that would
+        overwrite the taught TCP and, with Follow on, move the robot. A ghost
+        object names its TCP through its relationship and is never written.
+        """
+        stage = omni.usd.get_context().get_stage()
+        prim = stage.GetPrimAtPath(prim_path) if stage else None
+        if pose_prim_kind(prim) is PosePrimKind.MARKER:
+            set_pose_tcp_name(prim, tcp_name)
+
     def _deferred_build_ui(self):
         async def _build_ui_async():
             await omni.kit.app.get_app().next_update_async()
@@ -425,21 +496,19 @@ class GhostTeachingToolBar:
             return
         self._settings_window.show(x, y)
 
-    def _assign_ghost_object(self, ghost_object: GhostObject) -> None:
-        self._selected_ghost_object = ghost_object
+    def _assign_pose_prim(self, pose_prim: PosePrim) -> None:
+        self._selected_pose_prim = pose_prim
         stage: Usd.Stage = omni.usd.get_context().get_stage()
 
         # If following is active, we'll restart it with the new target after UI rebuild
         was_following = self._follow_button_model.as_bool
 
-        self._assign_motion_group_prim(
-            stage.GetPrimAtPath(ghost_object.robot_prim_path)
-        )
+        self._assign_motion_group_prim(stage.GetPrimAtPath(pose_prim.robot_prim_path))
         self._deferred_build_ui()
 
         # Log the target change if following
         if was_following:
-            carb.log_info(f"Follow mode: switching target to {ghost_object.prim_path}")
+            carb.log_info(f"Follow mode: switching target to {pose_prim.prim_path}")
 
     def _toggle_follow(self):
         """Toggle follow button state."""
@@ -485,24 +554,22 @@ class GhostTeachingToolBar:
             self._stop_follow_service()
 
     def _start_follow_service(self):
-        """Start the follow service for the selected ghost object."""
-        self._selected_ghost_object = (
-            GhostObjectUtils.get_selected_ghost_object_from_scene(self._ghost_objects)
-        )
-        if not self._selected_ghost_object:
-            carb.log_warn("No ghost object selected for follow")
+        """Start the follow service for the selected pose prim."""
+        self._selected_pose_prim = selected_pose_prim_from(self._pose_prims)
+        if not self._selected_pose_prim:
+            carb.log_warn("No pose selected for follow")
             self._follow_button_model.set_value(False)
             return
 
         self._stop_follow_service()
         self._follow_service = GhostTeachingFollowService(
-            prim_path=self._selected_ghost_object.prim_path,
+            prim_path=self._selected_pose_prim.prim_path,
             configure_execution_fn=weak_cb(self, "_get_planning_configuration"),
             delay_seconds=0.1,
         )
         self._follow_service.start()
         carb.log_info(
-            f"Started follow service for {self._selected_ghost_object.prim_path}"
+            f"Started follow service for {self._selected_pose_prim.prim_path}"
         )
 
     def _stop_follow_service(self):
@@ -519,35 +586,33 @@ class GhostTeachingToolBar:
         )
         if motion_group is None:
             nm.post_notification(
-                f"Ghost object robot {self._motion_group_prim} has no motion group configured",
+                f"Robot {self._motion_group_prim} has no motion group configured",
                 duration=5.0,
             )
             return None
 
         motion_stream_configuration = motion_group.motion_stream_configuration
 
-        self._refresh_ghost_objects()
-        selected_ghost_object = GhostObjectUtils.get_selected_ghost_object_from_scene(
-            self._ghost_objects
-        )
-        if selected_ghost_object is None:
-            carb.log_error("No ghost object selected, nothing to move to")
+        self._refresh_pose_prims()
+        selected_pose = selected_pose_prim_from(self._pose_prims)
+        if selected_pose is None:
+            carb.log_error("No pose selected, nothing to move to")
             return None
 
-        self._selected_ghost_object_path = selected_ghost_object.prim_path
-        if self._selected_ghost_object_path not in self._ghost_objects:
+        self._selected_pose_prim_path = selected_pose.prim_path
+        if self._selected_pose_prim_path not in self._pose_prims:
             carb.log_error(
-                f"Selected ghost object {self._selected_ghost_object_path} not found"
+                f"Selected pose prim {self._selected_pose_prim_path} not found"
             )
             return None
-        target_pose = self._ghost_objects[self._selected_ghost_object_path].pose
+        target_pose = self._pose_prims[self._selected_pose_prim_path].pose
 
-        ghost_prim = (
+        selected_prim = (
             omni.usd.get_context()
             .get_stage()
-            .GetPrimAtPath(self._selected_ghost_object_path)
+            .GetPrimAtPath(self._selected_pose_prim_path)
         )
-        preferred = GhostObjectUtils.read_preferred_configuration(ghost_prim)
+        preferred = GhostObjectUtils.read_preferred_configuration(selected_prim)
 
         cmd_type = self.settings.motion_command
 
@@ -703,34 +768,34 @@ class GhostTeachingToolBar:
         )
         return ik_result.joint_configs[0] if ik_result.joint_configs else None
 
-    def _refresh_ghost_objects(self):
+    def _refresh_pose_prims(self):
         if self._motion_group_prim is None:
-            self._ghost_objects = {}
-            self._selected_ghost_object_path = None
+            self._pose_prims = {}
+            self._selected_pose_prim_path = None
             return
 
         motion_group_path = self._motion_group_prim.GetPath().pathString
         reference_prim = get_link_0_from_motion_group_prim(self._motion_group_prim)
         if reference_prim is None:
-            self._ghost_objects = {}
-            self._selected_ghost_object_path = None
+            self._pose_prims = {}
+            self._selected_pose_prim_path = None
             return
 
         reference_prim_path = reference_prim.GetPath().pathString
 
-        self._ghost_objects = {
-            ghost_object.prim_path: ghost_object
-            for ghost_object in GhostObjectUtils.get_ghost_objects(
-                relative_to_prim=reference_prim_path
+        self._pose_prims = {
+            pose_prim.prim_path: pose_prim
+            for pose_prim in list_pose_prims(
+                motion_group_prim_path=motion_group_path,
+                relative_to_prim=reference_prim_path,
             )
-            if ghost_object.robot_prim_path == motion_group_path
         }
         carb.log_verbose(
-            f"Refresh found ghost objects: {list(self._ghost_objects.keys())} {len(self._ghost_objects)}"
+            f"Refresh found pose prims: {list(self._pose_prims.keys())} {len(self._pose_prims)}"
         )
 
-        if self._selected_ghost_object_path not in self._ghost_objects:
-            self._selected_ghost_object_path = None
+        if self._selected_pose_prim_path not in self._pose_prims:
+            self._selected_pose_prim_path = None
 
     def _assign_motion_group_prim(self, motion_group_prim: Usd.Prim) -> None:
         if self._motion_group_prim == motion_group_prim:
@@ -744,7 +809,7 @@ class GhostTeachingToolBar:
         )
         if motion_group is None:
             nm.post_notification(
-                f"Ghost object robot {self._motion_group_prim} has no motion group configured",
+                f"Robot {self._motion_group_prim} has no motion group configured",
                 duration=5.0,
             )
             self._deferred_build_ui()
@@ -756,7 +821,7 @@ class GhostTeachingToolBar:
                 motion_group.motion_stream_configuration,
             )
 
-        self._refresh_ghost_objects()
+        self._refresh_pose_prims()
         self._deferred_build_ui()
 
         if self._connectivity_check_task and not self._connectivity_check_task.done():
@@ -765,8 +830,8 @@ class GhostTeachingToolBar:
             self._check_motion_group_connectivity()
         )
 
-    def _ghost_object_changed_fn(self):
-        self._refresh_ghost_objects()
+    def _pose_prims_changed_fn(self):
+        self._refresh_pose_prims()
         self._deferred_build_ui()
 
     async def _check_motion_group_connectivity(self):
@@ -792,12 +857,10 @@ class GhostTeachingToolBar:
             return
 
         # Disconnecting removes the MotionGroupAPI, so match on prim_path instead
-        # of the (possibly gone) config. _motion_group_prim may be the ghost prim
-        # when unconfigured, so resolve its linked motion group in that case.
-        if GhostObjectUtils.is_ghost_object(self._motion_group_prim):
-            linked_prim = GhostObjectUtils.get_linked_motion_group_to_ghost_object_prim(
-                self._motion_group_prim
-            )
+        # of the (possibly gone) config. _motion_group_prim may be the pose prim
+        # when unconfigured, so resolve its motion group in that case.
+        if is_pose_prim(self._motion_group_prim):
+            linked_prim = resolve_motion_group_prim(self._motion_group_prim)
             tracked_prim_path = (
                 linked_prim.GetPath().pathString if linked_prim else None
             )
@@ -843,18 +906,17 @@ class GhostTeachingToolBar:
         if len(selected_prim_paths) > 1 or len(selected_prim_paths) == 0:
             return
         selected_prim = stage.GetPrimAtPath(selected_prim_paths[0])
-        if not GhostObjectUtils.is_ghost_object(selected_prim):
+        if not is_pose_prim(selected_prim):
             if not self.settings.stay_open:
                 self.hide()
             return
 
         # Get motion group to determine reference frame
-        motion_group_prim = (
-            GhostObjectUtils.get_linked_motion_group_to_ghost_object_prim(selected_prim)
-        )
+        motion_group_prim = resolve_motion_group_prim(selected_prim)
         if not motion_group_prim:
-            # Ghost prim exists but its linked motion group could not be resolved —
-            # show "Robot not configured" in the toolbar
+            # The pose names no robot yet: the toolbar shows "Robot not
+            # configured" for a ghost object and a robot picker for a pose prim.
+            self._selected_pose_prim = None
             self._motion_group_prim = selected_prim
             self._motion_group_reachable = None
             self._deferred_build_ui()
@@ -869,12 +931,13 @@ class GhostTeachingToolBar:
             reference_prim.GetPath().pathString if reference_prim else None
         )
 
-        ghost_object = GhostObjectUtils.get_ghost_object_from_prim(
-            selected_prim, reference_prim_path
-        )
+        pose_prim = read_pose_prim(selected_prim, reference_prim_path)
+        # The stage selection is the target from here on; a pick made in the
+        # dropdown earlier must not outlive it.
+        self._selected_pose_prim = pose_prim
 
-        if not ghost_object:
-            # motion group prim found but ghost could not be resolved
+        if not pose_prim:
+            # motion group prim found but the pose could not be read
             self._motion_group_prim = motion_group_prim
             self._motion_group_reachable = None
             self._deferred_build_ui()
@@ -890,27 +953,25 @@ class GhostTeachingToolBar:
         if (
             self._motion_group_prim
             and self._motion_group_prim.GetPath().pathString
-            == ghost_object.robot_prim_path
+            == pose_prim.robot_prim_path
             and current_config is not None
         ):
             return
 
-        self._assign_motion_group_prim(
-            stage.GetPrimAtPath(ghost_object.robot_prim_path)
-        )
+        self._assign_motion_group_prim(stage.GetPrimAtPath(pose_prim.robot_prim_path))
 
         if not self.visible and self.settings.open_with_ghost_object:
             self.show()
 
     def _reset_selection(self):
-        self._selected_ghost_object_path = None
-        self._ghost_objects = {}
+        self._selected_pose_prim_path = None
+        self._pose_prims = {}
         self._motion_group_prim = None
 
     def show(self):
         if self._tool_bar is None:
             self._tool_bar = ui.ToolBar("Ghost Teaching Actions")
-            self._refresh_ghost_objects()
+            self._refresh_pose_prims()
             self._build_ui()
             run_coroutine(self.dock())
 
@@ -924,7 +985,7 @@ class GhostTeachingToolBar:
                     motion_group_config.motion_stream_configuration,
                 )
         self._tool_bar.visible = True
-        omni.kit.menu.utils.refresh_menu_items(WINDOW_MENU_ROOT)
+        omni.kit.menu.utils.refresh_menu_items(MENU_ROOT)
 
     def hide(self):
         carb.log_verbose(
@@ -948,7 +1009,7 @@ class GhostTeachingToolBar:
             self._tool_bar.frame.clear()
             self._tool_bar.destroy()
             self._tool_bar = None
-        omni.kit.menu.utils.refresh_menu_items(WINDOW_MENU_ROOT)
+        omni.kit.menu.utils.refresh_menu_items(MENU_ROOT)
 
     async def dock(self):
         await omni.kit.app.get_app().next_update_async()
@@ -987,8 +1048,8 @@ class GhostTeachingToolBar:
     ) -> None:
         carb.log_verbose(f"Settings changed: {property_name} from {old} to {new}")
         if "select_ghost_object_in_scene" == property_name:
-            if self._ghost_object_selector:
-                self._ghost_object_selector.can_select_in_scene = (
+            if self._pose_prim_selector:
+                self._pose_prim_selector.can_select_in_scene = (
                     self.settings.select_ghost_object_in_scene
                 )
         if property_name == "motion_command":
@@ -1002,6 +1063,11 @@ class GhostTeachingToolBar:
             save_ghost_teaching_carb_settings(self._settings_model)
         finally:
             self._syncing_carb_settings = False
+
+    @property
+    def target(self) -> PosePrim | None:
+        """The pose prim the TCP row and Move to act on."""
+        return selected_pose_prim_from(self._pose_prims) or self._selected_pose_prim
 
     @property
     def visible(self):
@@ -1028,7 +1094,7 @@ class ToolBarSubscription:
             self.toolbar.destroy()
 
         # Dropping the menu items is not enough we need to explicitly remove them
-        omni.kit.menu.utils.remove_menu_items(self.menu_subscriptions, WINDOW_MENU_ROOT)
+        omni.kit.menu.utils.remove_menu_items(self.menu_subscriptions, MENU_ROOT)
 
 
 def register_ghost_teaching_tool_bar():
@@ -1047,30 +1113,12 @@ def register_ghost_teaching_tool_bar():
         tool_bar_instance = toolbar()
         return tool_bar_instance.visible if tool_bar_instance else False
 
-    ext_id = EXTENSION_ID
-    name = "Ghost Teaching Tool Bar"
-    action_name = "toggle_ghost_teaching_tool_bar"
-    action_unique = f"{ext_id}_{name}_{action_name}"
-    action_registry = omni.kit.actions.core.get_action_registry()
-    action_registry.deregister_action(ext_id, action_unique)
-    action_registry.register_action(
-        ext_id, action_unique, toggle_visibility, display_name=name, tag="MenuItem"
-    )
     return ToolBarSubscription(
         toolbar,
-        omni.kit.menu.utils.add_menu_items(
-            [
-                omni.kit.menu.utils.MenuItemDescription(
-                    name=EXTENSION_WINDOW_MENU_ROOT,
-                    sub_menu=[
-                        omni.kit.menu.utils.MenuItemDescription(
-                            name=name,
-                            onclick_action=(ext_id, action_unique),
-                            ticked_fn=_is_visible,
-                        )
-                    ],
-                )
-            ],
-            WINDOW_MENU_ROOT,
+        add_toggle_menu_item(
+            "Ghost Teaching Tool Bar",
+            "toggle_ghost_teaching_tool_bar",
+            toggle_visibility,
+            _is_visible,
         ),
     )

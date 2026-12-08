@@ -192,7 +192,9 @@ class TestStaleResultsAreDropped(omni.kit.test.AsyncTestCase):
             await release.wait()
             return wb_v2_models.Payload(name=name, payload=1.0)
 
-        instance = SimpleNamespace(display_name="test", host="test")
+        instance = SimpleNamespace(
+            display_name="test", host="test", is_secure_connection=False
+        )
         with (
             patch.object(
                 InstancePicker,

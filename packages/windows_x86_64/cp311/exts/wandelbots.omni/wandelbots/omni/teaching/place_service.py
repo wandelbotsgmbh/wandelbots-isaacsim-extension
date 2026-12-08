@@ -154,7 +154,7 @@ async def place_motion_group_at_joints(
 
     try:
         async with get_api_client_from_config(
-            stream_config.get_api_configuration()
+            await stream_config.get_api_configuration_async()
         ) as api_client:
             if not await _is_virtual_controller(
                 api_client, stream_config.cell, stream_config.controller

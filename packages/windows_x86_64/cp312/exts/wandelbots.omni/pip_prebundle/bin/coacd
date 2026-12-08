@@ -1,4 +1,4 @@
-#!C:\ci\1\omniservice\_build\target-deps\python\python.exe
+#!C:\a\_work\isaacsim-nova-extension\isaacsim-nova-extension\_build\target-deps\python\python.exe
 
 try:
     import trimesh

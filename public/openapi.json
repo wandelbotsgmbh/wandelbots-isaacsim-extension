@@ -3,7 +3,7 @@
     "info": {
         "title": "Wandelbots NOVA - Isaac Sim Extension API",
         "description": "This extension enables seamless connection between NVIDIA Isaac Sim\u2122 and Wandelbots NOVA. Wandelbots NOVA simplifies the programming of industrial robots and cobots from multiple brands, allowing users to easily configure various robot models and teach them through an intuitive interface or by leveraging their preferred programming languages via APIs. Start programming your favorite robot brands like ABB, FANUC, KUKA, Staeubli, Techman, Universal Robots and Yaskawa in an Omniverse simulation scene, benefitting from its realistic behaviour.\n\nThe API provides comprehensive capabilities including:\n- **Stage Management**: Load, save, and manipulate USD stages\n- **Prims & Scene Graph**: Create and modify scene primitives and hierarchies\n- **Cameras**: Configure virtual cameras and viewports for visualization\n- **Motion Groups**: Define and control robot motion groups and kinematics\n- **Teaching & Trajectory**: Record, playback, and execute robot trajectories\n- **Collision Detection**: Manage collision worlds and colliders for safe path planning\n- **Nucleus Integration**: Access Omniverse Nucleus storage and collaboration features\n- **UI Control**: Interact with the Isaac Sim user interface programmatically",
-        "version": "2.76.7"
+        "version": "2.91.2"
     },
     "paths": {
         "/stage/scene": {
@@ -320,6 +320,23 @@
                             "title": "Rotation Type"
                         },
                         "description": "pose in either quaternions or cartesian vectors"
+                    },
+                    {
+                        "name": "camera_axes",
+                        "in": "query",
+                        "required": false,
+                        "schema": {
+                            "enum": [
+                                "isaac",
+                                "usd",
+                                "opencv"
+                            ],
+                            "type": "string",
+                            "description": "Axes of a camera prim's orientation. 'isaac': +X forward, +Z up, as Isaac Sim's Camera reports it. 'usd': -Z forward, +Y up, the camera prim's own transform. 'opencv': +Z forward, +Y down, +X right. Has no effect on a prim that is no camera.",
+                            "default": "isaac",
+                            "title": "Camera Axes"
+                        },
+                        "description": "Axes of a camera prim's orientation. 'isaac': +X forward, +Z up, as Isaac Sim's Camera reports it. 'usd': -Z forward, +Y up, the camera prim's own transform. 'opencv': +Z forward, +Y down, +X right. Has no effect on a prim that is no camera."
                     },
                     {
                         "name": "prim_path",
@@ -1163,6 +1180,85 @@
                 }
             }
         },
+        "/periphery/cameras/intrinsics": {
+            "get": {
+                "tags": [
+                    "Periphery (Camera)"
+                ],
+                "summary": "Get Camera Intrinsics",
+                "description": "Returns the intrinsics and lens distortion a capture at this resolution is\nrendered with, read from the camera prim without rendering.",
+                "operationId": "get_camera_intrinsics",
+                "parameters": [
+                    {
+                        "name": "camera_prim_path",
+                        "in": "query",
+                        "required": false,
+                        "schema": {
+                            "anyOf": [
+                                {
+                                    "type": "string"
+                                },
+                                {
+                                    "type": "null"
+                                }
+                            ],
+                            "description": "Path of camera prim. Leave it out to capture through the active viewport camera.",
+                            "title": "Camera Prim Path"
+                        },
+                        "description": "Path of camera prim. Leave it out to capture through the active viewport camera."
+                    },
+                    {
+                        "name": "width",
+                        "in": "query",
+                        "required": false,
+                        "schema": {
+                            "type": "integer",
+                            "description": "Image width in px, 1 to 8192",
+                            "default": 640,
+                            "title": "Width"
+                        },
+                        "description": "Image width in px, 1 to 8192"
+                    },
+                    {
+                        "name": "height",
+                        "in": "query",
+                        "required": false,
+                        "schema": {
+                            "type": "integer",
+                            "description": "Image height in px, 1 to 8192",
+                            "default": 480,
+                            "title": "Height"
+                        },
+                        "description": "Image height in px, 1 to 8192"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Intrinsics of the camera at the given resolution",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/CameraIntrinsicsResult"
+                                }
+                            }
+                        }
+                    },
+                    "404": {
+                        "description": "Camera not configured"
+                    },
+                    "422": {
+                        "description": "Validation Error",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/HTTPValidationError"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
         "/periphery/cameras/capture/color": {
             "get": {
                 "tags": [
@@ -1212,11 +1308,11 @@
                         "required": false,
                         "schema": {
                             "type": "integer",
-                            "description": "Image width in px",
+                            "description": "Image width in px, 1 to 8192",
                             "default": 640,
                             "title": "Width"
                         },
-                        "description": "Image width in px"
+                        "description": "Image width in px, 1 to 8192"
                     },
                     {
                         "name": "height",
@@ -1224,11 +1320,11 @@
                         "required": false,
                         "schema": {
                             "type": "integer",
-                            "description": "Image height in px",
+                            "description": "Image height in px, 1 to 8192",
                             "default": 480,
                             "title": "Height"
                         },
-                        "description": "Image height in px"
+                        "description": "Image height in px, 1 to 8192"
                     }
                 ],
                 "responses": {
@@ -1236,7 +1332,13 @@
                         "description": "Successfully fetched color image from camera",
                         "headers": {
                             "X-Camera-Intrinsics": {
-                                "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, as a JSON array, computed for the requested capture resolution.",
+                                "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, computed for the requested capture resolution. Pixel (u, v) covers [u, u + 1) x [v, v + 1), so the centre of the top left pixel is at (0.5, 0.5); tools that put it at (0, 0), such as OpenCV, need cx - 0.5 and cy - 0.5. For a camera with an OpenCV lens model, K is that model's, scaled to the capture width, and the image is distorted as `camera_distortion` describes. Sent as a JSON array.",
+                                "schema": {
+                                    "type": "string"
+                                }
+                            },
+                            "X-Camera-Distortion": {
+                                "description": "Lens distortion the image is rendered with. `model` is the camera's `omni:lensdistortion:model`, or 'none' for a camera without a lens distortion schema. 'opencvPinhole' carries OpenCV's coefficients [k1, k2, p1, p2, k3, k4, k5, k6, s1, s2, s3, s4], 'opencvFisheye' those of cv2.fisheye [k1, k2, k3, k4]; both apply to normalized image coordinates and do not change with the resolution. Any other model comes with no coefficients, and K is then computed from the camera's aperture and does not describe the image. Sent as a JSON object {\"model\": ..., \"coefficients\": [...]}.",
                                 "schema": {
                                     "type": "string"
                                 }
@@ -1258,17 +1360,41 @@
                         }
                     },
                     "404": {
-                        "description": "Camera not configured"
-                    },
-                    "500": {
-                        "description": "Could not fetch color image"
-                    },
-                    "422": {
-                        "description": "Validation Error",
+                        "description": "camera_not_found",
                         "content": {
                             "application/json": {
                                 "schema": {
-                                    "$ref": "#/components/schemas/HTTPValidationError"
+                                    "$ref": "#/components/schemas/CaptureErrorBody"
+                                }
+                            }
+                        }
+                    },
+                    "422": {
+                        "description": "invalid_request, invalid_resolution or no_labeled_objects",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/CaptureErrorBody"
+                                }
+                            }
+                        }
+                    },
+                    "500": {
+                        "description": "capture_failed",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/CaptureErrorBody"
+                                }
+                            }
+                        }
+                    },
+                    "503": {
+                        "description": "capture_busy or capture_timeout; retry after Retry-After seconds",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/CaptureErrorBody"
                                 }
                             }
                         }
@@ -1276,30 +1402,67 @@
                 }
             }
         },
-        "/periphery/cameras/capture/normals": {
+        "/periphery/cameras/capture": {
             "get": {
                 "tags": [
                     "Periphery (Camera)"
                 ],
-                "summary": "Capture Normals Image",
-                "description": "Retrieves surface normal data from the camera's captured image.\n\n- Pixels without geometry carry no normal and are returned as 0.0 in the\n  json format, since JSON cannot represent the non-finite value the\n  annotator puts there.",
-                "operationId": "capture_normals_image",
+                "summary": "Capture Outputs",
+                "description": "Captures several outputs of one camera from the same rendered frame.\n\n- Returns a NumPy .npz archive with one array per requested output:\n  `color` as (height, width, 3) RGB uint8, `depth` as (height, width)\n  float32 range in `unit`, `normals` as (height, width, 3) float32. Depth\n  and normals are the same arrays as their capture with result_type=npy.\n- All outputs come from one render, so they belong to the same frame and\n  the start-up of a capture is paid once instead of once per output.\n- The intrinsics come in X-Camera-Intrinsics, and with depth the unit in\n  X-Depth-Unit.",
+                "operationId": "capture_outputs",
                 "parameters": [
                     {
-                        "name": "result_type",
+                        "name": "outputs",
                         "in": "query",
                         "required": true,
                         "schema": {
+                            "type": "array",
+                            "items": {
+                                "enum": [
+                                    "color",
+                                    "depth",
+                                    "normals"
+                                ],
+                                "type": "string"
+                            },
+                            "description": "Outputs to capture, repeated per output: outputs=color&outputs=depth&outputs=normals.",
+                            "title": "Outputs"
+                        },
+                        "description": "Outputs to capture, repeated per output: outputs=color&outputs=depth&outputs=normals."
+                    },
+                    {
+                        "name": "unit",
+                        "in": "query",
+                        "required": false,
+                        "schema": {
                             "enum": [
-                                "json",
-                                "rgb_png",
-                                "jpeg"
+                                "mm",
+                                "m"
                             ],
                             "type": "string",
-                            "description": "Format which will be used to represent the captured data. 'json' carries the measurements; 'rgb_png' and 'jpeg' are renderings to look at, and jpeg is lossy.",
-                            "title": "Result Type"
+                            "description": "Length unit for the returned depth values.",
+                            "default": "mm",
+                            "title": "Unit"
                         },
-                        "description": "Format which will be used to represent the captured data. 'json' carries the measurements; 'rgb_png' and 'jpeg' are renderings to look at, and jpeg is lossy."
+                        "description": "Length unit for the returned depth values."
+                    },
+                    {
+                        "name": "normals_frame",
+                        "in": "query",
+                        "required": false,
+                        "schema": {
+                            "enum": [
+                                "world",
+                                "isaac",
+                                "usd",
+                                "opencv"
+                            ],
+                            "type": "string",
+                            "description": "Frame the normals are expressed in. 'world' is the stage's world frame. 'isaac', 'usd' and 'opencv' are the camera's frame with those axes: isaac +X forward and +Z up, usd -Z forward and +Y up, opencv +Z forward, +Y down and +X right.",
+                            "default": "world",
+                            "title": "Normals Frame"
+                        },
+                        "description": "Frame the normals are expressed in. 'world' is the stage's world frame. 'isaac', 'usd' and 'opencv' are the camera's frame with those axes: isaac +X forward and +Z up, usd -Z forward and +Y up, opencv +Z forward, +Y down and +X right."
                     },
                     {
                         "name": "camera_prim_path",
@@ -1325,11 +1488,11 @@
                         "required": false,
                         "schema": {
                             "type": "integer",
-                            "description": "Image width in px",
+                            "description": "Image width in px, 1 to 8192",
                             "default": 640,
                             "title": "Width"
                         },
-                        "description": "Image width in px"
+                        "description": "Image width in px, 1 to 8192"
                     },
                     {
                         "name": "height",
@@ -1337,11 +1500,173 @@
                         "required": false,
                         "schema": {
                             "type": "integer",
-                            "description": "Image height in px",
+                            "description": "Image height in px, 1 to 8192",
                             "default": 480,
                             "title": "Height"
                         },
-                        "description": "Image height in px"
+                        "description": "Image height in px, 1 to 8192"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Successfully captured the requested outputs",
+                        "headers": {
+                            "X-Camera-Intrinsics": {
+                                "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, computed for the requested capture resolution. Pixel (u, v) covers [u, u + 1) x [v, v + 1), so the centre of the top left pixel is at (0.5, 0.5); tools that put it at (0, 0), such as OpenCV, need cx - 0.5 and cy - 0.5. For a camera with an OpenCV lens model, K is that model's, scaled to the capture width, and the image is distorted as `camera_distortion` describes. Sent as a JSON array.",
+                                "schema": {
+                                    "type": "string"
+                                }
+                            },
+                            "X-Camera-Distortion": {
+                                "description": "Lens distortion the image is rendered with. `model` is the camera's `omni:lensdistortion:model`, or 'none' for a camera without a lens distortion schema. 'opencvPinhole' carries OpenCV's coefficients [k1, k2, p1, p2, k3, k4, k5, k6, s1, s2, s3, s4], 'opencvFisheye' those of cv2.fisheye [k1, k2, k3, k4]; both apply to normalized image coordinates and do not change with the resolution. Any other model comes with no coefficients, and K is then computed from the camera's aperture and does not describe the image. Sent as a JSON object {\"model\": ..., \"coefficients\": [...]}.",
+                                "schema": {
+                                    "type": "string"
+                                }
+                            },
+                            "X-Depth-Unit": {
+                                "description": "Length unit of the depth values. Sent with the npy format.",
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
+                        "content": {
+                            "application/x-npz": {
+                                "schema": {
+                                    "type": "string",
+                                    "format": "binary"
+                                }
+                            }
+                        }
+                    },
+                    "404": {
+                        "description": "camera_not_found",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/CaptureErrorBody"
+                                }
+                            }
+                        }
+                    },
+                    "422": {
+                        "description": "invalid_request, invalid_resolution or no_labeled_objects",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/CaptureErrorBody"
+                                }
+                            }
+                        }
+                    },
+                    "500": {
+                        "description": "capture_failed",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/CaptureErrorBody"
+                                }
+                            }
+                        }
+                    },
+                    "503": {
+                        "description": "capture_busy or capture_timeout; retry after Retry-After seconds",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/CaptureErrorBody"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "/periphery/cameras/capture/normals": {
+            "get": {
+                "tags": [
+                    "Periphery (Camera)"
+                ],
+                "summary": "Capture Normals Image",
+                "description": "Retrieves surface normal data from the camera's captured image.\n\n- Pixels without geometry carry no normal and are returned as 0.0, since\n  JSON cannot represent the non-finite value the annotator puts there.\n- The npy format is an array of shape (height, width, 3) with x, y, z per\n  pixel. The json format also carries the annotator's fourth component.",
+                "operationId": "capture_normals_image",
+                "parameters": [
+                    {
+                        "name": "result_type",
+                        "in": "query",
+                        "required": true,
+                        "schema": {
+                            "enum": [
+                                "json",
+                                "npy",
+                                "rgb_png",
+                                "jpeg"
+                            ],
+                            "type": "string",
+                            "description": "Format which will be used to represent the captured data. 'json' carries the measurements; 'npy' carries the same measurements as a NumPy .npy file of little-endian float32; 'rgb_png' and 'jpeg' are renderings to look at, and jpeg is lossy.",
+                            "title": "Result Type"
+                        },
+                        "description": "Format which will be used to represent the captured data. 'json' carries the measurements; 'npy' carries the same measurements as a NumPy .npy file of little-endian float32; 'rgb_png' and 'jpeg' are renderings to look at, and jpeg is lossy."
+                    },
+                    {
+                        "name": "frame",
+                        "in": "query",
+                        "required": false,
+                        "schema": {
+                            "enum": [
+                                "world",
+                                "isaac",
+                                "usd",
+                                "opencv"
+                            ],
+                            "type": "string",
+                            "description": "Frame the normals are expressed in. 'world' is the stage's world frame. 'isaac', 'usd' and 'opencv' are the camera's frame with those axes: isaac +X forward and +Z up, usd -Z forward and +Y up, opencv +Z forward, +Y down and +X right. Applies to json and npy; rgb_png and jpeg show the world frame.",
+                            "default": "world",
+                            "title": "Frame"
+                        },
+                        "description": "Frame the normals are expressed in. 'world' is the stage's world frame. 'isaac', 'usd' and 'opencv' are the camera's frame with those axes: isaac +X forward and +Z up, usd -Z forward and +Y up, opencv +Z forward, +Y down and +X right. Applies to json and npy; rgb_png and jpeg show the world frame."
+                    },
+                    {
+                        "name": "camera_prim_path",
+                        "in": "query",
+                        "required": false,
+                        "schema": {
+                            "anyOf": [
+                                {
+                                    "type": "string"
+                                },
+                                {
+                                    "type": "null"
+                                }
+                            ],
+                            "description": "Path of camera prim. Leave it out to capture through the active viewport camera.",
+                            "title": "Camera Prim Path"
+                        },
+                        "description": "Path of camera prim. Leave it out to capture through the active viewport camera."
+                    },
+                    {
+                        "name": "width",
+                        "in": "query",
+                        "required": false,
+                        "schema": {
+                            "type": "integer",
+                            "description": "Image width in px, 1 to 8192",
+                            "default": 640,
+                            "title": "Width"
+                        },
+                        "description": "Image width in px, 1 to 8192"
+                    },
+                    {
+                        "name": "height",
+                        "in": "query",
+                        "required": false,
+                        "schema": {
+                            "type": "integer",
+                            "description": "Image height in px, 1 to 8192",
+                            "default": 480,
+                            "title": "Height"
+                        },
+                        "description": "Image height in px, 1 to 8192"
                     }
                 ],
                 "responses": {
@@ -1351,6 +1676,12 @@
                             "application/json": {
                                 "schema": {
                                     "$ref": "#/components/schemas/NormalsCaptureResult"
+                                }
+                            },
+                            "application/x-npy": {
+                                "schema": {
+                                    "type": "string",
+                                    "format": "binary"
                                 }
                             },
                             "image/png": {
@@ -1368,7 +1699,13 @@
                         },
                         "headers": {
                             "X-Camera-Intrinsics": {
-                                "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, as a JSON array, computed for the requested capture resolution.",
+                                "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, computed for the requested capture resolution. Pixel (u, v) covers [u, u + 1) x [v, v + 1), so the centre of the top left pixel is at (0.5, 0.5); tools that put it at (0, 0), such as OpenCV, need cx - 0.5 and cy - 0.5. For a camera with an OpenCV lens model, K is that model's, scaled to the capture width, and the image is distorted as `camera_distortion` describes. Sent as a JSON array.",
+                                "schema": {
+                                    "type": "string"
+                                }
+                            },
+                            "X-Camera-Distortion": {
+                                "description": "Lens distortion the image is rendered with. `model` is the camera's `omni:lensdistortion:model`, or 'none' for a camera without a lens distortion schema. 'opencvPinhole' carries OpenCV's coefficients [k1, k2, p1, p2, k3, k4, k5, k6, s1, s2, s3, s4], 'opencvFisheye' those of cv2.fisheye [k1, k2, k3, k4]; both apply to normalized image coordinates and do not change with the resolution. Any other model comes with no coefficients, and K is then computed from the camera's aperture and does not describe the image. Sent as a JSON object {\"model\": ..., \"coefficients\": [...]}.",
                                 "schema": {
                                     "type": "string"
                                 }
@@ -1376,17 +1713,41 @@
                         }
                     },
                     "404": {
-                        "description": "Camera not configured"
-                    },
-                    "500": {
-                        "description": "Could not fetch normals"
-                    },
-                    "422": {
-                        "description": "Validation Error",
+                        "description": "camera_not_found",
                         "content": {
                             "application/json": {
                                 "schema": {
-                                    "$ref": "#/components/schemas/HTTPValidationError"
+                                    "$ref": "#/components/schemas/CaptureErrorBody"
+                                }
+                            }
+                        }
+                    },
+                    "422": {
+                        "description": "invalid_request, invalid_resolution or no_labeled_objects",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/CaptureErrorBody"
+                                }
+                            }
+                        }
+                    },
+                    "500": {
+                        "description": "capture_failed",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/CaptureErrorBody"
+                                }
+                            }
+                        }
+                    },
+                    "503": {
+                        "description": "capture_busy or capture_timeout; retry after Retry-After seconds",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/CaptureErrorBody"
                                 }
                             }
                         }
@@ -1400,7 +1761,7 @@
                     "Periphery (Camera)"
                 ],
                 "summary": "Capture Depth Image",
-                "description": "Retrieves depth (distance) data from the captured image.\n\n- In the json format, returns the per-pixel Euclidean range in the\n  requested `unit` (pixels without geometry are returned as 0.0), the unit\n  it is expressed in, and the camera intrinsics in pixels for the requested\n  resolution, so callers can convert the range to planar depth themselves.\n- In the rgb_png format, returns a colorized visualization instead; a PNG\n  carries neither intrinsics nor a unit.",
+                "description": "Retrieves depth (distance) data from the captured image.\n\n- In the json format, returns the per-pixel Euclidean range in the\n  requested `unit` (pixels without geometry are returned as 0.0), the unit\n  it is expressed in, and the camera intrinsics in pixels for the requested\n  resolution, so callers can convert the range to planar depth themselves.\n- In the npy format, returns the same range as an array of shape\n  (height, width). The unit comes in the X-Depth-Unit header and the\n  intrinsics in X-Camera-Intrinsics.\n- In the rgb_png format, returns a colorized visualization instead; a PNG\n  carries neither intrinsics nor a unit.",
                 "operationId": "capture_depth_image",
                 "parameters": [
                     {
@@ -1410,14 +1771,15 @@
                         "schema": {
                             "enum": [
                                 "json",
+                                "npy",
                                 "rgb_png",
                                 "jpeg"
                             ],
                             "type": "string",
-                            "description": "Format which will be used to represent the captured data. 'json' carries the measurements; 'rgb_png' and 'jpeg' are renderings to look at, and jpeg is lossy.",
+                            "description": "Format which will be used to represent the captured data. 'json' carries the measurements; 'npy' carries the same measurements as a NumPy .npy file of little-endian float32; 'rgb_png' and 'jpeg' are renderings to look at, and jpeg is lossy.",
                             "title": "Result Type"
                         },
-                        "description": "Format which will be used to represent the captured data. 'json' carries the measurements; 'rgb_png' and 'jpeg' are renderings to look at, and jpeg is lossy."
+                        "description": "Format which will be used to represent the captured data. 'json' carries the measurements; 'npy' carries the same measurements as a NumPy .npy file of little-endian float32; 'rgb_png' and 'jpeg' are renderings to look at, and jpeg is lossy."
                     },
                     {
                         "name": "near",
@@ -1495,11 +1857,11 @@
                         "required": false,
                         "schema": {
                             "type": "integer",
-                            "description": "Image width in px",
+                            "description": "Image width in px, 1 to 8192",
                             "default": 640,
                             "title": "Width"
                         },
-                        "description": "Image width in px"
+                        "description": "Image width in px, 1 to 8192"
                     },
                     {
                         "name": "height",
@@ -1507,11 +1869,11 @@
                         "required": false,
                         "schema": {
                             "type": "integer",
-                            "description": "Image height in px",
+                            "description": "Image height in px, 1 to 8192",
                             "default": 480,
                             "title": "Height"
                         },
-                        "description": "Image height in px"
+                        "description": "Image height in px, 1 to 8192"
                     }
                 ],
                 "responses": {
@@ -1521,6 +1883,12 @@
                             "application/json": {
                                 "schema": {
                                     "$ref": "#/components/schemas/DepthCaptureResult"
+                                }
+                            },
+                            "application/x-npy": {
+                                "schema": {
+                                    "type": "string",
+                                    "format": "binary"
                                 }
                             },
                             "image/png": {
@@ -1538,7 +1906,19 @@
                         },
                         "headers": {
                             "X-Camera-Intrinsics": {
-                                "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, as a JSON array, computed for the requested capture resolution.",
+                                "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, computed for the requested capture resolution. Pixel (u, v) covers [u, u + 1) x [v, v + 1), so the centre of the top left pixel is at (0.5, 0.5); tools that put it at (0, 0), such as OpenCV, need cx - 0.5 and cy - 0.5. For a camera with an OpenCV lens model, K is that model's, scaled to the capture width, and the image is distorted as `camera_distortion` describes. Sent as a JSON array.",
+                                "schema": {
+                                    "type": "string"
+                                }
+                            },
+                            "X-Camera-Distortion": {
+                                "description": "Lens distortion the image is rendered with. `model` is the camera's `omni:lensdistortion:model`, or 'none' for a camera without a lens distortion schema. 'opencvPinhole' carries OpenCV's coefficients [k1, k2, p1, p2, k3, k4, k5, k6, s1, s2, s3, s4], 'opencvFisheye' those of cv2.fisheye [k1, k2, k3, k4]; both apply to normalized image coordinates and do not change with the resolution. Any other model comes with no coefficients, and K is then computed from the camera's aperture and does not describe the image. Sent as a JSON object {\"model\": ..., \"coefficients\": [...]}.",
+                                "schema": {
+                                    "type": "string"
+                                }
+                            },
+                            "X-Depth-Unit": {
+                                "description": "Length unit of the depth values. Sent with the npy format.",
                                 "schema": {
                                     "type": "string"
                                 }
@@ -1546,17 +1926,41 @@
                         }
                     },
                     "404": {
-                        "description": "Camera not configured"
-                    },
-                    "500": {
-                        "description": "Could not fetch depth data"
-                    },
-                    "422": {
-                        "description": "Validation Error",
+                        "description": "camera_not_found",
                         "content": {
                             "application/json": {
                                 "schema": {
-                                    "$ref": "#/components/schemas/HTTPValidationError"
+                                    "$ref": "#/components/schemas/CaptureErrorBody"
+                                }
+                            }
+                        }
+                    },
+                    "422": {
+                        "description": "invalid_request, invalid_resolution or no_labeled_objects",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/CaptureErrorBody"
+                                }
+                            }
+                        }
+                    },
+                    "500": {
+                        "description": "capture_failed",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/CaptureErrorBody"
+                                }
+                            }
+                        }
+                    },
+                    "503": {
+                        "description": "capture_busy or capture_timeout; retry after Retry-After seconds",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/CaptureErrorBody"
                                 }
                             }
                         }
@@ -1609,11 +2013,11 @@
                         "required": false,
                         "schema": {
                             "type": "integer",
-                            "description": "Image width in px",
+                            "description": "Image width in px, 1 to 8192",
                             "default": 640,
                             "title": "Width"
                         },
-                        "description": "Image width in px"
+                        "description": "Image width in px, 1 to 8192"
                     },
                     {
                         "name": "height",
@@ -1621,11 +2025,11 @@
                         "required": false,
                         "schema": {
                             "type": "integer",
-                            "description": "Image height in px",
+                            "description": "Image height in px, 1 to 8192",
                             "default": 480,
                             "title": "Height"
                         },
-                        "description": "Image height in px"
+                        "description": "Image height in px, 1 to 8192"
                     }
                 ],
                 "responses": {
@@ -1640,7 +2044,13 @@
                         },
                         "headers": {
                             "X-Camera-Intrinsics": {
-                                "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, as a JSON array, computed for the requested capture resolution.",
+                                "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, computed for the requested capture resolution. Pixel (u, v) covers [u, u + 1) x [v, v + 1), so the centre of the top left pixel is at (0.5, 0.5); tools that put it at (0, 0), such as OpenCV, need cx - 0.5 and cy - 0.5. For a camera with an OpenCV lens model, K is that model's, scaled to the capture width, and the image is distorted as `camera_distortion` describes. Sent as a JSON array.",
+                                "schema": {
+                                    "type": "string"
+                                }
+                            },
+                            "X-Camera-Distortion": {
+                                "description": "Lens distortion the image is rendered with. `model` is the camera's `omni:lensdistortion:model`, or 'none' for a camera without a lens distortion schema. 'opencvPinhole' carries OpenCV's coefficients [k1, k2, p1, p2, k3, k4, k5, k6, s1, s2, s3, s4], 'opencvFisheye' those of cv2.fisheye [k1, k2, k3, k4]; both apply to normalized image coordinates and do not change with the resolution. Any other model comes with no coefficients, and K is then computed from the camera's aperture and does not describe the image. Sent as a JSON object {\"model\": ..., \"coefficients\": [...]}.",
                                 "schema": {
                                     "type": "string"
                                 }
@@ -1648,13 +2058,44 @@
                         }
                     },
                     "404": {
-                        "description": "Camera not configured"
+                        "description": "camera_not_found",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/CaptureErrorBody"
+                                }
+                            }
+                        }
                     },
                     "422": {
-                        "description": "No semantically labeled objects in the camera view"
+                        "description": "invalid_request, invalid_resolution or no_labeled_objects",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/CaptureErrorBody"
+                                }
+                            }
+                        }
                     },
                     "500": {
-                        "description": "Could not fetch point cloud data"
+                        "description": "capture_failed",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/CaptureErrorBody"
+                                }
+                            }
+                        }
+                    },
+                    "503": {
+                        "description": "capture_busy or capture_timeout; retry after Retry-After seconds",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/CaptureErrorBody"
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1722,11 +2163,11 @@
                         "required": false,
                         "schema": {
                             "type": "integer",
-                            "description": "Image width in px",
+                            "description": "Image width in px, 1 to 8192",
                             "default": 640,
                             "title": "Width"
                         },
-                        "description": "Image width in px"
+                        "description": "Image width in px, 1 to 8192"
                     },
                     {
                         "name": "height",
@@ -1734,11 +2175,11 @@
                         "required": false,
                         "schema": {
                             "type": "integer",
-                            "description": "Image height in px",
+                            "description": "Image height in px, 1 to 8192",
                             "default": 480,
                             "title": "Height"
                         },
-                        "description": "Image height in px"
+                        "description": "Image height in px, 1 to 8192"
                     }
                 ],
                 "responses": {
@@ -1765,7 +2206,13 @@
                         },
                         "headers": {
                             "X-Camera-Intrinsics": {
-                                "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, as a JSON array, computed for the requested capture resolution.",
+                                "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, computed for the requested capture resolution. Pixel (u, v) covers [u, u + 1) x [v, v + 1), so the centre of the top left pixel is at (0.5, 0.5); tools that put it at (0, 0), such as OpenCV, need cx - 0.5 and cy - 0.5. For a camera with an OpenCV lens model, K is that model's, scaled to the capture width, and the image is distorted as `camera_distortion` describes. Sent as a JSON array.",
+                                "schema": {
+                                    "type": "string"
+                                }
+                            },
+                            "X-Camera-Distortion": {
+                                "description": "Lens distortion the image is rendered with. `model` is the camera's `omni:lensdistortion:model`, or 'none' for a camera without a lens distortion schema. 'opencvPinhole' carries OpenCV's coefficients [k1, k2, p1, p2, k3, k4, k5, k6, s1, s2, s3, s4], 'opencvFisheye' those of cv2.fisheye [k1, k2, k3, k4]; both apply to normalized image coordinates and do not change with the resolution. Any other model comes with no coefficients, and K is then computed from the camera's aperture and does not describe the image. Sent as a JSON object {\"model\": ..., \"coefficients\": [...]}.",
                                 "schema": {
                                     "type": "string"
                                 }
@@ -1773,17 +2220,41 @@
                         }
                     },
                     "404": {
-                        "description": "Camera not configured"
-                    },
-                    "500": {
-                        "description": "Could not fetch 2D bounding box data"
-                    },
-                    "422": {
-                        "description": "Validation Error",
+                        "description": "camera_not_found",
                         "content": {
                             "application/json": {
                                 "schema": {
-                                    "$ref": "#/components/schemas/HTTPValidationError"
+                                    "$ref": "#/components/schemas/CaptureErrorBody"
+                                }
+                            }
+                        }
+                    },
+                    "422": {
+                        "description": "invalid_request, invalid_resolution or no_labeled_objects",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/CaptureErrorBody"
+                                }
+                            }
+                        }
+                    },
+                    "500": {
+                        "description": "capture_failed",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/CaptureErrorBody"
+                                }
+                            }
+                        }
+                    },
+                    "503": {
+                        "description": "capture_busy or capture_timeout; retry after Retry-After seconds",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/CaptureErrorBody"
                                 }
                             }
                         }
@@ -1855,11 +2326,11 @@
                         "required": false,
                         "schema": {
                             "type": "integer",
-                            "description": "Image width in px",
+                            "description": "Image width in px, 1 to 8192",
                             "default": 640,
                             "title": "Width"
                         },
-                        "description": "Image width in px"
+                        "description": "Image width in px, 1 to 8192"
                     },
                     {
                         "name": "height",
@@ -1867,11 +2338,11 @@
                         "required": false,
                         "schema": {
                             "type": "integer",
-                            "description": "Image height in px",
+                            "description": "Image height in px, 1 to 8192",
                             "default": 480,
                             "title": "Height"
                         },
-                        "description": "Image height in px"
+                        "description": "Image height in px, 1 to 8192"
                     }
                 ],
                 "responses": {
@@ -1898,7 +2369,13 @@
                         },
                         "headers": {
                             "X-Camera-Intrinsics": {
-                                "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, as a JSON array, computed for the requested capture resolution.",
+                                "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, computed for the requested capture resolution. Pixel (u, v) covers [u, u + 1) x [v, v + 1), so the centre of the top left pixel is at (0.5, 0.5); tools that put it at (0, 0), such as OpenCV, need cx - 0.5 and cy - 0.5. For a camera with an OpenCV lens model, K is that model's, scaled to the capture width, and the image is distorted as `camera_distortion` describes. Sent as a JSON array.",
+                                "schema": {
+                                    "type": "string"
+                                }
+                            },
+                            "X-Camera-Distortion": {
+                                "description": "Lens distortion the image is rendered with. `model` is the camera's `omni:lensdistortion:model`, or 'none' for a camera without a lens distortion schema. 'opencvPinhole' carries OpenCV's coefficients [k1, k2, p1, p2, k3, k4, k5, k6, s1, s2, s3, s4], 'opencvFisheye' those of cv2.fisheye [k1, k2, k3, k4]; both apply to normalized image coordinates and do not change with the resolution. Any other model comes with no coefficients, and K is then computed from the camera's aperture and does not describe the image. Sent as a JSON object {\"model\": ..., \"coefficients\": [...]}.",
                                 "schema": {
                                     "type": "string"
                                 }
@@ -1906,17 +2383,41 @@
                         }
                     },
                     "404": {
-                        "description": "Camera not configured"
-                    },
-                    "500": {
-                        "description": "Could not fetch 3D bounding box data"
-                    },
-                    "422": {
-                        "description": "Validation Error",
+                        "description": "camera_not_found",
                         "content": {
                             "application/json": {
                                 "schema": {
-                                    "$ref": "#/components/schemas/HTTPValidationError"
+                                    "$ref": "#/components/schemas/CaptureErrorBody"
+                                }
+                            }
+                        }
+                    },
+                    "422": {
+                        "description": "invalid_request, invalid_resolution or no_labeled_objects",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/CaptureErrorBody"
+                                }
+                            }
+                        }
+                    },
+                    "500": {
+                        "description": "capture_failed",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/CaptureErrorBody"
+                                }
+                            }
+                        }
+                    },
+                    "503": {
+                        "description": "capture_busy or capture_timeout; retry after Retry-After seconds",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/CaptureErrorBody"
                                 }
                             }
                         }
@@ -1987,11 +2488,11 @@
                         "required": false,
                         "schema": {
                             "type": "integer",
-                            "description": "Image width in px",
+                            "description": "Image width in px, 1 to 8192",
                             "default": 640,
                             "title": "Width"
                         },
-                        "description": "Image width in px"
+                        "description": "Image width in px, 1 to 8192"
                     },
                     {
                         "name": "height",
@@ -1999,11 +2500,11 @@
                         "required": false,
                         "schema": {
                             "type": "integer",
-                            "description": "Image height in px",
+                            "description": "Image height in px, 1 to 8192",
                             "default": 480,
                             "title": "Height"
                         },
-                        "description": "Image height in px"
+                        "description": "Image height in px, 1 to 8192"
                     }
                 ],
                 "responses": {
@@ -2030,7 +2531,13 @@
                         },
                         "headers": {
                             "X-Camera-Intrinsics": {
-                                "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, as a JSON array, computed for the requested capture resolution.",
+                                "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, computed for the requested capture resolution. Pixel (u, v) covers [u, u + 1) x [v, v + 1), so the centre of the top left pixel is at (0.5, 0.5); tools that put it at (0, 0), such as OpenCV, need cx - 0.5 and cy - 0.5. For a camera with an OpenCV lens model, K is that model's, scaled to the capture width, and the image is distorted as `camera_distortion` describes. Sent as a JSON array.",
+                                "schema": {
+                                    "type": "string"
+                                }
+                            },
+                            "X-Camera-Distortion": {
+                                "description": "Lens distortion the image is rendered with. `model` is the camera's `omni:lensdistortion:model`, or 'none' for a camera without a lens distortion schema. 'opencvPinhole' carries OpenCV's coefficients [k1, k2, p1, p2, k3, k4, k5, k6, s1, s2, s3, s4], 'opencvFisheye' those of cv2.fisheye [k1, k2, k3, k4]; both apply to normalized image coordinates and do not change with the resolution. Any other model comes with no coefficients, and K is then computed from the camera's aperture and does not describe the image. Sent as a JSON object {\"model\": ..., \"coefficients\": [...]}.",
                                 "schema": {
                                     "type": "string"
                                 }
@@ -2038,17 +2545,41 @@
                         }
                     },
                     "404": {
-                        "description": "Camera not configured"
-                    },
-                    "500": {
-                        "description": "Could not fetch segmentation data"
-                    },
-                    "422": {
-                        "description": "Validation Error",
+                        "description": "camera_not_found",
                         "content": {
                             "application/json": {
                                 "schema": {
-                                    "$ref": "#/components/schemas/HTTPValidationError"
+                                    "$ref": "#/components/schemas/CaptureErrorBody"
+                                }
+                            }
+                        }
+                    },
+                    "422": {
+                        "description": "invalid_request, invalid_resolution or no_labeled_objects",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/CaptureErrorBody"
+                                }
+                            }
+                        }
+                    },
+                    "500": {
+                        "description": "capture_failed",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/CaptureErrorBody"
+                                }
+                            }
+                        }
+                    },
+                    "503": {
+                        "description": "capture_busy or capture_timeout; retry after Retry-After seconds",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/CaptureErrorBody"
                                 }
                             }
                         }
@@ -2119,11 +2650,11 @@
                         "required": false,
                         "schema": {
                             "type": "integer",
-                            "description": "Image width in px",
+                            "description": "Image width in px, 1 to 8192",
                             "default": 640,
                             "title": "Width"
                         },
-                        "description": "Image width in px"
+                        "description": "Image width in px, 1 to 8192"
                     },
                     {
                         "name": "height",
@@ -2131,11 +2662,11 @@
                         "required": false,
                         "schema": {
                             "type": "integer",
-                            "description": "Image height in px",
+                            "description": "Image height in px, 1 to 8192",
                             "default": 480,
                             "title": "Height"
                         },
-                        "description": "Image height in px"
+                        "description": "Image height in px, 1 to 8192"
                     }
                 ],
                 "responses": {
@@ -2162,7 +2693,13 @@
                         },
                         "headers": {
                             "X-Camera-Intrinsics": {
-                                "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, as a JSON array, computed for the requested capture resolution.",
+                                "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, computed for the requested capture resolution. Pixel (u, v) covers [u, u + 1) x [v, v + 1), so the centre of the top left pixel is at (0.5, 0.5); tools that put it at (0, 0), such as OpenCV, need cx - 0.5 and cy - 0.5. For a camera with an OpenCV lens model, K is that model's, scaled to the capture width, and the image is distorted as `camera_distortion` describes. Sent as a JSON array.",
+                                "schema": {
+                                    "type": "string"
+                                }
+                            },
+                            "X-Camera-Distortion": {
+                                "description": "Lens distortion the image is rendered with. `model` is the camera's `omni:lensdistortion:model`, or 'none' for a camera without a lens distortion schema. 'opencvPinhole' carries OpenCV's coefficients [k1, k2, p1, p2, k3, k4, k5, k6, s1, s2, s3, s4], 'opencvFisheye' those of cv2.fisheye [k1, k2, k3, k4]; both apply to normalized image coordinates and do not change with the resolution. Any other model comes with no coefficients, and K is then computed from the camera's aperture and does not describe the image. Sent as a JSON object {\"model\": ..., \"coefficients\": [...]}.",
                                 "schema": {
                                     "type": "string"
                                 }
@@ -2170,17 +2707,41 @@
                         }
                     },
                     "404": {
-                        "description": "Camera not configured"
-                    },
-                    "500": {
-                        "description": "Could not fetch segmentation data"
-                    },
-                    "422": {
-                        "description": "Validation Error",
+                        "description": "camera_not_found",
                         "content": {
                             "application/json": {
                                 "schema": {
-                                    "$ref": "#/components/schemas/HTTPValidationError"
+                                    "$ref": "#/components/schemas/CaptureErrorBody"
+                                }
+                            }
+                        }
+                    },
+                    "422": {
+                        "description": "invalid_request, invalid_resolution or no_labeled_objects",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/CaptureErrorBody"
+                                }
+                            }
+                        }
+                    },
+                    "500": {
+                        "description": "capture_failed",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/CaptureErrorBody"
+                                }
+                            }
+                        }
+                    },
+                    "503": {
+                        "description": "capture_busy or capture_timeout; retry after Retry-After seconds",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/CaptureErrorBody"
                                 }
                             }
                         }
@@ -2460,13 +3021,13 @@
                 }
             }
         },
-        "/trajectory-planner/export": {
+        "/command-routine-planner/export": {
             "get": {
                 "tags": [
-                    "Trajectory Planner"
+                    "Command Routine Planner"
                 ],
                 "summary": "Export Trajectory Plans",
-                "description": "Export all trajectory planner skills as NOVA-compatible planning requests.",
+                "description": "Export all command routine planner skills as NOVA-compatible planning requests.",
                 "operationId": "export_trajectory_plans",
                 "responses": {
                     "200": {
@@ -2482,13 +3043,13 @@
                 }
             }
         },
-        "/trajectory-planner/{skill_name}/export": {
+        "/command-routine-planner/{skill_name}/export": {
             "get": {
                 "tags": [
-                    "Trajectory Planner"
+                    "Command Routine Planner"
                 ],
                 "summary": "Export Trajectory Plan Skill",
-                "description": "Export a single trajectory planner skill by name.",
+                "description": "Export a single command routine planner skill by name.",
                 "operationId": "export_trajectory_plan_skill",
                 "parameters": [
                     {
@@ -3641,13 +4202,18 @@
                         "maxItems": 3,
                         "minItems": 3,
                         "title": "Camera Intrinsics",
-                        "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, computed for the requested capture resolution."
+                        "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, computed for the requested capture resolution. Pixel (u, v) covers [u, u + 1) x [v, v + 1), so the centre of the top left pixel is at (0.5, 0.5); tools that put it at (0, 0), such as OpenCV, need cx - 0.5 and cy - 0.5. For a camera with an OpenCV lens model, K is that model's, scaled to the capture width, and the image is distorted as `camera_distortion` describes."
+                    },
+                    "camera_distortion": {
+                        "$ref": "#/components/schemas/LensDistortion",
+                        "description": "Lens distortion the image is rendered with. `model` is the camera's `omni:lensdistortion:model`, or 'none' for a camera without a lens distortion schema. 'opencvPinhole' carries OpenCV's coefficients [k1, k2, p1, p2, k3, k4, k5, k6, s1, s2, s3, s4], 'opencvFisheye' those of cv2.fisheye [k1, k2, k3, k4]; both apply to normalized image coordinates and do not change with the resolution. Any other model comes with no coefficients, and K is then computed from the camera's aperture and does not describe the image."
                     }
                 },
                 "type": "object",
                 "required": [
                     "bounding_boxes",
-                    "camera_intrinsics"
+                    "camera_intrinsics",
+                    "camera_distortion"
                 ],
                 "title": "BoundingBox2DCaptureResult",
                 "description": "Pixel-space boxes and the matrix they were measured with."
@@ -3726,13 +4292,18 @@
                         "maxItems": 3,
                         "minItems": 3,
                         "title": "Camera Intrinsics",
-                        "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, computed for the requested capture resolution."
+                        "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, computed for the requested capture resolution. Pixel (u, v) covers [u, u + 1) x [v, v + 1), so the centre of the top left pixel is at (0.5, 0.5); tools that put it at (0, 0), such as OpenCV, need cx - 0.5 and cy - 0.5. For a camera with an OpenCV lens model, K is that model's, scaled to the capture width, and the image is distorted as `camera_distortion` describes."
+                    },
+                    "camera_distortion": {
+                        "$ref": "#/components/schemas/LensDistortion",
+                        "description": "Lens distortion the image is rendered with. `model` is the camera's `omni:lensdistortion:model`, or 'none' for a camera without a lens distortion schema. 'opencvPinhole' carries OpenCV's coefficients [k1, k2, p1, p2, k3, k4, k5, k6, s1, s2, s3, s4], 'opencvFisheye' those of cv2.fisheye [k1, k2, k3, k4]; both apply to normalized image coordinates and do not change with the resolution. Any other model comes with no coefficients, and K is then computed from the camera's aperture and does not describe the image."
                     }
                 },
                 "type": "object",
                 "required": [
                     "bounding_boxes",
-                    "camera_intrinsics"
+                    "camera_intrinsics",
+                    "camera_distortion"
                 ],
                 "title": "BoundingBox3DCaptureResult",
                 "description": "Oriented boxes and the matrix that projects them."
@@ -3861,6 +4432,48 @@
                 ],
                 "title": "BoxSweepParameters"
             },
+            "CameraIntrinsicsResult": {
+                "properties": {
+                    "camera_intrinsics": {
+                        "items": {
+                            "items": {
+                                "type": "number"
+                            },
+                            "type": "array",
+                            "maxItems": 3,
+                            "minItems": 3
+                        },
+                        "type": "array",
+                        "maxItems": 3,
+                        "minItems": 3,
+                        "title": "Camera Intrinsics",
+                        "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, computed for the requested capture resolution. Pixel (u, v) covers [u, u + 1) x [v, v + 1), so the centre of the top left pixel is at (0.5, 0.5); tools that put it at (0, 0), such as OpenCV, need cx - 0.5 and cy - 0.5. For a camera with an OpenCV lens model, K is that model's, scaled to the capture width, and the image is distorted as `camera_distortion` describes."
+                    },
+                    "camera_distortion": {
+                        "$ref": "#/components/schemas/LensDistortion",
+                        "description": "Lens distortion the image is rendered with. `model` is the camera's `omni:lensdistortion:model`, or 'none' for a camera without a lens distortion schema. 'opencvPinhole' carries OpenCV's coefficients [k1, k2, p1, p2, k3, k4, k5, k6, s1, s2, s3, s4], 'opencvFisheye' those of cv2.fisheye [k1, k2, k3, k4]; both apply to normalized image coordinates and do not change with the resolution. Any other model comes with no coefficients, and K is then computed from the camera's aperture and does not describe the image."
+                    },
+                    "width": {
+                        "type": "integer",
+                        "title": "Width",
+                        "description": "Width in px the intrinsics are for"
+                    },
+                    "height": {
+                        "type": "integer",
+                        "title": "Height",
+                        "description": "Height in px the intrinsics are for"
+                    }
+                },
+                "type": "object",
+                "required": [
+                    "camera_intrinsics",
+                    "camera_distortion",
+                    "width",
+                    "height"
+                ],
+                "title": "CameraIntrinsicsResult",
+                "description": "What a capture at this resolution would be rendered with."
+            },
             "CamerasPrimsResponse": {
                 "items": {
                     "type": "string"
@@ -3893,6 +4506,35 @@
                     "height"
                 ],
                 "title": "Capsule"
+            },
+            "CaptureErrorBody": {
+                "properties": {
+                    "code": {
+                        "type": "string",
+                        "enum": [
+                            "camera_not_found",
+                            "invalid_request",
+                            "invalid_resolution",
+                            "no_labeled_objects",
+                            "capture_busy",
+                            "capture_timeout",
+                            "capture_failed"
+                        ],
+                        "title": "Code",
+                        "description": "Stable error code. camera_not_found (404): no camera prim at the path, or no active viewport to take one from. invalid_request (422): a query value the endpoint does not accept, such as an unknown output. invalid_resolution (422): width or height below 1 or above 8192. no_labeled_objects (422): the capture needs semantic labels and none is in view. capture_busy (503): another capture held the renderer for the whole timeout; retry. capture_timeout (503): the renderer delivered no data in time, usually while it is still starting; retry. capture_failed (500): anything else, the detail says what."
+                    },
+                    "detail": {
+                        "type": "string",
+                        "title": "Detail",
+                        "description": "What went wrong, for a person to read"
+                    }
+                },
+                "type": "object",
+                "required": [
+                    "code",
+                    "detail"
+                ],
+                "title": "CaptureErrorBody"
             },
             "Collider": {
                 "properties": {
@@ -4121,7 +4763,11 @@
                         "maxItems": 3,
                         "minItems": 3,
                         "title": "Camera Intrinsics",
-                        "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, computed for the requested capture resolution."
+                        "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, computed for the requested capture resolution. Pixel (u, v) covers [u, u + 1) x [v, v + 1), so the centre of the top left pixel is at (0.5, 0.5); tools that put it at (0, 0), such as OpenCV, need cx - 0.5 and cy - 0.5. For a camera with an OpenCV lens model, K is that model's, scaled to the capture width, and the image is distorted as `camera_distortion` describes."
+                    },
+                    "camera_distortion": {
+                        "$ref": "#/components/schemas/LensDistortion",
+                        "description": "Lens distortion the image is rendered with. `model` is the camera's `omni:lensdistortion:model`, or 'none' for a camera without a lens distortion schema. 'opencvPinhole' carries OpenCV's coefficients [k1, k2, p1, p2, k3, k4, k5, k6, s1, s2, s3, s4], 'opencvFisheye' those of cv2.fisheye [k1, k2, k3, k4]; both apply to normalized image coordinates and do not change with the resolution. Any other model comes with no coefficients, and K is then computed from the camera's aperture and does not describe the image."
                     },
                     "unit": {
                         "type": "string",
@@ -4137,7 +4783,8 @@
                 "type": "object",
                 "required": [
                     "depth",
-                    "camera_intrinsics"
+                    "camera_intrinsics",
+                    "camera_distortion"
                 ],
                 "title": "Depth Capture Result"
             },
@@ -4382,6 +5029,10 @@
                         "type": "string",
                         "title": "Prim Path"
                     },
+                    "kind": {
+                        "$ref": "#/components/schemas/PosePrimKind",
+                        "default": "ghost_object"
+                    },
                     "robot_prim_path": {
                         "anyOf": [
                             {
@@ -4395,6 +5046,17 @@
                     },
                     "pose": {
                         "$ref": "#/components/schemas/WSPose"
+                    },
+                    "tcp_name": {
+                        "anyOf": [
+                            {
+                                "type": "string"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "title": "Tcp Name"
                     },
                     "preferred_joint_values": {
                         "anyOf": [
@@ -4508,14 +5170,19 @@
                         "maxItems": 3,
                         "minItems": 3,
                         "title": "Camera Intrinsics",
-                        "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, computed for the requested capture resolution."
+                        "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, computed for the requested capture resolution. Pixel (u, v) covers [u, u + 1) x [v, v + 1), so the centre of the top left pixel is at (0.5, 0.5); tools that put it at (0, 0), such as OpenCV, need cx - 0.5 and cy - 0.5. For a camera with an OpenCV lens model, K is that model's, scaled to the capture width, and the image is distorted as `camera_distortion` describes."
+                    },
+                    "camera_distortion": {
+                        "$ref": "#/components/schemas/LensDistortion",
+                        "description": "Lens distortion the image is rendered with. `model` is the camera's `omni:lensdistortion:model`, or 'none' for a camera without a lens distortion schema. 'opencvPinhole' carries OpenCV's coefficients [k1, k2, p1, p2, k3, k4, k5, k6, s1, s2, s3, s4], 'opencvFisheye' those of cv2.fisheye [k1, k2, k3, k4]; both apply to normalized image coordinates and do not change with the resolution. Any other model comes with no coefficients, and K is then computed from the camera's aperture and does not describe the image."
                     }
                 },
                 "type": "object",
                 "required": [
                     "data",
                     "info",
-                    "camera_intrinsics"
+                    "camera_intrinsics",
+                    "camera_distortion"
                 ],
                 "title": "InstanceSegmentationData"
             },
@@ -4538,6 +5205,29 @@
                     "id_to_labels"
                 ],
                 "title": "InstanceSegmentationInfo"
+            },
+            "LensDistortion": {
+                "properties": {
+                    "model": {
+                        "type": "string",
+                        "title": "Model",
+                        "description": "The camera's lens distortion model, or 'none'."
+                    },
+                    "coefficients": {
+                        "items": {
+                            "type": "number"
+                        },
+                        "type": "array",
+                        "title": "Coefficients",
+                        "description": "Distortion coefficients in OpenCV's order for the model."
+                    }
+                },
+                "type": "object",
+                "required": [
+                    "model",
+                    "coefficients"
+                ],
+                "title": "Lens Distortion"
             },
             "MotionGroupConfiguration": {
                 "properties": {
@@ -4612,8 +5302,8 @@
                     "response_rate": {
                         "type": "integer",
                         "title": "Response Rate",
-                        "description": "Response rate of motion stream",
-                        "default": 32
+                        "description": "Milliseconds between two motion stream messages",
+                        "default": 8
                     },
                     "use_external_joint_stream": {
                         "type": "boolean",
@@ -4659,13 +5349,18 @@
                         "maxItems": 3,
                         "minItems": 3,
                         "title": "Camera Intrinsics",
-                        "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, computed for the requested capture resolution."
+                        "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, computed for the requested capture resolution. Pixel (u, v) covers [u, u + 1) x [v, v + 1), so the centre of the top left pixel is at (0.5, 0.5); tools that put it at (0, 0), such as OpenCV, need cx - 0.5 and cy - 0.5. For a camera with an OpenCV lens model, K is that model's, scaled to the capture width, and the image is distorted as `camera_distortion` describes."
+                    },
+                    "camera_distortion": {
+                        "$ref": "#/components/schemas/LensDistortion",
+                        "description": "Lens distortion the image is rendered with. `model` is the camera's `omni:lensdistortion:model`, or 'none' for a camera without a lens distortion schema. 'opencvPinhole' carries OpenCV's coefficients [k1, k2, p1, p2, k3, k4, k5, k6, s1, s2, s3, s4], 'opencvFisheye' those of cv2.fisheye [k1, k2, k3, k4]; both apply to normalized image coordinates and do not change with the resolution. Any other model comes with no coefficients, and K is then computed from the camera's aperture and does not describe the image."
                     }
                 },
                 "type": "object",
                 "required": [
                     "normals",
-                    "camera_intrinsics"
+                    "camera_intrinsics",
+                    "camera_distortion"
                 ],
                 "title": "NormalsCaptureResult",
                 "description": "Surface normals and the matrix needed to interpret them."
@@ -4882,7 +5577,11 @@
                         "maxItems": 3,
                         "minItems": 3,
                         "title": "Camera Intrinsics",
-                        "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, computed for the requested capture resolution."
+                        "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, computed for the requested capture resolution. Pixel (u, v) covers [u, u + 1) x [v, v + 1), so the centre of the top left pixel is at (0.5, 0.5); tools that put it at (0, 0), such as OpenCV, need cx - 0.5 and cy - 0.5. For a camera with an OpenCV lens model, K is that model's, scaled to the capture width, and the image is distorted as `camera_distortion` describes."
+                    },
+                    "camera_distortion": {
+                        "$ref": "#/components/schemas/LensDistortion",
+                        "description": "Lens distortion the image is rendered with. `model` is the camera's `omni:lensdistortion:model`, or 'none' for a camera without a lens distortion schema. 'opencvPinhole' carries OpenCV's coefficients [k1, k2, p1, p2, k3, k4, k5, k6, s1, s2, s3, s4], 'opencvFisheye' those of cv2.fisheye [k1, k2, k3, k4]; both apply to normalized image coordinates and do not change with the resolution. Any other model comes with no coefficients, and K is then computed from the camera's aperture and does not describe the image."
                     }
                 },
                 "type": "object",
@@ -4890,7 +5589,8 @@
                     "points",
                     "colors",
                     "normals",
-                    "camera_intrinsics"
+                    "camera_intrinsics",
+                    "camera_distortion"
                 ],
                 "title": "Point Cloud"
             },
@@ -4997,6 +5697,14 @@
                     "prim_path"
                 ],
                 "title": "PoseMetadata"
+            },
+            "PosePrimKind": {
+                "type": "string",
+                "enum": [
+                    "ghost_object",
+                    "marker"
+                ],
+                "title": "PosePrimKind"
             },
             "PrimSelection": {
                 "properties": {
@@ -5172,14 +5880,19 @@
                         "maxItems": 3,
                         "minItems": 3,
                         "title": "Camera Intrinsics",
-                        "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, computed for the requested capture resolution."
+                        "description": "3x3 camera intrinsics (K) matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels, computed for the requested capture resolution. Pixel (u, v) covers [u, u + 1) x [v, v + 1), so the centre of the top left pixel is at (0.5, 0.5); tools that put it at (0, 0), such as OpenCV, need cx - 0.5 and cy - 0.5. For a camera with an OpenCV lens model, K is that model's, scaled to the capture width, and the image is distorted as `camera_distortion` describes."
+                    },
+                    "camera_distortion": {
+                        "$ref": "#/components/schemas/LensDistortion",
+                        "description": "Lens distortion the image is rendered with. `model` is the camera's `omni:lensdistortion:model`, or 'none' for a camera without a lens distortion schema. 'opencvPinhole' carries OpenCV's coefficients [k1, k2, p1, p2, k3, k4, k5, k6, s1, s2, s3, s4], 'opencvFisheye' those of cv2.fisheye [k1, k2, k3, k4]; both apply to normalized image coordinates and do not change with the resolution. Any other model comes with no coefficients, and K is then computed from the camera's aperture and does not describe the image."
                     }
                 },
                 "type": "object",
                 "required": [
                     "data",
                     "info",
-                    "camera_intrinsics"
+                    "camera_intrinsics",
+                    "camera_distortion"
                 ],
                 "title": "SemanticSegmentationData"
             },

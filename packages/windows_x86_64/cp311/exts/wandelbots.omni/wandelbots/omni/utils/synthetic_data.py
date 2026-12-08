@@ -15,6 +15,7 @@ try:
 except ImportError:
     _HAS_DEPRECATED_SEMANTICS = False
 
+from wandelbots.omni.datatypes import CAMERA_AXES
 from wandelbots.omni.utils.prims import PrimUtils
 from wandelbots.omni.utils.scene import SceneUtils
 from wandelbots.omni.utils.math import pose_to_matrix
@@ -274,9 +275,13 @@ class SyntheticDataUtils:
         SyntheticDataUtils.remove_prim_labels(source_prim, include_descendants=True)
 
     @staticmethod
-    async def get_camera_tfm(camera_path: str) -> np.ndarray:
+    async def get_camera_tfm(
+        camera_path: str, camera_axes: CAMERA_AXES = "isaac"
+    ) -> np.ndarray:
         """World-to-camera transform of the camera prim."""
-        pose = PrimUtils.get_prim_pose(camera_path, coordinate_system="world")
+        pose = PrimUtils.get_prim_pose(
+            camera_path, coordinate_system="world", camera_axes=camera_axes
+        )
         return np.linalg.inv(pose_to_matrix(pose.pose))
 
     @staticmethod

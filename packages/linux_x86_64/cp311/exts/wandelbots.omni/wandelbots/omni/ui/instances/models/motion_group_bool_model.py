@@ -1,3 +1,4 @@
+import asyncio
 import weakref
 from typing import Any, Optional
 
@@ -91,12 +92,20 @@ class MotionGroupBoolModel(ui.SimpleBoolModel):
         # and detach the stale watcher.
         if self._stage is not None and not self._stage.expired:
             return True
-        carb.log_warn(
-            f"{type(self).__name__} for {self._motion_group_prim_path} outlived "
-            "its stage - parent widget was not rebuilt on stage change."
-        )
-        self._unsubscribe()
+        if self._change_subscription is not None:
+            carb.log_warn(
+                f"{type(self).__name__} for {self._motion_group_prim_path} outlived "
+                "its stage - parent widget was not rebuilt on stage change."
+            )
+            self._unsubscribe_later()
         return False
+
+    def _unsubscribe_later(self):
+        # This runs inside the USD watcher's callback, which loops over the
+        # subscriptions of the path; dropping ours there breaks that loop.
+        subscription, self._change_subscription = self._change_subscription, None
+        if subscription is not None:
+            asyncio.get_event_loop().call_soon(subscription.unsubscribe)
 
     def _on_motion_group_changed(self):
         # No config to read: the stage died, or the prim lost its MotionGroupAPI

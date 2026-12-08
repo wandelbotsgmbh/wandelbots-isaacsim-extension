@@ -11,7 +11,7 @@ from wandelbots.omni.ui.wb_theme import (
     TOOLTIP_RESET,
     build_tooltip,
 )
-from wandelbots.omni.utils.auth import get_auth_configs
+from wandelbots.omni.nova_sdk.session import session
 from wandelbots.omni.ui.auth import Auth0UIBuilder
 from wandelbots.omni.ui.utils import defer_call
 
@@ -36,13 +36,12 @@ class SignInWidget:
         an "Environment" provider picker and a "Sign In" button below it.
         """
 
-        auth_configs = get_auth_configs()
         auth_config_names = {
-            identifier: config.name for identifier, config in auth_configs.items()
+            entry.identifier: entry.name for entry in session().provider_entries()
         }
         unsigned_auth_ids = [
             identifier
-            for identifier in auth_configs.keys()
+            for identifier in auth_config_names
             if not self._instances_service.is_signed_in(identifier)
         ]
 

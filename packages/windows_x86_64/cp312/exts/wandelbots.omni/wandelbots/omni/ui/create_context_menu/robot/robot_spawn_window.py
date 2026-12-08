@@ -22,16 +22,31 @@ from wandelbots.omni.instances.models import (
     NOVAMotionGroupData,
 )
 from wandelbots.omni.ui.colors import NOVAColor
+from wandelbots.omni.ui.wb_theme import TOOLTIP_RESET, build_tooltip
 from wandelbots.omni.ui.manufacturers import (
     MANUFACTURER_PREFIXES,
     manufacturers_from_model_names,
 )
 from wandelbots.omni.ui.widgets import PrimPicker, PrimPickerDialogProperties
-from .robot_download import download_and_add_robot, make_robot_api_client
+from .robot_download import download_and_add_robot
 from .robot_preview import RobotPreview, _DEFAULT_PREVIEW_COLOR
 
 _LABEL_WIDTH = 140
 _WARNING_LABEL_STYLE = {"color": NOVAColor.WARNING_DARK.color}
+
+_INSTANCE_TOOLTIP = "The connected NOVA OS instance to import from"
+_MOTION_GROUP_TOOLTIP = (
+    "Optionally select a motion group to pre-fill manufacturer and model"
+)
+_MANUFACTURER_TOOLTIP = "The robot manufacturer"
+_MODEL_TOOLTIP = "The robot model to download and place"
+_LOCATION_TOOLTIP = "Stage prim path where the robot will be placed"
+_PREVIEW_COLOR_TOOLTIP = "Color of the translucent robot preview overlay"
+
+
+def _tooltip(text: str) -> dict:
+    """Keyword arguments that give a widget the themed tooltip popup."""
+    return {"tooltip_fn": lambda: build_tooltip(text), "style": TOOLTIP_RESET}
 
 
 def _normalize_model_name(name: str) -> str:
@@ -153,64 +168,64 @@ class RobotSpawnWindow:
                             ui.Label(
                                 "Instance",
                                 width=_LABEL_WIDTH,
-                                tooltip="The connected NOVA OS instance to import from",
+                                **_tooltip(_INSTANCE_TOOLTIP),
                             )
                             self._instance_frame = ui.Frame(
-                                tooltip="The connected NOVA OS instance to import from"
+                                **_tooltip(_INSTANCE_TOOLTIP)
                             )
 
                         with ui.HStack(height=24):
                             ui.Label(
                                 "Motion Group",
                                 width=_LABEL_WIDTH,
-                                tooltip="Optionally select a motion group to pre-fill manufacturer and model",
+                                **_tooltip(_MOTION_GROUP_TOOLTIP),
                             )
                             self._motion_group_frame = ui.Frame(
-                                tooltip="Optionally select a motion group to pre-fill manufacturer and model"
+                                **_tooltip(_MOTION_GROUP_TOOLTIP)
                             )
 
                         with ui.HStack(height=24):
                             ui.Label(
                                 "Manufacturer",
                                 width=_LABEL_WIDTH,
-                                tooltip="The robot manufacturer",
+                                **_tooltip(_MANUFACTURER_TOOLTIP),
                             )
                             self._manufacturer_frame = ui.Frame(
-                                tooltip="The robot manufacturer"
+                                **_tooltip(_MANUFACTURER_TOOLTIP)
                             )
 
                         with ui.HStack(height=24):
                             ui.Label(
                                 "Model",
                                 width=_LABEL_WIDTH,
-                                tooltip="The robot model to download and place",
+                                **_tooltip(_MODEL_TOOLTIP),
                             )
-                            self._model_frame = ui.Frame(
-                                tooltip="The robot model to download and place"
-                            )
+                            self._model_frame = ui.Frame(**_tooltip(_MODEL_TOOLTIP))
 
                         with ui.HStack(height=24):
                             ui.Label(
                                 "Location",
                                 width=_LABEL_WIDTH,
-                                tooltip="Stage prim path where the robot will be placed",
+                                **_tooltip(_LOCATION_TOOLTIP),
                             )
                             self._location_frame = ui.Frame(
-                                tooltip="Stage prim path where the robot will be placed"
+                                **_tooltip(_LOCATION_TOOLTIP)
                             )
 
                         with ui.HStack(height=24, spacing=8):
                             ui.Label(
                                 "Preview color",
                                 width=_LABEL_WIDTH,
-                                tooltip="Color of the translucent robot preview overlay",
+                                **_tooltip(_PREVIEW_COLOR_TOOLTIP),
                             )
                             color_picker = ui.ColorWidget(
                                 *_DEFAULT_PREVIEW_COLOR[:3],
                                 width=24,
                                 height=24,
-                                style={"border_radius": 4},
-                                tooltip="Color of the translucent robot preview overlay",
+                                style={**TOOLTIP_RESET, "border_radius": 4},
+                                tooltip_fn=lambda: build_tooltip(
+                                    _PREVIEW_COLOR_TOOLTIP
+                                ),
                             )
 
                             def _on_preview_color_changed(
@@ -242,19 +257,23 @@ class RobotSpawnWindow:
                             ui.Button(
                                 "Cancel",
                                 width=100,
-                                tooltip="Close this dialog without importing",
                                 clicked_fn=lambda ws=weakref.proxy(self): (
                                     ws._on_cancel_creation()
                                 ),
+                                **_tooltip("Close this dialog without importing"),
                             )
                             ui.Button(
                                 "Confirm",
                                 width=100,
-                                tooltip="Choose a download folder and import the selected robot model",
+                                tooltip_fn=lambda: build_tooltip(
+                                    "Choose a download folder and import the "
+                                    "selected robot model"
+                                ),
                                 clicked_fn=lambda ws=weakref.proxy(self): (
                                     ws._on_confirm_creation()
                                 ),
                                 style={
+                                    **TOOLTIP_RESET,
                                     "Button": {
                                         "background_color": NOVAColor.PRIMARY_MAIN.color,
                                     },
@@ -352,9 +371,7 @@ class RobotSpawnWindow:
         with self._instance_frame:
             names = [inst.display_name for inst in self._instances]
             idx = min(self._selected_instance_idx, len(names) - 1)
-            combo = ui.ComboBox(
-                idx, *names, tooltip="The connected NOVA OS instance to import from"
-            )
+            combo = ui.ComboBox(idx, *names, **_tooltip(_INSTANCE_TOOLTIP))
 
             def _on_instance_changed(
                 model: ui.AbstractItemModel,
@@ -397,11 +414,7 @@ class RobotSpawnWindow:
         with self._motion_group_frame:
             items = ["None"] + [mg.name for mg in self._motion_groups]
             idx = min(self._selected_motion_group_idx, len(items) - 1)
-            combo = ui.ComboBox(
-                idx,
-                *items,
-                tooltip="Optionally select a motion group to pre-fill manufacturer and model",
-            )
+            combo = ui.ComboBox(idx, *items, **_tooltip(_MOTION_GROUP_TOOLTIP))
             combo.enabled = bool(self._motion_groups)
 
             def _on_motion_group_changed(
@@ -472,13 +485,15 @@ class RobotSpawnWindow:
                 ui.ComboBox(
                     0,
                     self._locked_manufacturer,
-                    tooltip="The robot manufacturer (locked by selected motion group)",
+                    **_tooltip(
+                        "The robot manufacturer (locked by selected motion group)"
+                    ),
                 )
             else:
                 labels = list(self._manufacturers)
                 selected_index = min(self._selected_manufacturer_idx, len(labels) - 1)
                 combo = ui.ComboBox(
-                    selected_index, *labels, tooltip="The robot manufacturer"
+                    selected_index, *labels, **_tooltip(_MANUFACTURER_TOOLTIP)
                 )
                 combo.enabled = has_instance
 
@@ -520,9 +535,7 @@ class RobotSpawnWindow:
                 return
 
             idx = min(self._selected_model_idx, len(self._models) - 1)
-            combo = ui.ComboBox(
-                idx, *self._models, tooltip="The robot model to download and place"
-            )
+            combo = ui.ComboBox(idx, *self._models, **_tooltip(_MODEL_TOOLTIP))
 
             def _on_model_changed(
                 model: ui.AbstractItemModel,
@@ -560,16 +573,15 @@ class RobotSpawnWindow:
             self._motion_groups = []
         self._rebuild_motion_group_row()
 
-    def _make_api_client(self, instance: NOVAInstance) -> wb_v2.ApiClient | None:
-        return make_robot_api_client(instance)
-
     async def _get_all_models(self, instance: NOVAInstance) -> list[str] | None:
         """The instance's full model catalog, cached per host. Returns None
         (with _fetch_error set) when the instance can't be reached."""
         if self._all_models_host == instance.host and self._all_models:
             return self._all_models
 
-        api_client = self._make_api_client(instance)
+        api_client = await get_instances_api().create_api_client_for_instance_async(
+            instance
+        )
         if api_client is None:
             self._fetch_error = f"Cannot connect to '{instance.display_name}'"
             carb.log_warn(

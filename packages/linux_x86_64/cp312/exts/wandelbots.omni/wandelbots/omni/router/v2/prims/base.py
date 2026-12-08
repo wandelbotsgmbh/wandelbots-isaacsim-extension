@@ -4,6 +4,7 @@ from typing import Annotated, Callable, Literal, Union
 import isaacsim.core.utils.prims as prims_utils
 from pydantic import RootModel, BaseModel, Field
 from wandelbots.omni.datatypes import (
+    CAMERA_AXES,
     COORDINATE_SYSTEM,
     ROTATION_TYPES,
     CustomPrimData,
@@ -13,6 +14,7 @@ from wandelbots.omni.datatypes import (
 )
 from wandelbots.omni.utils.synthetic_data import SyntheticDataUtils
 from wandelbots.omni.environment import host_database
+from wandelbots.omni.utils.pose_prim import create_pose_prim
 from wandelbots.omni.utils.prims import PrimUtils
 import omni.usd
 import isaacsim.core.utils.stage as stage_utils
@@ -59,6 +61,15 @@ async def get_pose(
     rotation_type: ROTATION_TYPES = Query(
         "cartesian", description="pose in either quaternions or cartesian vectors"
     ),
+    camera_axes: CAMERA_AXES = Query(
+        "isaac",
+        description=(
+            "Axes of a camera prim's orientation. 'isaac': +X forward, +Z up, "
+            "as Isaac Sim's Camera reports it. 'usd': -Z forward, +Y up, the "
+            "camera prim's own transform. 'opencv': +Z forward, +Y down, +X "
+            "right. Has no effect on a prim that is no camera."
+        ),
+    ),
 ) -> Pose:
     """
     Returns the current pose of a prim in WS 6D format — a 3D position and 3D rotation vector.
@@ -70,6 +81,7 @@ async def get_pose(
             prim_path=prim_path,
             coordinate_system=coordinate_system,
             rotation_type=rotation_type,
+            camera_axes=camera_axes,
         )
     except Exception as e:
         raise HTTPException(500, f"Unable to fetch pose for the prim: {e}")
@@ -132,10 +144,6 @@ async def create_pose(body: CreatePoseRequest) -> CreatePoseResponse:
     the given WS pose. Reuses the shared Create Pose logic; not tied to ghost
     teaching.
     """
-    # Imported lazily so the router module has no import-time dependency on the UI
-    # tool package.
-    from wandelbots.omni.ui.tool.trajectory_planner.pose_utils import create_pose_prim
-
     try:
         stage = omni.usd.get_context().get_stage()
         prim_path = create_pose_prim(stage, parent_path=body.parent_path)

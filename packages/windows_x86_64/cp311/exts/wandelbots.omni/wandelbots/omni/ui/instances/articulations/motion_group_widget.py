@@ -27,6 +27,11 @@ from wandelbots.omni.ui.wb_theme import TOOLTIP_RESET, build_tooltip
 from wandelbots.omni.ui.colors import NOVAColor
 from wandelbots.omni.ui.utils import get_icon
 from wandelbots.omni.manipulators.geometry_check import check_motion_group_geometry
+from wandelbots.omni.ui.instances.safety.safety_zone_service import (
+    get_safety_zone_service,
+)
+from wandelbots.omni.ui.tool.motion_group_inspector import open_motion_group_inspector
+from wandelbots.omni.ui.widgets.icon_button import IconButton
 
 
 class MotionGroupWidget(ui.VStack):
@@ -120,6 +125,12 @@ class MotionGroupWidget(ui.VStack):
                     # connected (has a prim path).
                     if config and config.prim_path:
                         self._build_switch_row(config.prim_path)
+                    if (
+                        local_connection
+                        and config
+                        and self._motion_group.safety_zone_count
+                    ):
+                        self._build_safety_zones_row(config)
                     # Show the button when the instance is reachable (connect or
                     # disconnect) or when a connection already exists. Disconnect is a
                     # local USD operation, so it must stay available on an unreachable
@@ -293,8 +304,41 @@ class MotionGroupWidget(ui.VStack):
             self._build_enabled_switch(prim_path)
             ui.Spacer(width=10)
 
+    def _build_safety_zones_row(self, config: MotionGroupConfiguration) -> None:
+        # Showing the zones, their list and their live status all live in the
+        # Motion Group Inspector; the row only leads there.
+        get_safety_zone_service().resume(config)
+        count = self._motion_group.safety_zone_count
+        noun = "zone" if count == 1 else "zones"
+        with ui.HStack(height=26):
+            ui.Spacer(width=15)
+            ui.Label(
+                "Safety zones:",
+                width=150,
+                alignment=ui.Alignment.LEFT_CENTER,
+                style=TOOLTIP_RESET,
+                tooltip_fn=lambda: build_tooltip(
+                    "The safety zones the controller of this robot reports."
+                ),
+            )
+            ui.Spacer()
+            with ui.VStack(width=0):
+                ui.Spacer()
+                IconButton(
+                    "arrow_outward.svg",
+                    tooltip=(
+                        f"Show the {count} safety {noun} of this robot in the "
+                        "Motion Group Inspector"
+                    ),
+                    clicked_fn=lambda path=config.prim_path: (
+                        open_motion_group_inspector(path)
+                    ),
+                )
+                ui.Spacer()
+            ui.Spacer(width=10)
+
     def _resolve_initial_selection(self, articulations: list[str]) -> Optional[str]:
-        stage_configs = self._instances_service._get_stage_motion_group_configurations()
+        stage_configs = self._instances_service.get_stage_motion_group_configurations()
         suggestions = list_motion_group_prim_suggestions(
             stage_configs,
             cell=self._controller.cell_name,

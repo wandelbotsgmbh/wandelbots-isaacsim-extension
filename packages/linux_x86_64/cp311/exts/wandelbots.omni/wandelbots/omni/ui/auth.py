@@ -1,16 +1,13 @@
+import asyncio
 from typing import Callable, Optional
 import omni.ui as ui
 import webbrowser
 import carb
 from wandelbots.omni.ui.utils import defer_call
 import omni.kit.clipboard as clipboard
-from wandelbots.omni.utils.auth import (
-    store_auth_tokens,
-    poll_token_endpoint,
-    get_device_code_info,
-    get_auth_config,
-    create_auth_controller,
-)
+from wandelbots.omni.nova_sdk.errors import NovaSdkError
+from wandelbots.omni.nova_sdk.hosts import is_safe_verification_url
+from wandelbots.omni.nova_sdk.session import session
 from wandelbots.omni.ui.colors import NOVAColor
 from wandelbots.omni.ui.wb_theme import (
     TOOLTIP_RESET,
@@ -28,7 +25,6 @@ class Auth0UIBuilder:
     def __init__(self, auth_config_id: str):
         self._container: ui.Widget | None = None
         self._callback: Callable[[bool], None] | None = None
-        self._dismissed = False
         self._close_button_lbl = "Close"
         self._auth_button_lbl = "Open instance confirmation"
         self._auth_subline_lbl = "This code must be identical to the code displayed during the instance confirmation:"
@@ -37,34 +33,29 @@ class Auth0UIBuilder:
             "Authentication not possible. Please try again later."
         )
         self._auth_config_id = auth_config_id
-        auth_config = get_auth_config(auth_config_id)
-        if auth_config is None:
+        if not session().has_provider(auth_config_id):
             raise ValueError(f"No authentication config named '{auth_config_id}'")
-        self._auth_config = auth_config
-        self._polling = False
-        self._device_code: str | None = None
-        self._auth_controller = create_auth_controller(self._auth_config)
+        self._sign_in_task: asyncio.Future | None = None
 
-    def build_ui(self, device_code_info: dict) -> None:
+    def build_ui(
+        self,
+        verification_uri: str,
+        user_code: str,
+        verification_uri_complete: Optional[str] = None,
+    ) -> None:
+        verification_url = verification_uri or verification_uri_complete
+        if not verification_url or not is_safe_verification_url(verification_url):
+            # The page asks for the user's credentials; never send them to one
+            # that is neither HTTPS nor on this machine.
+            carb.log_error(
+                f"Refusing to open the sign-in page {verification_url!r}: "
+                "it is neither HTTPS nor plain HTTP on this machine"
+            )
+            self._on_dismissed()
+            return
         if self._container is None:
             carb.log_warn("No container to build the authentication dialog in")
             return
-
-        verification_url = device_code_info.get(
-            "verification_uri"
-        ) or device_code_info.get("verification_uri_complete")
-        if verification_url is None:
-            carb.log_error("The device code response carries no verification URL")
-            return
-
-        user_code = device_code_info.get("user_code", "")
-
-        # Store device code and interval for polling
-        self._device_code = device_code_info.get("device_code")
-        self._interval = device_code_info.get("interval", 5)
-        self._expires_in = device_code_info.get("expires_in", 900)
-
-        # Build complete verification URL
         if user_code and "?" not in verification_url:
             verification_url = f"{verification_url}?user_code={user_code}"
 
@@ -141,31 +132,30 @@ class Auth0UIBuilder:
                         )
                 ui.Spacer(width=FORM_SIDE_MARGIN)
 
-    async def _check_auth_status(self):
-        """Async function to check authentication status and update UI"""
-        try:
-            carb.log_info("Starting token polling...")
-            if self._device_code is None:
-                raise ValueError("No device code to poll the token endpoint with")
-            token_response = await poll_token_endpoint(
-                self._auth_controller,
-                self._device_code,
-                self._interval,
-                self._expires_in,
+    async def _sign_in(self) -> None:
+        """Run the sign-in; the dialog shows the code as soon as it is in."""
+
+        def on_code(
+            verification_uri: str,
+            user_code: str,
+            verification_uri_complete: Optional[str],
+        ) -> None:
+            defer_call(
+                lambda: self.build_ui(
+                    verification_uri, user_code, verification_uri_complete
+                )
             )
-            store_auth_tokens(token_response, self._auth_config_id)
-            self._polling = False
-            self._notify(True)
 
-        except Exception as e:
-            carb.log_error(f"Error during authentication: {e}")
-            if self._dismissed:
-                self._polling = False
-                self._notify(False)
-                return
-
-            self._polling = False
+        try:
+            await session().sign_in(self._auth_config_id, on_code)
+        except asyncio.CancelledError:
+            carb.log_info(f"Sign-in of {self._auth_config_id} cancelled")
+            raise
+        except NovaSdkError as error:
+            carb.log_error(f"Error during authentication: {error}")
             self._notify(False)
+            return
+        self._notify(True)
 
     def _notify(self, success: bool) -> None:
         if self._callback is None:
@@ -173,39 +163,22 @@ class Auth0UIBuilder:
         self._callback(success)
 
     def _on_dismissed(self):
-        self._polling = False
+        if self._sign_in_task is not None:
+            self._sign_in_task.cancel()
         self._notify(False)
 
     def _on_copy_to_clipboard(self, url):
-        """Helper function to handle button click"""
-        if not self._polling:
-            self._waiting_for_auth()
         clipboard.copy(url)
         carb.log_info("Copying URL to clipboard. Waiting for callback...")
 
     def _on_open_in_browser(self, url):
-        """Helper function to handle button click"""
-        if not self._polling:
-            self._waiting_for_auth()
         webbrowser.open(url)
         carb.log_info("Open in browser. Waiting for callback...")
-
-    def _waiting_for_auth(self):
-        self._polling = True
-
-        carb.log_info("Copying URL to clipboard. Waiting for callback...")
-        # Create task in the event loop
-        run_coroutine(self._check_auth_status())
-
-    def _show_device_code_ui(self):
-        carb.log_verbose("Fetching device code")
-        run_coroutine(get_device_code_info(self._auth_controller)).add_done_callback(
-            lambda device_code: defer_call(lambda: self.build_ui(device_code.result()))
-        )
 
     def show(
         self, container: ui.Widget, callback: Optional[Callable[[bool], None]] = None
     ) -> None:
         self._container = container
         self._callback = callback
-        self._show_device_code_ui()
+        carb.log_verbose("Fetching device code")
+        self._sign_in_task = run_coroutine(self._sign_in())

@@ -9,22 +9,20 @@ import carb.events
 import carb.settings
 import omni.ext
 import omni.timeline
-import omni.ui as ui
 import omni.usd
 from fastapi.openapi.utils import get_openapi
-from omni.kit.menu.utils import add_menu_items, remove_menu_items, MenuItemDescription
+from omni.kit.menu.utils import MenuItemDescription, add_menu_items, remove_menu_items
 from omni.services.core import main
 from wandelbots.omni.base import omniservice_base_app
 from wandelbots.omni.environment import host_database
+from wandelbots.omni.nova_sdk import io as nova_io
+from wandelbots.omni.nova_sdk.errors import NovaSdkError
+from wandelbots.omni.nova_sdk.session import start_session
+from wandelbots.omni.utils.legacy_credentials import move_legacy_credentials
+import omni.kit.notification_manager as nm
 from wandelbots.omni.ui.schema.schema_extension_ui import (
     SchemaExtensionUISubscription,
     register_schema_extension_ui,
-)
-from wandelbots.omni.io import (
-    get_io_stream_service,
-    IOStreamService,
-    get_bus_io_stream_service,
-    BusIOStreamService,
 )
 from wandelbots.omni.manipulators import (
     get_motion_group_service,
@@ -33,8 +31,9 @@ from wandelbots.omni.manipulators import (
     MotionGroupService,
 )
 import wandelbots.omni.ui.overlay as overlay
-from wandelbots.omni.utils.base import get_current_version
+from wandelbots.omni.utils.base import get_extension_version
 from wandelbots.omni.utils.teaching import GhostObjectUtils
+from wandelbots.omni.ui.menu_layout import HELP_LABEL, MenuLayoutRegistration
 from wandelbots.omni.ui.utils import make_menu_item_description
 from wandelbots.omni.constants import CONNECTED_INSTANCES_MENU_LABEL
 from wandelbots.omni.ui.preferences import (
@@ -49,8 +48,9 @@ from wandelbots.omni.ui.instances.main_window import NOVAInstanceListUIBuilder
 from wandelbots.omni.ui.tool.diagnose_package import DiagnosePackageUIBuilder
 import wandelbots.omni.ui.tool
 import weakref
+from wandelbots.omni.core.networks import stop_background_event_loop
 from wandelbots.omni.core.nucleus.nucleus_service import get_nucleus_service
-from wandelbots.omni.ui.asset_browser.browser import WandelbotsAssetBrowserManager
+from wandelbots.omni.ui.quick_access import QuickAccess
 
 kit_app = main.get_app()
 
@@ -74,15 +74,29 @@ def stop_timeline_with_the_streams(
 
 
 class OmniService(omni.ext.IExt):
+    def _start_nova_session(self) -> None:
+        # Opens the sign-in, token and custom instance stores before anything
+        # asks for them, and tells the user about a file that had to be set aside.
+        # A store that cannot be opened must not stop the extension from loading.
+        try:
+            nova_session = start_session()
+            move_legacy_credentials(nova_session, carb.settings.get_settings())
+        except (OSError, NovaSdkError) as error:
+            notice = f"Sign-in and custom instances are not available: {error}"
+            carb.log_error(notice)
+            nm.post_notification(notice, status=nm.NotificationStatus.WARNING)
+            return
+        for notice in nova_session.notices:
+            nm.post_notification(notice, status=nm.NotificationStatus.WARNING)
+
     def on_startup(self, ext_id: str) -> None:
+        self._start_nova_session()
         self.schema_extension: SchemaExtensionUISubscription | None = (
             register_schema_extension_ui()
         )
         carb.log_info("Mounting /omniservice")
 
         # Collect services to bind them to the timeline state
-        self.io_stream_service = get_io_stream_service()
-        self.bus_io_stream_service = get_bus_io_stream_service()
         self.motion_group_service = get_motion_group_service()
         self.instance_list_window: NOVAInstanceListUIBuilder | None = None
         self.diagnose_package_window: DiagnosePackageUIBuilder | None = None
@@ -116,6 +130,7 @@ class OmniService(omni.ext.IExt):
 
         self.register_snippets(ext_id)
         self._tools_subscription = wandelbots.omni.ui.tool.register_tools()
+        self._quick_access: QuickAccess | None = QuickAccess()
         # Materialize the setting defaults first: the page can only list keys
         # that exist in carb, and a tool writes its own only once it saves.
         register_setting_defaults()
@@ -124,10 +139,6 @@ class OmniService(omni.ext.IExt):
             register_preferences_page()
         )
         self._load_overlays()
-
-        self._asset_browser_manager: WandelbotsAssetBrowserManager | None = (
-            WandelbotsAssetBrowserManager()
-        )
         self._generate_schema()
 
     def register_snippets(self, ext_id: str) -> None:
@@ -147,15 +158,11 @@ class OmniService(omni.ext.IExt):
             "/exts/omni.kit.window.script_editor/snippetFolders", snippets_folders
         )
 
-    async def start_all_io_streams(self):
-        await self.io_stream_service.start_all_streams()
-        await self.bus_io_stream_service.start_all_streams()
-
     def _on_timeline_events(
         self, async_loop: asyncio.AbstractEventLoop, event: carb.events.IEvent
     ) -> None:
         if event.type == omni.timeline.TimelineEventType.PLAY.value:
-            async_loop.create_task(self.start_all_io_streams())
+            nova_io.resume_all()
             async_loop.create_task(self.motion_group_service.start_streams())
 
         if event.type == omni.timeline.TimelineEventType.STOP.value:
@@ -168,8 +175,7 @@ class OmniService(omni.ext.IExt):
             omni.timeline.TimelineEventType.STOP.value,
             omni.timeline.TimelineEventType.PAUSE.value,
         }:
-            async_loop.create_task(self.io_stream_service.stop_all_streams())
-            async_loop.create_task(self.bus_io_stream_service.stop_all_streams())
+            nova_io.pause_all()
             async_loop.create_task(self.motion_group_service.stop_streams())
 
     def _on_stage_event(self, event):
@@ -179,6 +185,7 @@ class OmniService(omni.ext.IExt):
         }:
             host_database.clear_all()
             GhostObjectUtils.clear_ghost_mesh_cache()
+            self.motion_group_service.on_stage_changed()
             if self.instance_list_window:
                 self.instance_list_window.setup()
                 self.instance_list_window.build_ui()
@@ -190,14 +197,10 @@ class OmniService(omni.ext.IExt):
 
     async def _async_shutdown(
         motion_group_service: MotionGroupService,
-        io_stream_service: IOStreamService,
-        bus_io_stream_service: BusIOStreamService,
     ) -> None:
         # We cannot directly call those function due a "cannot enter thread" exception when asyncio.run_until is used.
         # Therefore we collect these tasks in a single async function to  synchronize dependent calls in this function
         await motion_group_service.stop_streams()
-        await io_stream_service.clear()
-        await bus_io_stream_service.clear()
         host_database.clear_all()
 
     def on_shutdown(self) -> None:
@@ -206,6 +209,7 @@ class OmniService(omni.ext.IExt):
         main.deregister_mount("/omniservice")
         omniservice_base_app.openapi_schema = None
 
+        self._menu_layout.destroy()
         remove_menu_items(self._menu_items, self.menu_item_name)
 
         if self.instance_list_window:
@@ -214,12 +218,10 @@ class OmniService(omni.ext.IExt):
         if self.diagnose_package_window:
             self.diagnose_package_window.close()
 
+        # Closes this extension's IO subscriptions and services, not the SDK.
+        nova_io.close_all()
         asyncio.get_event_loop().create_task(
-            OmniService._async_shutdown(
-                self.motion_group_service,
-                self.io_stream_service,
-                self.bus_io_stream_service,
-            )
+            OmniService._async_shutdown(self.motion_group_service)
         )
 
         self.timeline_sub.unsubscribe()
@@ -238,10 +240,16 @@ class OmniService(omni.ext.IExt):
         release_scene_motion_group_prim_cache()
         release_articulation_cache()
 
+        # Last, when nothing above needs the streams any more: their tasks
+        # would go on running against this import's modules after a reload.
+        stop_background_event_loop()
+
         self.schema_extension = None
         self._tools_subscription = None
+        if self._quick_access:
+            self._quick_access.destroy()
+            self._quick_access = None
         self._preferences_subscription = None
-        self._asset_browser_manager = None
         self._open_instances_panel_sub = None
         if self._overlay_registry:
             self._overlay_registry.clear_overlays()
@@ -257,30 +265,33 @@ class OmniService(omni.ext.IExt):
                     and ext.instance_list_window.is_visible
                 ),
             ),
-            make_menu_item_description(
-                ext_id=ext_id,
-                header="",
-                name="Omniservice API",
-                onclick_fun=lambda ext=weakref.proxy(self): ext._open_omniservice_api(),
-            ),
-            make_menu_item_description(
-                ext_id=ext_id,
-                name="Documentation",
-                onclick_fun=lambda ext=weakref.proxy(self): ext._open_documentation(),
-            ),
-            make_menu_item_description(
-                ext_id=ext_id,
-                name="Developer Portal",
-                onclick_fun=lambda ext=weakref.proxy(self): (
-                    ext._open_developer_portal()
-                ),
-            ),
             MenuItemDescription(
-                name="Support",
-                header="",
+                name=HELP_LABEL,
                 sub_menu=[
                     make_menu_item_description(
                         ext_id=ext_id,
+                        name="Documentation",
+                        onclick_fun=lambda ext=weakref.proxy(self): (
+                            ext._open_documentation()
+                        ),
+                    ),
+                    make_menu_item_description(
+                        ext_id=ext_id,
+                        name="Developer Portal",
+                        onclick_fun=lambda ext=weakref.proxy(self): (
+                            ext._open_developer_portal()
+                        ),
+                    ),
+                    make_menu_item_description(
+                        ext_id=ext_id,
+                        name="Omniservice API",
+                        onclick_fun=lambda ext=weakref.proxy(self): (
+                            ext._open_omniservice_api()
+                        ),
+                    ),
+                    make_menu_item_description(
+                        ext_id=ext_id,
+                        header="",
                         name="Diagnose Package",
                         onclick_fun=lambda ext=weakref.proxy(self): (
                             ext._open_diagnose_package()
@@ -290,22 +301,25 @@ class OmniService(omni.ext.IExt):
                             and ext.diagnose_package_window.is_visible
                         ),
                     ),
-                    make_menu_item_description(
-                        ext_id=ext_id,
-                        name="About",
-                        onclick_fun=lambda ext=weakref.proxy(self): ext._open_about(),
+                    MenuItemDescription(
+                        name=f"Version {get_extension_version(ext_id)}",
+                        header="",
+                        enabled=False,
                     ),
                 ],
             ),
         ]
         add_menu_items(self._menu_items, self.menu_item_name)
+        # Added before the tools and Preferences register their items, so the
+        # rebuild each of those triggers already applies it.
+        self._menu_layout = MenuLayoutRegistration()
 
     def _open_omniservice_api(self):
         port = self._get_port()
         webbrowser.open(f"http://127.0.0.1:{port}/omniservice/api/v2/ui")
 
     def _open_documentation(self):
-        webbrowser.open("https://docs.wandelbots.io/latest/simulating-introduction")
+        webbrowser.open("https://docs.wandelbots.com/simulation/introduction")
 
     def _open_developer_portal(self):
         webbrowser.open("https://portal.wandelbots.io")
@@ -327,18 +341,6 @@ class OmniService(omni.ext.IExt):
             self.diagnose_package_window = DiagnosePackageUIBuilder()
             self.diagnose_package_window.setup()
             self.diagnose_package_window.build_ui()
-
-    def _open_about(self):
-        self._version = get_current_version()
-        self._about_window = ui.Window("About Wandelbots", width=250, height=100)
-        with self._about_window.frame:
-            with ui.VStack(spacing=10, alignment=ui.Alignment.CENTER):
-                ui.Label(
-                    "Wandelbots NOVA Extension",
-                    alignment=ui.Alignment.CENTER,
-                    style={"font_size": 20, "font_weight": "bold"},
-                )
-                ui.Label(f"Version {self._version}", alignment=ui.Alignment.CENTER)
 
     @staticmethod
     def _generate_schema():

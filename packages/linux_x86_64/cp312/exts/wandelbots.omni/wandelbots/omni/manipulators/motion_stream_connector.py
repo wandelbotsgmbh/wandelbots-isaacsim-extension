@@ -1,8 +1,13 @@
 import asyncio
+import calendar
 import json
 import math
-from typing import Any
+import time
+from collections.abc import Callable
+from enum import Enum
+from typing import Any, NamedTuple
 
+import aiohttp
 import carb
 import carb.settings
 import omni.timeline
@@ -17,32 +22,53 @@ from isaacsim.core.simulation_manager import SimulationManager
 from isaacsim.core.utils.types import ArticulationAction
 from omni.physx import get_physx_simulation_interface
 
-from wandelbots.omni.core.networks import ReconnectingWebsocket
+from wandelbots.omni.core.networks import (
+    ReconnectingWebsocket,
+    get_background_event_loop,
+)
 from wandelbots.omni.manipulators.utils import get_articulation_joint_indices
 from wandelbots.omni.utils.api import ApiConfiguration, get_api_client_from_config
 
 from .motion_group import MotionGroup, MotionStreamConfiguration
+from .stream_playback import (
+    CommandPlayback,
+    CommandWaitLimits,
+    JointTargets,
+    PlaybackStep,
+    StatePlayback,
+)
 
 # Joint targets closer to the last applied ones than this (radians for revolute,
 # millimeters for prismatic) are treated as unchanged and not re-applied.
-_JOINT_TARGET_EPSILON = 1e-5
+JOINT_TARGET_EPSILON = 1e-5
 
-# After this many frames without a new joint target, the articulation is
-# explicitly put to sleep (see maybe_sleep_when_idle): a sleeping articulation
-# stops PhysX's unconditional per-frame transform/joint-state writeback, which
-# is what keeps notice listeners (BVH rebuilds, UI panels, hydra sync) busy
-# even when the robot is visually at rest. Sleep thresholds alone never engage
-# because residual drive chatter keeps the reported joint velocities above any
-# workable threshold. Counted in frames (~0.5s at 60fps) so the mechanism
-# needs no clock state.
-_IDLE_SLEEP_FRAMES = 30
+# Physics steps in a row without their command before the log says so. A
+# frame that runs more steps than the ones before holds only a few.
+STARVED_STEPS_TO_REPORT = 30
+
+# The joint limits help the playback, but it works without them. A NOVA that
+# is slow to send them holds the stream back no longer than this.
+JOINT_LIMITS_TIMEOUT_S = 5.0
+
+# A NOVA that does not send the controller's cycle time in this time fails
+# the open, instead of leaving a stream that never connects.
+CYCLE_TIME_TIMEOUT_S = 5.0
+
+# Steps that go on without waiting try a wait again this often, in simulated
+# time.
+TRY_WAITING_AGAIN_AFTER_S = 1.0
+
+# Frames without a new joint target before the articulation is put to sleep.
+# PhysX's own sleep thresholds never engage: drive chatter keeps the joint
+# velocities above them.
+IDLE_SLEEP_FRAMES = 30
 
 
 class _DirectPhysicsWriteUnavailable:
     """_direct_physics_write value meaning "checked, and unusable here"."""
 
 
-_DIRECT_PHYSICS_WRITE_UNAVAILABLE = _DirectPhysicsWriteUnavailable()
+DIRECT_PHYSICS_WRITE_UNAVAILABLE = _DirectPhysicsWriteUnavailable()
 
 
 def get_physics_simulation_view():
@@ -58,6 +84,41 @@ def get_physics_simulation_view():
 # Off means replies echo the commanded positions with zero velocities, so the
 # simulation reports perfect tracking whatever the scene does.
 _PHYSICS_FEEDBACK_SETTING = "/exts/wandelbots.omni/externalJointStream/physicsFeedback"
+
+_MILLISECONDS_PER_SECOND = 1000.0
+
+
+class MissingCycleTimeError(ValueError):
+    """NOVA gave no controller cycle time, so the external joint stream cannot
+    be paced. The user is told, because the robot then does not move."""
+
+
+class _Rejection(Enum):
+    """What was unusable. Each kind is logged once."""
+
+    SAMPLE = "sample"
+    EMPTY_COMMAND = "empty command"
+    COMMAND_WITHOUT_POSITIONS = "command without positions"
+    TARGET = "target"
+
+
+class JointState(NamedTuple):
+    """Joint positions and velocities in stream joint order and API units."""
+
+    positions: list[float]
+    velocities: list[float]
+
+
+class _TargetWrite(NamedTuple):
+    """Joint targets that passed the checks, in API units as they came and
+    as the tensors PhysX takes."""
+
+    articulation: Any
+    positions: list[float]
+    velocities: list[float] | None
+    positions_array: torch.Tensor
+    velocities_array: torch.Tensor | None
+    joint_indices_array: torch.Tensor
 
 
 def apply_joint_positions(
@@ -104,8 +165,19 @@ def apply_joint_positions(
 
 
 class MotionStreamConnector:
-    def __init__(self, motion_group: MotionGroup):
+    def __init__(
+        self,
+        motion_group: MotionGroup,
+        *,
+        place_first_target: bool,
+        clock: Callable[[], float] = time.perf_counter,
+    ):
+        """*place_first_target* is False for a stream restarted while the
+        timeline plays: its robot stands where the stream before left it.
+        *clock* gives the seconds the samples' arrival is timed by."""
         self.motion_group = motion_group
+        self.place_first_target = place_first_target
+        self.clock = clock
         self.receive_lock = asyncio.Lock()
 
         # This configuration is updated with every connect/state call which needs a token
@@ -130,41 +202,61 @@ class MotionStreamConnector:
         self._sleep_paths: list[str] | None = None
         self._sleep_physics_view = None
 
-        # Per-frame joint flow: newest unapplied target, last applied target
-        # (dedupe), last known state (echoed as feedback while paused).
-        self._pending_joint_positions: list[float] | None = None
+        # Last applied target (dedupe) and newest received joint positions.
         self._last_applied_joints: list[float] | None = None
+        self._last_applied_velocities: list[float] | None = None
         self._last_joints: list[float] | None = None
+        # The stream's thread counts the samples it hands to the playback, and
+        # the frame hub compares: a frame that brought samples is not idle.
+        self._samples_received = 0
+        self._samples_seen = 0
+        # Plays the state stream back on every physics step.
+        self._state_playback = StatePlayback()
 
-        # Measured-state feedback (external joint stream): newest per-frame
-        # PhysX sample in stream joint order and API units, replied per
-        # received message. None until the first successful readback after
-        # open(); replies echo the command until then.
-        self._measured_positions: list[float] | None = None
-        self._measured_velocities: list[float] | None = None
+        self._closed = False
+
+        # External joint stream only, set in open().
+        self._command_playback: CommandPlayback | None = None
+        # Wakes the reply that waits until the simulation wants a command.
+        self._command_wanted = asyncio.Event()
+        self._reply_waiting = False
+        # NOVA's joints at open, reported before the first reply.
+        self._initial_positions: list[float] | None = None
+        self._starved_steps_logged = False
+        # A step waited for its commands in vain: the next ones do not wait.
+        self._command_overdue = False
+        # How long the steps have gone on without waiting, in simulated seconds.
+        self._time_without_waiting_s = 0.0
+        # Targets of the coming physics step, between advance_playback and
+        # apply_step_targets.
+        self._step_targets: JointTargets | None = None
+
+        # Newest PhysX readback, replaced as a whole because the stream's
+        # thread reads it for every reply. Replies echo the command while None.
+        self._measured_state: JointState | None = None
         self._readback_failure_logged = False
         self._physics_view_probe_logged = False
         # Resolved from _PHYSICS_FEEDBACK_SETTING in open().
         self._physics_feedback = True
-        # apply_joints runs per frame; log a rejection only once.
-        self._apply_rejection_logged = False
+        # Bad samples can come with every message and bad targets with every
+        # step, so each kind is logged once.
+        self._logged_rejections: set[_Rejection] = set()
         # The simulation view stays invalid until the next Play; say so once.
         self._invalid_physics_view_logged = False
 
         # Direct physics-view apply path: None = not checked yet (or re-check
-        # after a sim-view rebuild), _DIRECT_PHYSICS_WRITE_UNAVAILABLE, or a ready
+        # after a sim-view rebuild), DIRECT_PHYSICS_WRITE_UNAVAILABLE, or a ready
         # (physics_view, env_indices) pair (see _init_direct_physics_write).
         self._direct_physics_write: (
             tuple[Any, Any] | _DirectPhysicsWriteUnavailable | None
         ) = None
 
-        # Idle sleep: frames since the last applied target is the ONLY state.
-        # Reaching _IDLE_SLEEP_FRAMES issues the (idempotent) sleep exactly
-        # once; a value at or past it means "we slept", so the next target
-        # wakes first. Deliberately no mirror of PhysX's sleep state - an
-        # external wake (user dragging the robot) just leaves it awake until
-        # the cycle repeats.
+        # Frames since the last new sample. At or past IDLE_SLEEP_FRAMES the
+        # robot was put to sleep, so the next target wakes it first.
         self._idle_frames = 0
+        # The frame hub restarts the count for new states even when its wake
+        # was not issued. The next target then still has to wake the robot.
+        self._wake_owed = False
         self._sleep_unavailable = False
         self._sleep_failure_logged = False
 
@@ -175,6 +267,17 @@ class MotionStreamConnector:
     @property
     def is_external_joint_stream(self) -> bool:
         return self.configuration.use_external_joint_stream
+
+    @property
+    def has_applied_target(self) -> bool:
+        """Whether a target was written since the timeline started."""
+        return self._last_applied_joints is not None
+
+    @property
+    def is_reply_waiting(self) -> bool:
+        """Whether a reply to NOVA is held back until the simulation wants
+        the next command."""
+        return self._reply_waiting
 
     @property
     def is_live(self) -> bool:
@@ -203,7 +306,7 @@ class MotionStreamConnector:
         """
         Tests if a connection can be established. Will throw an error if check failed
         """
-        self.api_configuration = self.configuration.get_api_configuration()
+        self.api_configuration = await self.configuration.get_api_configuration_async()
         await self.get_motion_group_state()
 
     async def get_motion_group_state(self) -> wb_models.MotionGroupState:
@@ -217,28 +320,60 @@ class MotionStreamConnector:
             )
             return state
 
-    async def close(self):
-        if self.stream:
-            await self.stream.close()
+    async def get_motion_group_description(self) -> wb_models.MotionGroupDescription:
+        async with get_api_client_from_config(self.api_configuration) as api_client:
+            description = await wb.MotionGroupApi(
+                api_client=api_client
+            ).get_motion_group_description(
+                self.configuration.cell,
+                self.configuration.controller,
+                self.configuration.motion_group,
+            )
+            return description
 
-    async def _receive_data(self, data: str) -> None:
+    async def close(self) -> None:
+        """Close the stream. Called while open() still waits for NOVA, it keeps
+        open() from connecting at all."""
+        self._closed = True
+        if self.stream is None:
+            return
+        # Not skipped while stream.streaming is still False: open() hands its
+        # work to the stream's own loop, which sets the flag a moment later,
+        # and this close queues up behind it there.
+        await self.stream.close()
+
+    async def receive_message(self, message: str) -> None:
         async with self.receive_lock:
-            return await self._parse(json.loads(data))
+            return await self._parse(json.loads(message))
 
     async def open(self):
-        self.api_configuration = self.configuration.get_api_configuration()
+        self.api_configuration = await self.configuration.get_api_configuration_async()
 
         if self.stream and self.stream.streaming:
             carb.log_warn(
                 f"Websocket for MotionStreamConnector {self.configuration.motion_group} {self.api_configuration} is already open"
             )
             return
-        self.stream = ReconnectingWebsocket(
-            self._websocket_uri,
-            on_receive=self._receive_data,
-            token=self.api_configuration.access_token,
-        )
 
+        await self._read_joint_layout()
+        if self._closed:
+            return
+        carb.log_info(
+            f"Start {self.configuration.motion_group} jointCount={self.stream_joint_count} externalJoints={self.is_external_joint_stream}"
+        )
+        if self.is_external_joint_stream:
+            await self._prepare_external_joint_stream()
+        else:
+            self._state_playback = StatePlayback(await self._read_joint_speed_limits())
+        if self._closed:
+            # Closed while the requests above ran. A websocket opened now
+            # would have nobody left to close it.
+            return
+
+        self.stream = self._create_websocket()
+        await self.stream.open()
+
+    async def _read_joint_layout(self) -> None:
         state = await self.get_motion_group_state()
         self.stream_joint_count = len(state.joint_position)
         self._stream_zeros = [0.0] * self.stream_joint_count
@@ -251,28 +386,132 @@ class MotionStreamConnector:
             for dh_param in self.motion_group.motion_group_dh_parameters
         )
 
-        carb.log_info(
-            f"Start {self.configuration.motion_group} jointCount={self.stream_joint_count} externalJoints={self.is_external_joint_stream}"
-        )
+    async def _read_joint_speed_limits(self) -> list[float]:
+        """Empty when NOVA does not tell: the playback then learns how fast
+        the joints go from their motion. The stream opens either way."""
+        try:
+            description = await asyncio.wait_for(
+                self.get_motion_group_description(), JOINT_LIMITS_TIMEOUT_S
+            )
+        except (
+            wb.ApiException,
+            aiohttp.ClientError,
+            asyncio.TimeoutError,
+            # An answer the API client cannot read.
+            ValueError,
+        ) as error:
+            carb.log_info(
+                f"{self.configuration.motion_group}: no joint limits from NOVA "
+                f"({error!r})"
+            )
+            return []
+        return _automatic_mode_speed_limits(description, self.stream_joint_count)
 
-        await self.stream.open()
-        if not self.is_external_joint_stream:
-            return
-
-        settings_value = carb.settings.get_settings().get(_PHYSICS_FEEDBACK_SETTING)
-        self._physics_feedback = (
-            True if settings_value is None else bool(settings_value)
-        )
+    async def _prepare_external_joint_stream(self) -> None:
+        cycle_time_ms = await self._read_controller_cycle_time_ms()
+        self._physics_feedback = _read_physics_feedback_setting()
         self._drop_measured_state()
         self._readback_failure_logged = False
+        if self._closed:
+            # Closed while the cycle time was read. The controller's mode is
+            # no longer this stream's to change.
+            return
 
-        # If we are in external joint stream mode, we need to ensure the controller is in control mode
-        # otherwise the backend will not send joint states
+        # NOVA only sends joint states to an external joint stream in control mode.
         await self._ensure_control_mode()
 
-        joint_positions = self._stream_joint_positions_in_api_units()
-        # external joint stream requires the simulation to send its state first
-        await self.send_joint_positions(joint_positions)
+        # NOVA takes the state the simulation reports on connect as its robot's,
+        # so it gets its own pose back. The robot in the scene may still stand
+        # in the authored pose, and NOVA's robot would jump there and back.
+        # Read last: the requests above take time, and a robot that moved
+        # meanwhile would jump back to where it stood before them.
+        state = await self.get_motion_group_state()
+        self._initial_positions = list(state.joint_position)
+        self._reset_command_playback(cycle_time_ms)
+
+    def _reset_command_playback(self, cycle_time_ms: int) -> None:
+        self._command_playback = CommandPlayback(
+            cycle_time_ms / _MILLISECONDS_PER_SECOND
+        )
+        self._starved_steps_logged = False
+        self._command_overdue = False
+        self._time_without_waiting_s = 0.0
+        carb.log_info(
+            f"{self.configuration.motion_group}: external joint stream answers "
+            f"once per {cycle_time_ms} ms controller cycle of simulated time"
+        )
+
+    async def _read_controller_cycle_time_ms(self) -> int:
+        """No fallback: replies are paced by it, so a wrong cycle time would
+        rescale every motion."""
+        try:
+            description = await asyncio.wait_for(
+                self.get_motion_group_description(), CYCLE_TIME_TIMEOUT_S
+            )
+        except asyncio.TimeoutError as error:
+            # The timeout itself carries no text for the log.
+            raise MissingCycleTimeError(
+                f"NOVA did not report the controller cycle time of "
+                f"{self.configuration.motion_group} within "
+                f"{CYCLE_TIME_TIMEOUT_S} s, so the external joint stream "
+                "cannot be paced to the simulation."
+            ) from error
+        cycle_time_ms = description.cycle_time
+        if not cycle_time_ms:
+            raise MissingCycleTimeError(
+                f"NOVA reports no controller cycle time for "
+                f"{self.configuration.motion_group}, so the external joint "
+                "stream cannot be paced to the simulation."
+            )
+        return cycle_time_ms
+
+    def _create_websocket(self) -> ReconnectingWebsocket:
+        # Kit runs its own loop once per frame. A state read there is up to a
+        # frame old before anyone sees it, and NOVA, which moves on only after
+        # each reply, would advance one cycle per rendered frame.
+        external = self.is_external_joint_stream
+        return ReconnectingWebsocket(
+            self._websocket_uri,
+            on_receive=self.receive_message,
+            token=self.api_configuration.access_token,
+            loop=get_background_event_loop(),
+            on_connect=self._send_simulation_state if external else None,
+            on_disconnect=self._on_disconnect if external else None,
+        )
+
+    async def _on_disconnect(self) -> None:
+        # At once, so that no physics step waits for the rest of the commands.
+        self._forget_commands()
+
+    def _forget_commands(self) -> None:
+        """NOVA counts its cycles anew after a connect, so the commands of a
+        lost connection belong to no simulated time."""
+        if self._command_playback is not None:
+            self._command_playback.restart()
+
+    async def _send_simulation_state(self) -> None:
+        """NOVA waits for the simulation's state after every connect, not only
+        the first."""
+        self._forget_commands()
+        measured_state = self._measured_state
+        if measured_state is not None:
+            await self.send_joint_positions(
+                measured_state.positions, measured_state.velocities
+            )
+            return
+        # Unmeasured, the state is the last command NOVA sent, or before its
+        # first one NOVA's own joints at open.
+        if self._last_joints is not None:
+            await self.send_joint_positions(self._last_joints)
+            return
+        if self._initial_positions is None:
+            # open() reads them before it creates the websocket. Sending
+            # nothing would leave NOVA waiting for the state, without a word.
+            raise RuntimeError(
+                f"{self.configuration.motion_group}: no joint state to report "
+                "to NOVA on connect"
+            )
+        await self.send_joint_positions(self._initial_positions)
 
     async def _ensure_control_mode(self) -> None:
         async with get_api_client_from_config(self.api_configuration) as api_client:
@@ -369,51 +608,7 @@ class MotionStreamConnector:
         result = data["result"]
 
         if self.is_external_joint_stream:
-            # Raw dict access: only value.positions is read, so skip the full
-            # ExternalJointStreamDatapoint.from_dict validation per message.
-            if len(result) == 0:
-                carb.log_warn(
-                    f"Received empty motion state response for {self.configuration.motion_group_id}"
-                )
-                return
-            if len(result) > 1:
-                carb.log_warn(
-                    f"Received multiple motion states for {self.configuration.motion_group_id}, only using the first one"
-                )
-            positions = (result[0].get("value") or {}).get("positions")
-            if positions is None:
-                carb.log_warn(
-                    f"Received external joint datapoint without positions for {self.configuration.motion_group_id}"
-                )
-                return
-            if self.timeline.is_playing():
-                # Feedback MUST go out per received message, not per frame:
-                # with an external source attached the virtual controller does
-                # not advance its own joint state -- it waits for ours -- and
-                # the trajectory executor paces itself against it, so per-frame
-                # feedback time-stretched every execution to viewport rate.
-                # The reply carries the measured state sampled once per frame
-                # in apply_pending_joints, because physics only advances
-                # between frames and reading it per message costs a GPU sync.
-                # With no sample yet, or the setting off, the command is
-                # echoed so the controller always gets an answer.
-                self._pending_joint_positions = positions
-                self._last_joints = positions
-                if self._measured_positions is not None:
-                    await self._send_positions_raw(
-                        self._measured_positions, self._measured_velocities
-                    )
-                else:
-                    await self._send_positions_raw(positions)
-            else:
-                # Paused: nothing to apply, and the plant is not stepping, so
-                # answer with the last measured state and zero velocities.
-                positions_reply = (
-                    self._measured_positions
-                    if self._measured_positions is not None
-                    else self._last_joints
-                )
-                await self.send_joint_positions(positions_reply)
+            await self._answer_external_command(result)
         else:
             # TODO the API state stream violates its spec in several ways; relax
             # parsing until resolved server-side:
@@ -439,42 +634,288 @@ class MotionStreamConnector:
             # jogger_session_timestamp_ms is no longer needed.
             joint_position = result.get("joint_position")
             if joint_position is not None:
-                self._update_joints(joint_position)
+                self._receive_state(joint_position, result.get("timestamp"))
 
-    def _update_joints(self, joint_position: list[float]) -> None:
-        self._last_joints = joint_position
-
-        if self.timeline.is_stopped():
+    def _receive_state(self, joint_position: list[float], timestamp: Any) -> None:
+        """Runs on the stream's own thread, so it must not call Kit, USD or PhysX."""
+        if not self._sample_usable(joint_position):
             return
+        self._last_joints = joint_position
+        arrival_s = self.clock()
+        remote_s = timestamp_seconds(timestamp)
+        # Without a readable time stamp the arrival time places the sample;
+        # that carries the network's timing noise but still plays back.
+        self._state_playback.add_sample(
+            arrival_s if remote_s is None else remote_s, joint_position, arrival_s
+        )
+        self._samples_received += 1
 
-        # Messages arrive faster than the frame rate (response_rate per robot);
-        # only the newest target can take effect, so store it here and let
-        # MotionGroupService apply it once per rendered frame.
-        self._pending_joint_positions = joint_position
+    def _sample_usable(self, joint_positions: list[float]) -> bool:
+        """Checked before playback, because one bad sample would spoil every
+        target interpolated from it."""
+        # A null or a string would raise in isfinite, and an error on the
+        # stream's thread closes the connection.
+        if len(joint_positions) == self.stream_joint_count and all(
+            isinstance(value, (int, float)) and math.isfinite(value)
+            for value in joint_positions
+        ):
+            return True
+        return self._reject(
+            _Rejection.SAMPLE,
+            f"Discarding joint sample for {self.configuration.motion_group}: "
+            f"expected {self.stream_joint_count} finite value(s), got {joint_positions}",
+        )
 
-    def apply_pending_joints(self):
-        """Apply the newest received joint positions; called once per frame.
+    async def _answer_external_command(self, result: list) -> None:
+        """Runs on the stream's own thread, so it must not call Kit, USD or PhysX."""
+        positions = self._external_command_positions(result)
+        if positions is not None and self._sample_usable(positions):
+            self._last_joints = positions
+        # An unusable command still stands for one controller cycle. Holding
+        # the last usable positions for it keeps the later commands on their
+        # simulated time, and its reply waits like any other. A message
+        # without positions is answered the same way: NOVA sends its next
+        # command only after a reply, so unanswered it would end the stream.
+        command = self._last_joints or self._initial_positions
+        if command is None:
+            return
+        playback = self._command_playback
+        if playback is not None:
+            playback.add_command(command)
+            self._samples_received += 1
+            await self._wait_until_command_wanted(playback)
+        reply = self._state_to_report(command)
+        await self._send_positions_raw(reply.positions, reply.velocities)
 
-        For the external joint stream this also samples the measured joint
-        state from PhysX -- once per frame, because physics only advances
-        between frames -- and the per-message replies in _parse reuse that
-        sample, keeping the GPU->CPU readback off the message hot path.
+    def _external_command_positions(self, result: list) -> list[float] | None:
+        # Raw dict access: only value.positions is read, so skip the full
+        # ExternalJointStreamDatapoint.from_dict validation per message.
+        if len(result) == 0:
+            self._reject(
+                _Rejection.EMPTY_COMMAND,
+                f"Received empty motion state response for {self.configuration.motion_group_id}",
+            )
+            return None
+        if len(result) > 1:
+            carb.log_warn(
+                f"Received multiple motion states for {self.configuration.motion_group_id}, only using the first one"
+            )
+        value = result[0].get("value") or {}
+        positions: list[float] | None = value.get("positions")
+        if positions is None:
+            self._reject(
+                _Rejection.COMMAND_WITHOUT_POSITIONS,
+                f"Received external joint datapoint without positions for {self.configuration.motion_group_id}",
+            )
+        return positions
+
+    async def _wait_until_command_wanted(self, playback: CommandPlayback) -> None:
+        """NOVA sends its next command as soon as it gets the reply, so the
+        reply waits until the simulation wants that command. This keeps NOVA's
+        clock on simulated time; while the timeline is paused, NOVA waits."""
+        # Set before the first look at the playback: a physics step that
+        # makes room in between then still asks for this reply.
+        self._reply_waiting = True
+        try:
+            while not playback.wants_command():
+                self._command_wanted.clear()
+                await self._command_wanted.wait()
+        finally:
+            self._reply_waiting = False
+
+    def _ask_for_commands(self) -> None:
+        # The event belongs to the stream's loop; set from Kit's thread it
+        # would not wake the reply that waits there.
+        get_background_event_loop().call_soon_threadsafe(self._command_wanted.set)
+
+    def _state_to_report(self, command_positions: list[float]) -> JointState:
+        """The measured state, or the command echoed at rest while there is none.
+
+        Read once, so a reply never pairs positions and velocities of two
+        frames.
+        """
+        measured_state = self._measured_state
+        if measured_state is not None:
+            return measured_state
+        return JointState(command_positions, [0.0] * len(command_positions))
+
+    def on_frame(self) -> None:
+        """Once per rendered frame, after its physics steps.
+
+        For the external joint stream this samples the measured joint state
+        from PhysX: once per frame, because physics only advances between
+        frames. The replies on the stream's thread reuse that sample, which
+        keeps the GPU->CPU readback off the message hot path.
         """
         if self._physics_feedback and self.is_external_joint_stream:
             self._refresh_measured_state()
-        pending = self._pending_joint_positions
-        if pending is None:
+        if not self.timeline.is_playing():
+            # Physics does not step, so the state stream's playback would
+            # fall behind and catch up in fast motion on resume.
+            self._state_playback.restart()
+        self._wake_for_new_samples()
+
+    def _wake_for_new_samples(self) -> None:
+        received = self._samples_received
+        if received == self._samples_seen:
             return
-        self._pending_joint_positions = None
+        self._samples_seen = received
         if self.timeline.is_stopped():
             self._idle_frames = 0
             return
-        if self._idle_frames >= _IDLE_SLEEP_FRAMES:
+        if self._idle_frames >= IDLE_SLEEP_FRAMES:
             # We put the articulation to sleep; the direct physics-view write
             # in apply_joints does not wake it by itself.
-            self._set_articulation_sleep(False)
+            self._wake_owed = not self._set_articulation_sleep(False)
         self._idle_frames = 0
-        self.apply_joints(pending)
+
+    def advance_playback(self, step: PlaybackStep) -> None:
+        """Move the playback on by one physics step.
+
+        The targets wait for apply_step_targets, so that one robot's failing
+        write cannot hold back another robot's controller.
+        """
+        playback = self._command_playback
+        if playback is None:
+            self._step_targets = self._state_playback.advance(
+                step.length_s, step.now_s, step.frame, step.pace
+            )
+        else:
+            self._step_targets = self._advance_command_playback(playback, step)
+
+    def _advance_command_playback(
+        self, playback: CommandPlayback, step: PlaybackStep
+    ) -> JointTargets | None:
+        self._wait_for_command(playback, step.length_s, step.wait_limits)
+        targets = playback.advance(step.length_s, step.frame)
+        # Only for a reply that waits: each ask wakes the stream's loop
+        # across threads, on every step of every robot.
+        if self._reply_waiting and playback.wants_command():
+            self._ask_for_commands()
+        self._report_starved_steps(playback)
+        return targets
+
+    def _wait_for_command(
+        self, playback: CommandPlayback, step_s: float, wait_limits: CommandWaitLimits
+    ) -> None:
+        """Blocks Kit's thread until NOVA has sent what the coming step plays.
+
+        Without the wait a pause of NOVA leaves the robot standing for some
+        steps in the middle of a move. After a wait in vain the steps go on
+        without waiting, until one finds its commands there again or gets
+        them in a short try.
+        """
+        commands_are_late = playback.misses_commands(step_s)
+        if not commands_are_late:
+            self._wait_again_from_now_on()
+            return
+        if self._command_overdue and not self._tries_again(step_s):
+            return
+        commands_arrived = self._wait(playback, step_s, wait_limits)
+        if commands_arrived:
+            self._wait_again_from_now_on()
+        else:
+            self._command_overdue = True
+
+    def _wait_again_from_now_on(self) -> None:
+        self._command_overdue = False
+        self._time_without_waiting_s = 0.0
+
+    def _wait(
+        self, playback: CommandPlayback, step_s: float, wait_limits: CommandWaitLimits
+    ) -> bool:
+        """Whether the commands came. The time it took comes off the allowance."""
+        started_s = self.clock()
+        longest_s = self._longest_wait_s(step_s, wait_limits, started_s)
+        commands_arrived = playback.wait_for_step(step_s, longest_s)
+        wait_limits.spend(self.clock() - started_s)
+        return commands_arrived
+
+    def _longest_wait_s(
+        self, step_s: float, wait_limits: CommandWaitLimits, now_s: float
+    ) -> float:
+        """A try gets one step, whatever the allowance holds: a NOVA that spent
+        it has to be found again when it is fast again."""
+        if self._command_overdue:
+            return min(step_s, wait_limits.time_left_in_step_s(now_s))
+        return wait_limits.time_left_s(now_s)
+
+    def _tries_again(self, step_s: float) -> bool:
+        self._time_without_waiting_s += step_s
+        if self._time_without_waiting_s < TRY_WAITING_AGAIN_AFTER_S:
+            return False
+        self._time_without_waiting_s = 0.0
+        return True
+
+    def _report_starved_steps(self, playback: CommandPlayback) -> None:
+        if self._starved_steps_logged:
+            return
+        if playback.starved_steps < STARVED_STEPS_TO_REPORT:
+            return
+        self._starved_steps_logged = True
+        carb.log_warn(
+            f"{self.configuration.motion_group}: NOVA answers slower than the "
+            "simulation; moves take longer than planned."
+        )
+
+    def apply_step_targets(self) -> None:
+        """Write the targets of the last advance_playback to PhysX."""
+        targets, self._step_targets = self._step_targets, None
+        if self.timeline.is_stopped():
+            return
+        if targets is None:
+            # Before the first sample and after a reconnect. The drives would
+            # keep their last velocity target and run off their positions.
+            self.hold_position()
+            return
+        positions, velocities = targets
+        # The direct write does not wake a sleeping articulation. A target
+        # that changes nothing is not written, so it must not wake it either.
+        asleep = self._wake_owed or self._idle_frames >= IDLE_SLEEP_FRAMES
+        if asleep and not self._already_applied(positions, velocities):
+            self._wake()
+        is_first_target = self.place_first_target and not self.has_applied_target
+        if is_first_target:
+            # Driven there from its authored pose, the robot would shove
+            # whatever it stands on.
+            self.place_joints(positions, velocities)
+        else:
+            self.apply_joints(positions, velocities)
+
+    def _already_applied(
+        self, positions: list[float], velocities: list[float] | None
+    ) -> bool:
+        return _unchanged(self._last_applied_joints, positions) and (
+            velocities is None or _unchanged(self._last_applied_velocities, velocities)
+        )
+
+    def hold_position(self) -> None:
+        """Write the last position targets again, with a speed of zero.
+
+        A stream that closes while the robot moves would otherwise leave its
+        last velocity target in the drives: as long as physics steps without a
+        new target, the joints settle off their position targets.
+
+        While the timeline is paused the joints are stopped as well. PhysX
+        keeps their speed through a pause, and the drives would brake them in
+        the first step after it, with a force that shoves whatever the robot
+        stands on.
+        """
+        positions = self._last_applied_joints
+        if positions is None or self._last_applied_velocities is None:
+            return
+        if self.timeline.is_stopped():
+            return
+        articulation = self.motion_group.articulation
+        if not articulation or not articulation.is_valid():
+            return
+        # Without a physics view Isaac Sim writes targets to the USD
+        # attributes instead, and closing a stream must not edit the stage.
+        if self._live_physics_view(articulation) is None:
+            return
+        self.apply_joints(positions, [0.0] * len(positions))
+        if not self.timeline.is_playing() and self._joint_indices_tensor is not None:
+            self._stop_joints(self._joint_indices_tensor)
 
     def _encoded_sleep_body_ids(self) -> list[int]:
         """Bodies to sleep/wake as a unit: the articulation (any link path
@@ -593,39 +1034,30 @@ class MotionStreamConnector:
         timeline stops keeps the last simulated joint values in both - the
         robot looks frozen mid-pose instead of returning to its authored one.
 
-        The counter is cleared only once the wake was issued. Clearing it
-        first would drop the retry in apply_pending_joints on the paths where
-        the wake does nothing, leaving the articulation asleep for good.
+        The targets applied so far belong to the play that ends here. They
+        are forgotten, or hold_position would write them into the next play
+        when that starts before this stream is closed.
         """
+        self._last_applied_joints = None
+        self._last_applied_velocities = None
+        self._wake()
+
+    def _wake(self) -> None:
+        """Clears the idle counter only once the wake was issued: left set, it
+        makes the next target and the frame hub try again."""
         if self._set_articulation_sleep(False):
             self._idle_frames = 0
+            self._wake_owed = False
 
     def maybe_sleep_when_idle(self):
-        """Called once per frame by the hub: after _IDLE_SLEEP_FRAMES frames
+        """Called once per frame by the hub: after IDLE_SLEEP_FRAMES frames
         without a new joint target, put the articulation to sleep -- exactly
         once, on the frame the counter hits the threshold."""
         if self._sleep_unavailable or not self.timeline.is_playing():
             return
         self._idle_frames += 1
-        if self._idle_frames == _IDLE_SLEEP_FRAMES:
+        if self._idle_frames == IDLE_SLEEP_FRAMES:
             self._set_articulation_sleep(True)
-
-    def _stream_joint_positions_in_api_units(self) -> list[float]:
-        """Joint positions in stream order and API units (mm for prismatic).
-
-        Reads through the articulation, which falls back to the USD
-        JointStateAPI attributes when no physics view exists. open() primes the
-        stream with this before the timeline starts, when there is no view to
-        read, and the first measured sample replaces it.
-        """
-        articulation = self.motion_group.articulation
-        if articulation is None:
-            raise ValueError(
-                f"{self.motion_group.identifier} has no articulation to read joints from"
-            )
-        return self._to_api_units(
-            self._select_stream_joints(articulation.get_joint_positions())
-        )
 
     def _select_stream_joints(self, all_values: np.ndarray) -> list[float]:
         """Articulation DOF order -> stream joint order (see joint_indices)."""
@@ -665,6 +1097,12 @@ class MotionStreamConnector:
         echoing the command rather than repeating a frozen state the
         controller would wait on forever.
         """
+        # Before this stream's first target the robot may still stand in the
+        # authored pose. Reported, that pose would show NOVA's robot jumping
+        # there and back, so replies echo the commands until then.
+        if self._last_applied_joints is None:
+            self._drop_measured_state()
+            return
         articulation = self.motion_group.articulation
         if (
             not articulation
@@ -690,16 +1128,13 @@ class MotionStreamConnector:
         if all_positions is None or all_velocities is None:
             self._drop_measured_state()
             return
-        self._measured_positions = self._to_api_units(
-            self._select_stream_joints(all_positions)
-        )
-        self._measured_velocities = self._to_api_units(
-            self._select_stream_joints(all_velocities)
+        self._measured_state = JointState(
+            positions=self._to_api_units(self._select_stream_joints(all_positions)),
+            velocities=self._to_api_units(self._select_stream_joints(all_velocities)),
         )
 
     def _drop_measured_state(self) -> None:
-        self._measured_positions = None
-        self._measured_velocities = None
+        self._measured_state = None
 
     def _physics_view_is_live(self) -> bool:
         """False while the stage's physics simulation view is invalidated.
@@ -783,7 +1218,7 @@ class MotionStreamConnector:
                     f"{self.configuration.motion_group}: joint_indices isn't a full DOF "
                     "permutation, direct physics-view target write not used"
                 )
-                self._direct_physics_write = _DIRECT_PHYSICS_WRITE_UNAVAILABLE
+                self._direct_physics_write = DIRECT_PHYSICS_WRITE_UNAVAILABLE
                 return
             env_indices = view._backend_utils.resolve_indices(
                 None, view.count, view._device
@@ -793,9 +1228,13 @@ class MotionStreamConnector:
             carb.log_info(
                 f"Direct physics-view target write unavailable, using apply_action instead: {error}"
             )
-            self._direct_physics_write = _DIRECT_PHYSICS_WRITE_UNAVAILABLE
+            self._direct_physics_write = DIRECT_PHYSICS_WRITE_UNAVAILABLE
 
-    def _try_direct_physics_write(self, joint_positions_array: torch.Tensor) -> bool:
+    def _try_direct_physics_write(
+        self,
+        joint_positions_array: torch.Tensor,
+        joint_velocities_array: torch.Tensor | None = None,
+    ) -> bool:
         # apply_joints derives the index tensor before it calls this, so the
         # slow apply_action path below is what runs if it ever is missing.
         if self._joint_indices_tensor is None:
@@ -828,6 +1267,12 @@ class MotionStreamConnector:
             )
             all_dof_targets[0, self._joint_indices_tensor] = joint_positions_array
             physics_view.set_dof_position_targets(all_dof_targets, env_indices)
+            if joint_velocities_array is not None:
+                all_dof_velocities = torch.empty_like(all_dof_targets)
+                all_dof_velocities[0, self._joint_indices_tensor] = (
+                    joint_velocities_array
+                )
+                physics_view.set_dof_velocity_targets(all_dof_velocities, env_indices)
             return True
         except Exception as error:
             carb.log_warn(
@@ -840,10 +1285,14 @@ class MotionStreamConnector:
             self._direct_physics_write = None
             return False
 
-    def _reject(self, message: str) -> bool:
-        """Log *message* once for this connector and report the target as unusable."""
-        if not self._apply_rejection_logged:
-            self._apply_rejection_logged = True
+    def _reject(self, rejection: _Rejection, message: str) -> bool:
+        """Log *message* once per *rejection* and report the values as unusable.
+
+        Samples and targets are separate kinds, so a bad sample from NOVA
+        cannot silence the check that guards the GPU write.
+        """
+        if rejection not in self._logged_rejections:
+            self._logged_rejections.add(rejection)
             carb.log_error(message)
         return False
 
@@ -861,9 +1310,10 @@ class MotionStreamConnector:
         for index, value in enumerate(joint_positions):
             if not math.isfinite(value):
                 return self._reject(
+                    _Rejection.TARGET,
                     f"Discarding joint target for {self.configuration.motion_group}: "
                     f"value at index {index} is not finite ({value!r}). "
-                    f"Targets: {joint_positions}"
+                    f"Targets: {joint_positions}",
                 )
 
         if self.joint_indices is None:
@@ -871,60 +1321,87 @@ class MotionStreamConnector:
 
         if len(self.joint_indices) != len(joint_positions):
             return self._reject(
+                _Rejection.TARGET,
                 f"Discarding joint target for {self.configuration.motion_group}: "
                 f"{len(joint_positions)} value(s) for {len(self.joint_indices)} "
                 f"joint index/indices {self.joint_indices} on articulation "
                 f"'{self.motion_group.identifier}'. The stream and the resolved "
-                f"articulation disagree about the joint count."
+                f"articulation disagree about the joint count.",
             )
 
         num_dof = getattr(self.motion_group.articulation, "num_dof", None)
         if num_dof is not None and max(self.joint_indices, default=-1) >= num_dof:
             return self._reject(
+                _Rejection.TARGET,
                 f"Discarding joint target for {self.configuration.motion_group}: "
                 f"joint indices {self.joint_indices} exceed the "
                 f"{num_dof} degree(s) of freedom of articulation "
-                f"'{self.motion_group.identifier}'."
+                f"'{self.motion_group.identifier}'.",
             )
 
         return True
 
-    def apply_joints(self, joint_positions: list[float]) -> None:
-        """
-        This function is called when the user changes one of the float fields
-        to control a motion_group joint position target. The index of the joint and the new
-        desired value are passed in as arguments.
+    def apply_joints(
+        self,
+        joint_positions: list[float],
+        joint_velocities: list[float] | None = None,
+    ) -> None:
+        """Write joint targets of this motion group to PhysX.
 
-        This function assumes that there is a guarantee it is called safely.
-        I.e. A valid Articulation has been selected and initialized
-        and the timeline is playing.  These gurantees are given by careful UI
-        programming.  The joint control frames are only visible to the user when
-        these guarantees are met.
+        Runs on Kit's thread only: apply_step_targets calls it once per
+        physics step with the playback's targets, and hold_position when a
+        stream closes. A target equal to the last one is not written again.
 
         Args:
             joint_positions (float): New position target for motion_group joints (needs to match joint count)
+            joint_velocities (float): Velocity targets in API units per second, or
+                None to leave the drives' velocity targets as they are
         """
+        write = self._checked_target_write(joint_positions, joint_velocities)
+        if write is not None:
+            self._write_targets(write)
+
+    def place_joints(
+        self,
+        joint_positions: list[float],
+        joint_velocities: list[float] | None = None,
+    ) -> None:
+        """Set the joints to the positions, at rest, and write the targets.
+
+        Takes what apply_joints takes. The joints are not driven there, so
+        nothing the robot stands on is pushed.
+        """
+        write = self._checked_target_write(joint_positions, joint_velocities)
+        if write is None:
+            return
+        self._set_joints_at_rest(write.positions_array, write.joint_indices_array)
+        self._write_targets(write)
+
+    def _checked_target_write(
+        self, joint_positions: list[float], joint_velocities: list[float] | None
+    ) -> _TargetWrite | None:
+        """None for targets that cannot be written, or need not be."""
         if (
             not self.motion_group.articulation
             or not self.motion_group.articulation.is_valid()
         ):
             carb.log_error(f"Invalid articulation for {(self.motion_group.identifier)}")
-            return
+            return None
 
         if not self._physics_view_is_live():
-            return
+            return None
 
         if self.stream_joint_count is None:
             carb.log_error(
                 f'Attempted to set joints for "{self.configuration.controller}" but joint count is unknown'
             )
-            return
+            return None
 
         if self.stream_joint_count < len(joint_positions):
             carb.log_verbose(
                 f'Attempted to set "{self.configuration.controller}" joints with more joint values than known joint count {self.stream_joint_count}'
             )
-            return
+            return None
 
         # Re-applying an unchanged target keeps the PhysX articulation awake and
         # dirties USD every frame; Kit's selection-coupled listeners (property
@@ -933,24 +1410,27 @@ class MotionStreamConnector:
         incoming_positions = list(joint_positions)
 
         if not self._targets_applicable(incoming_positions):
-            return
+            return None
 
-        if (
-            self._last_applied_joints is not None
-            and len(self._last_applied_joints) == len(incoming_positions)
-            and all(
-                abs(last - new) <= _JOINT_TARGET_EPSILON
-                for last, new in zip(self._last_applied_joints, incoming_positions)
-            )
-        ):
-            return
+        incoming_velocities = (
+            list(joint_velocities) if joint_velocities is not None else None
+        )
+        if self._already_applied(incoming_positions, incoming_velocities):
+            return None
 
-        joint_positions = self._to_stage_units(joint_positions)
+        joint_positions = self._to_stage_units(list(joint_positions))
 
         # NOTE: reusing a buffer via as_tensor()/copy_() was measured ~35%
         # slower than a fresh torch.tensor at this size; the values change
         # every call, so there is no reuse to be had anyway.
         joint_positions_array = torch.tensor(joint_positions, dtype=torch.float32)
+        joint_velocities_array = (
+            torch.tensor(
+                self._to_stage_units(list(incoming_velocities)), dtype=torch.float32
+            )
+            if incoming_velocities is not None
+            else None
+        )
 
         if self._joint_indices_tensor is None:
             # open() derives the tensor from joint_indices; this fallback only
@@ -958,14 +1438,141 @@ class MotionStreamConnector:
             self._joint_indices_tensor = torch.tensor(
                 range(len(joint_positions)), dtype=torch.long
             )
-        joint_indices_array = self._joint_indices_tensor
+        return _TargetWrite(
+            self.motion_group.articulation,
+            incoming_positions,
+            incoming_velocities,
+            joint_positions_array,
+            joint_velocities_array,
+            self._joint_indices_tensor,
+        )
 
+    def _write_targets(self, write: _TargetWrite) -> None:
         # Direct physics-view write when verified safe (see _init_direct_physics_write).
-        if not self._try_direct_physics_write(joint_positions_array):
+        if not self._try_direct_physics_write(
+            write.positions_array, write.velocities_array
+        ):
             motion_group_action = ArticulationAction(
-                joint_positions=joint_positions_array,
-                joint_indices=joint_indices_array,
+                joint_positions=write.positions_array,
+                joint_velocities=write.velocities_array,
+                joint_indices=write.joint_indices_array,
             )
-            self.motion_group.articulation.apply_action(motion_group_action)
+            write.articulation.apply_action(motion_group_action)
         # Snapshot of the unscaled incoming values for the unchanged-target check.
-        self._last_applied_joints = incoming_positions
+        self._last_applied_joints = write.positions
+        if write.velocities is not None:
+            self._last_applied_velocities = write.velocities
+
+    def _set_joints_at_rest(
+        self, positions: torch.Tensor, indices: torch.Tensor
+    ) -> None:
+        """Set the joints without a drive force, so nothing the robot stands on
+        is pushed. Isaac Sim sets the joints' position targets with them."""
+        articulation = self.motion_group.articulation
+        if articulation is None:
+            return
+        other_targets = self._targets_of_other_joints(articulation)
+        articulation.set_joint_positions(positions, joint_indices=indices)
+        _set_speeds_to_zero(articulation, indices)
+        _apply_targets(articulation, other_targets)
+
+    def _stop_joints(self, indices: torch.Tensor) -> None:
+        """Set the joints' speed to zero, without a drive force."""
+        articulation = self.motion_group.articulation
+        if articulation is None:
+            return
+        other_targets = self._targets_of_other_joints(articulation)
+        _set_speeds_to_zero(articulation, indices)
+        _apply_targets(articulation, other_targets)
+
+    def _targets_of_other_joints(self, articulation: Any) -> ArticulationAction | None:
+        """The drive targets of the articulation's joints that belong to other
+        motion groups, or None when this one has them all.
+
+        Isaac Sim sets joints by writing the positions and speeds of the whole
+        articulation back as its targets. That replaces the targets of the
+        other motion groups' joints, which are written back after it.
+        """
+        if self.joint_indices is None:
+            return None
+        own_joints = set(self.joint_indices)
+        other_joints = [
+            joint for joint in range(articulation.num_dof) if joint not in own_joints
+        ]
+        if not other_joints:
+            return None
+        applied = articulation.get_applied_action()
+        if applied is None:
+            return None
+        return ArticulationAction(
+            joint_positions=_values_at(applied.joint_positions, other_joints),
+            joint_velocities=_values_at(applied.joint_velocities, other_joints),
+            joint_indices=torch.tensor(other_joints, dtype=torch.long),
+        )
+
+
+def _set_speeds_to_zero(articulation: Any, indices: torch.Tensor) -> None:
+    articulation.set_joint_velocities(
+        torch.zeros(indices.shape[0], dtype=torch.float32), joint_indices=indices
+    )
+
+
+def _apply_targets(articulation: Any, targets: ArticulationAction | None) -> None:
+    if targets is not None:
+        articulation.apply_action(targets)
+
+
+def _values_at(values: Any, joints: list[int]) -> Any:
+    return None if values is None else values[joints]
+
+
+def _read_physics_feedback_setting() -> bool:
+    """On unless the setting says otherwise."""
+    settings_value = carb.settings.get_settings().get(_PHYSICS_FEEDBACK_SETTING)
+    return True if settings_value is None else bool(settings_value)
+
+
+def _automatic_mode_speed_limits(
+    description: wb_models.MotionGroupDescription, joint_count: int | None
+) -> list[float]:
+    """The joints' speed limits in automatic mode, the mode NOVA runs programs
+    in. Empty unless there is one for each joint."""
+    limit_set = getattr(description.operation_limits, "auto_limits", None)
+    joints = (limit_set.joints if limit_set else None) or []
+    speeds = [joint.velocity for joint in joints]
+    if len(speeds) != joint_count:
+        return []
+    # A joint cannot be told to have jumped by a limit of zero or less.
+    if any(speed is None or speed <= 0.0 for speed in speeds):
+        return []
+    return speeds
+
+
+def timestamp_seconds(timestamp: Any) -> float | None:
+    """Seconds of an RFC 3339 UTC time stamp like 2026-11-23T11:27:53.951067442Z.
+
+    None for anything else. Only differences between time stamps matter, so
+    other zones are not worth a slower parser on the stream's hot path.
+    """
+    if not isinstance(timestamp, str) or not timestamp.endswith("Z"):
+        return None
+    date, _, clock = timestamp[:-1].partition("T")
+    whole, _, fraction = clock.partition(".")
+    try:
+        year, month, day = (int(part) for part in date.split("-"))
+        hour, minute, second = (int(part) for part in whole.split(":"))
+        seconds = calendar.timegm((year, month, day, hour, minute, second))
+        return seconds + (float(f"0.{fraction}") if fraction else 0.0)
+    except ValueError:
+        return None
+
+
+def _unchanged(last: list[float] | None, new: list[float]) -> bool:
+    return (
+        last is not None
+        and len(last) == len(new)
+        and all(
+            abs(previous - value) <= JOINT_TARGET_EPSILON
+            for previous, value in zip(last, new)
+        )
+    )

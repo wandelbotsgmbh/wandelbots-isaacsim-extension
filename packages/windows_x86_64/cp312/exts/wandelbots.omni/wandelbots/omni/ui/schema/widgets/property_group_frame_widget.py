@@ -2,6 +2,7 @@ from typing import Callable
 from omni.kit.window.property.templates import SimplePropertyWidget
 from omni.kit.property.usd.prim_selection_payload import PrimSelectionPayload
 from .attribute_widget import AttributeWidget
+from .prim_section import PrimSection
 from pxr import Usd
 import carb
 
@@ -60,7 +61,7 @@ class PropertyGroupFrameWidget(SimplePropertyWidget):
         super().__init__("Wandelbots NOVA")
         self.id = id
 
-        self._base_subwidgets: list[AttributeWidget] = []
+        self._base_subwidgets: list[AttributeWidget | PrimSection] = []
         self._base_enabled: list[bool] = []
         self._any_visible = False
         self._refresh_enabled = False
@@ -79,6 +80,11 @@ class PropertyGroupFrameWidget(SimplePropertyWidget):
                 attributes_order=schema_component.attributes_order,
             )
         )
+        self.request_rebuild()
+
+    def add_widget(self, widget: PrimSection) -> None:
+        """A section that is chosen by something other than an applied API."""
+        self._base_subwidgets.append(widget)
         self.request_rebuild()
 
     def register_popup_menu_populate_fn(self, base_name, populate_fn):

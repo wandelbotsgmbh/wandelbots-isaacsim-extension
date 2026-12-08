@@ -2,20 +2,18 @@ import asyncio
 import math
 from dataclasses import dataclass, field
 
-import aiohttp
 import carb
 import numpy as np
 import pydantic
 import wandelbots_api_client.v2 as wb
 import wandelbots_api_client.v2.models as wb_models
-from wandelbots_api_client.v2.exceptions import OpenApiException
+from wandelbots_api_client.v2.exceptions import ApiException
 
 from wandelbots.omni.datatypes import WSPose
 from wandelbots.omni.manipulators import MotionStreamConfiguration
-from wandelbots.omni.utils.api import get_api_client_from_config
+from wandelbots.omni.utils.api import API_ERRORS, get_api_client_from_config
 from wandelbots.omni.utils.math import matrix_to_pose, pose_to_matrix
 
-API_ERRORS = (OpenApiException, aiohttp.ClientError, asyncio.TimeoutError)
 REQUEST_ERRORS = (*API_ERRORS, pydantic.ValidationError)
 
 FULL_TURN = 2.0 * math.pi
@@ -176,6 +174,15 @@ def kinematic_configurations_match(
     return not include_turns or axis_turns(first) == axis_turns(second)
 
 
+def joint_values_match(
+    first: list[float], second: list[float], tolerance: float = 1e-4
+) -> bool:
+    """Whether two joint vectors are equal within a per-joint tolerance in radians."""
+    return len(first) == len(second) and all(
+        abs(a - b) < tolerance for a, b in zip(first, second)
+    )
+
+
 def find_joint_values_index(
     joint_configs: list[list[float]],
     joint_values: list[float],
@@ -183,9 +190,7 @@ def find_joint_values_index(
 ) -> int | None:
     """Index of the solution equal to *joint_values* within a per-joint tolerance."""
     for index, config in enumerate(joint_configs):
-        if len(config) == len(joint_values) and all(
-            abs(a - b) < tolerance for a, b in zip(config, joint_values)
-        ):
+        if joint_values_match(config, joint_values, tolerance):
             return index
     return None
 
@@ -694,33 +699,147 @@ def clamp_step_size(step_size: float | None) -> float | None:
     return max(MIN_STEP_SIZE, step_size)
 
 
-def build_collision_free_algorithm(
-    max_iterations: int, step_size: float | None = None
-) -> wb_models.CollisionFreeAlgorithm:
-    """RRT-Connect settings for collision-free planning and for skill export.
+def rrt_connect_fields(max_iterations: int, step_size: float | None = None) -> dict:
+    """Constructor fields for an RRT-Connect search.
 
     A *step_size* of None leaves the search to size its own steps. A value
     fixes the step, and the superseded ``adaptive_step_size`` and
     ``max_step_size`` are set to match it: the client serialises their
     defaults either way, so setting ``step_size`` alone would send an adaptive
     setting alongside the fixed one and leave the server free to pick either.
+
+    Returned as fields rather than a finished model because a published command
+    routine needs the tagged subclass that carries the ``type`` discriminator.
     """
-    if step_size is None:
-        return wb_models.CollisionFreeAlgorithm(
-            wb_models.RRTConnectAlgorithm(
-                max_iterations=max_iterations,
-                algorithm_name="RRTConnectAlgorithm",
-            )
-        )
+    fields = {
+        "max_iterations": max_iterations,
+        "algorithm_name": "RRTConnectAlgorithm",
+    }
+    if step_size is not None:
+        fields["step_size"] = wb_models.RRTConnectAlgorithmStepSize(step_size)
+        fields["adaptive_step_size"] = False
+        fields["max_step_size"] = step_size
+    return fields
+
+
+def build_collision_free_algorithm(
+    max_iterations: int, step_size: float | None = None
+) -> wb_models.CollisionFreeAlgorithm:
+    """RRT-Connect settings for collision-free planning and for skill export."""
     return wb_models.CollisionFreeAlgorithm(
-        wb_models.RRTConnectAlgorithm(
-            max_iterations=max_iterations,
-            algorithm_name="RRTConnectAlgorithm",
-            step_size=wb_models.RRTConnectAlgorithmStepSize(step_size),
-            adaptive_step_size=False,
-            max_step_size=step_size,
-        )
+        wb_models.RRTConnectAlgorithm(**rrt_connect_fields(max_iterations, step_size))
     )
+
+
+class Kinematics:
+    """Batched kinematic queries for one cell. The caller owns *api_client*."""
+
+    def __init__(self, api_client: wb.ApiClient, cell: str) -> None:
+        self._api_client = api_client
+        self._api = wb.KinematicsApi(api_client)
+        self._cell = cell
+
+    @property
+    def api_client(self) -> wb.ApiClient:
+        return self._api_client
+
+    @property
+    def cell(self) -> str:
+        return self._cell
+
+    async def configurations_for_joints(
+        self, motion_group_model: str, joint_positions: list[list[float]]
+    ) -> list[wb_models.KinematicConfiguration] | None:
+        """Kinematic configuration per joint position, or None if the model has none.
+
+        NOVA computes the branch only for 6-axis robots with a spherical or offset wrist
+        and answers 422 for anything else, such as a 7-axis robot or one on a track.
+        """
+        if not joint_positions:
+            return []
+        request = wb_models.GetKinematicConfigurationRequest(
+            motion_group_model=motion_group_model,
+            joint_positions=joint_positions,
+        )
+        try:
+            response = await self._api.get_kinematic_configuration(
+                cell=self._cell, get_kinematic_configuration_request=request
+            )
+        except ApiException as exc:
+            if exc.status == 422:
+                carb.log_info(
+                    f"Motion group model '{motion_group_model}' does not support "
+                    "kinematic branch calculation; poses will not carry a kinematic "
+                    "configuration."
+                )
+                return None
+            raise
+        return list(response.kinematic_configurations or [])
+
+    async def joints_for_poses(
+        self,
+        motion_group_model: str,
+        configured_poses: list[wb_models.ConfiguredPose],
+        *,
+        tcp_offset: wb_models.Pose | None = None,
+        mounting: wb_models.Pose | None = None,
+    ) -> list[list[float]] | None:
+        """Joint values per configured pose, or None if they could not be resolved.
+
+        An unreachable pose is logged, not raised: it is a problem with one pose, not
+        a broken import.
+        """
+        if not configured_poses:
+            return []
+        request = wb_models.ConfiguredPoseInverseRequest(
+            motion_group_model=motion_group_model,
+            tcp_poses=configured_poses,
+            tcp_offset=tcp_offset,
+            mounting=mounting,
+        )
+        try:
+            response = await self._api.configured_pose_inverse(
+                cell=self._cell, configured_pose_inverse_request=request
+            )
+        except ApiException as exc:
+            carb.log_warn(f"Inverse kinematics for taught poses failed: {exc}")
+            return None
+
+        resolved = getattr(response.response, "actual_instance", None)
+        if isinstance(resolved, list):
+            return [list(joints) for joints in resolved]
+
+        carb.log_warn(
+            "Inverse kinematics could not resolve the taught poses: "
+            f"{getattr(resolved, 'feedbacks', resolved)}"
+        )
+        return None
+
+    async def poses_for_joints(
+        self,
+        motion_group_model: str,
+        joint_positions: list[list[float]],
+        *,
+        tcp_offset: wb_models.Pose | None = None,
+        mounting: wb_models.Pose | None = None,
+    ) -> list[WSPose] | None:
+        """TCP pose per joint position, or None if forward kinematics failed."""
+        if not joint_positions:
+            return []
+        request = wb_models.ForwardKinematicsRequest(
+            motion_group_model=motion_group_model,
+            joint_positions=joint_positions,
+            tcp_offset=tcp_offset,
+            mounting=mounting,
+        )
+        try:
+            response = await self._api.forward_kinematics(
+                cell=self._cell, forward_kinematics_request=request
+            )
+        except ApiException as exc:
+            carb.log_warn(f"Forward kinematics failed: {exc}")
+            return None
+        return [WSPose.from_nova_pose(pose) for pose in (response.tcp_poses or [])]
 
 
 def _feedback_names(failed_response: object) -> set[str]:

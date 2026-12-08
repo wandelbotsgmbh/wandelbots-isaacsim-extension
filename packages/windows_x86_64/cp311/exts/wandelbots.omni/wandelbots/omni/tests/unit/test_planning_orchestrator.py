@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from wandelbots_api_client.v2.exceptions import ApiException
+
 import omni.kit.test
+import omni.usd
 import wandelbots_api_client.v2.models as wb_v2_models
 
 from wandelbots.omni.datatypes import WSPose
@@ -15,19 +17,18 @@ from wandelbots.omni.tests.unit.test_fixtures import (
     SAMPLE_JOINT_CONFIGS,
     make_mock_api_configuration,
 )
-from wandelbots.omni.ui.tool.planner_utils import PlanFailure
-from wandelbots.omni.ui.tool.trajectory_planner.events import TrajectoryPlannerEvents
-from wandelbots.omni.ui.tool.trajectory_planner.planning_orchestrator import (
-    PlanningOrchestrator,
-    failed_pose_index,
-    mark_planning_failure,
+from wandelbots.omni.ui.tool.command_routine_planner.events import (
+    CommandRoutinePlannerEvents,
 )
-from wandelbots.omni.ui.tool.trajectory_planner.pose_tree_widget import (
+from wandelbots.omni.ui.tool.command_routine_planner.planning_orchestrator import (
+    PlanningOrchestrator,
+)
+from wandelbots.omni.ui.tool.command_routine_planner.pose_tree_widget import (
     PoseItem,
     PoseModel,
 )
 
-_ORCHESTRATOR = "wandelbots.omni.ui.tool.trajectory_planner.planning_orchestrator"
+_ORCHESTRATOR = "wandelbots.omni.ui.tool.command_routine_planner.planning_orchestrator"
 
 
 def _close_coro_side_effect(coro):
@@ -48,23 +49,18 @@ class TestPlanningOrchestrator(omni.kit.test.AsyncTestCase):
     async def setUp(self):
         self.pose_model = PoseModel()
         self.api_config = make_mock_api_configuration()
-        self.callbacks = {
-            "on_plan_started": MagicMock(),
-            "on_plan_progress": MagicMock(),
-            "on_plan_complete": MagicMock(),
-            "on_plan_failed": MagicMock(),
-        }
-        self.events = TrajectoryPlannerEvents()
-        self.events.plan_started.connect(self.callbacks["on_plan_started"])
-        self.events.plan_progress.connect(self.callbacks["on_plan_progress"])
-        self.events.plan_complete.connect(self.callbacks["on_plan_complete"])
-        self.events.plan_failed.connect(self.callbacks["on_plan_failed"])
+        self.on_plan_complete = MagicMock()
+        self.events = CommandRoutinePlannerEvents()
+        self.events.plan_complete.connect(self.on_plan_complete)
 
     async def tearDown(self):
         pass
 
     def _create_orchestrator(
-        self, collision_setup: str | None = None, settings: dict | None = None
+        self,
+        collision_setup: str | None = None,
+        settings: dict | None = None,
+        get_mg_prim_path=lambda: "/World/robot",
     ) -> PlanningOrchestrator:
         all_settings = {"tcp_velocity": 500.0, "tcp_acceleration": 2000.0}
         all_settings.update(settings or {})
@@ -72,19 +68,11 @@ class TestPlanningOrchestrator(omni.kit.test.AsyncTestCase):
             pose_model=self.pose_model,
             get_api_config=lambda: self.api_config,
             get_stream_params=lambda: ("cell", "ur10e", "0@ur10e"),
-            get_mg_prim_path=lambda: "/World/robot",
+            get_mg_prim_path=get_mg_prim_path,
             get_selected_tcp=lambda: "tcp_flange",
-            get_collision_setup=lambda: collision_setup,
             get_settings=lambda: all_settings,
             events=self.events,
         )
-
-    async def _run_plan(self, orch: PlanningOrchestrator) -> None:
-        """Start plan() and wait for its task instead of Kit's async engine."""
-        with patch(f"{_ORCHESTRATOR}.run_coroutine", side_effect=asyncio.ensure_future):
-            orch.plan()
-            task = orch._plan_task
-        await task
 
     def _add_poses_to_model(self, count: int = 3) -> list[PoseItem]:
         items = []
@@ -107,52 +95,16 @@ class TestPlanningOrchestrator(omni.kit.test.AsyncTestCase):
         self.assertIsNone(orch.planned_joint_trajectory)
         self.assertIsNone(orch.trajectory_name)
 
-    # -- plan() validation -----------------------------------------------------
-
-    @patch(
-        "wandelbots.omni.ui.tool.trajectory_planner.planning_orchestrator.run_coroutine"
-    )
-    async def test_plan_requires_at_least_two_poses(self, mock_run_coroutine):
+    async def test_adopt_plan_takes_the_trajectory_nova_planned(self):
         orch = self._create_orchestrator()
-        self.pose_model.add_pose("/World/p0", "P0", WSPose(pose=[0, 0, 0, 0, 0, 0]))
+        trajectory = _trajectory(3)
 
-        orch.plan()
+        orch.adopt_plan(trajectory)
 
-        mock_run_coroutine.assert_not_called()
-        self.callbacks["on_plan_started"].assert_not_called()
-
-    @patch(
-        "wandelbots.omni.ui.tool.trajectory_planner.planning_orchestrator.run_coroutine"
-    )
-    async def test_plan_requires_stream_params(self, mock_run_coroutine):
-        orch = PlanningOrchestrator(
-            pose_model=self.pose_model,
-            get_api_config=lambda: self.api_config,
-            get_stream_params=lambda: None,  # No stream params
-            get_mg_prim_path=lambda: None,
-            get_selected_tcp=lambda: None,
-            get_collision_setup=lambda: None,
-            get_settings=lambda: {},
-            events=TrajectoryPlannerEvents(),
-        )
-        self._add_poses_to_model(3)
-
-        orch.plan()
-
-        mock_run_coroutine.assert_not_called()
-
-    @patch(
-        "wandelbots.omni.ui.tool.trajectory_planner.planning_orchestrator.run_coroutine"
-    )
-    async def test_plan_starts_task_with_valid_poses(self, mock_run_coroutine):
-        mock_run_coroutine.side_effect = _close_coro_side_effect
-        orch = self._create_orchestrator()
-        self._add_poses_to_model(3)
-
-        orch.plan()
-
-        mock_run_coroutine.assert_called_once()
-        self.callbacks["on_plan_started"].assert_called_once()
+        self.assertTrue(orch.trajectory_planned)
+        self.assertIs(orch.planned_joint_trajectory, trajectory)
+        self.assertFalse(orch.trajectory_stale)
+        self.on_plan_complete.assert_called_once_with(trajectory)
 
     # -- invalidate() ----------------------------------------------------------
 
@@ -213,51 +165,6 @@ class TestPlanningOrchestrator(omni.kit.test.AsyncTestCase):
 
         on_invalidated.assert_called_once()
 
-    # -- plan failure ----------------------------------------------------------
-
-    async def test_plan_failed_payload_is_plan_failure_when_no_collision_scene(self):
-        orch = self._create_orchestrator(settings={"plan_collision_free": True})
-        self._add_poses_to_model(2)
-
-        await self._run_plan(orch)
-
-        failure = self.callbacks["on_plan_failed"].call_args.args[0]
-        self.assertIsInstance(failure, PlanFailure)
-        self.assertEqual(failure.error, "No collision scene selected")
-
-    @patch(f"{_ORCHESTRATOR}.plan_trajectory_segments")
-    async def test_plan_failure_marks_failing_pose_red(self, mock_plan_segments):
-        failure = PlanFailure(
-            error="FeedbackCollision",
-            failed_joint_position=SAMPLE_JOINT_CONFIGS[1],
-            error_location_on_trajectory=0.5,
-            segment_index=0,
-        )
-        mock_plan_segments.return_value = failure
-        orch = self._create_orchestrator()
-        items = self._add_poses_to_model(3)
-
-        await self._run_plan(orch)
-
-        self.assertEqual([item.planned for item in items], [True, False, None])
-        self.callbacks["on_plan_failed"].assert_called_once_with(failure)
-        self.assertFalse(orch.trajectory_planned)
-
-    @patch(f"{_ORCHESTRATOR}.plan_collision_free")
-    async def test_collision_free_failure_shows_unreachable_target(self, mock_plan_cf):
-        mock_plan_cf.return_value = PlanFailure(error="max iterations", segment_index=1)
-        orch = self._create_orchestrator(
-            collision_setup="scene", settings={"plan_collision_free": True}
-        )
-        items = self._add_poses_to_model(3)
-        items[2].joint_configs = [SAMPLE_JOINT_CONFIGS[2]]
-
-        await self._run_plan(orch)
-
-        failure = self.callbacks["on_plan_failed"].call_args.args[0]
-        self.assertEqual(failure.failed_joint_position, SAMPLE_JOINT_CONFIGS[2])
-        self.assertEqual([item.planned for item in items], [True, True, False])
-
     # -- render helpers --------------------------------------------------------
 
     @contextlib.contextmanager
@@ -274,60 +181,19 @@ class TestPlanningOrchestrator(omni.kit.test.AsyncTestCase):
 
         no_stage = MagicMock()
         no_stage.get_stage.return_value = None
+        if not isinstance(service.joint_dynamics, AsyncMock):
+            # An instance without a dynamic model: the curve comes without torques.
+            service.joint_dynamics = AsyncMock(side_effect=ApiException(status=404))
         with (
             patch(f"{_ORCHESTRATOR}.run_coroutine", side_effect=start),
             patch(
-                f"{_ORCHESTRATOR}.get_trajectory_planner_service", return_value=service
+                f"{_ORCHESTRATOR}.get_command_routine_planner_service",
+                return_value=service,
             ),
             patch(f"{_ORCHESTRATOR}.get_trajectory_builder", return_value=builder),
             patch(f"{_ORCHESTRATOR}.omni.usd.get_context", return_value=no_stage),
         ):
             yield
-
-    async def test_visualize_failed_trajectory_draws_tracked_red_curve(self):
-        orch = self._create_orchestrator()
-        orch.set_skill_name("my skill")
-        service = MagicMock()
-        service.forward_kinematics = AsyncMock(return_value=[[0.0] * 6, [1.0] * 6])
-        builder = MagicMock()
-        started: list = []
-
-        with self._render_patches(service, builder, started):
-            orch.visualize_failed_trajectory(SAMPLE_JOINT_CONFIGS[:2])
-            await started[0]
-            builder.create_trajectory.assert_called_once()
-            data = builder.create_trajectory.call_args.args[0]
-            self.assertEqual(data.name, "my_skill_failed")
-            self.assertEqual(tuple(data.options.color), (255, 0, 0))
-
-            orch.invalidate()
-
-        builder.remove_trajectory.assert_called_once_with("my_skill_failed")
-
-    async def test_remove_segment_trajectories_cancels_pending_render(self):
-        orch = self._create_orchestrator()
-        forward_kinematics_started = asyncio.Event()
-        never_finished = asyncio.Event()
-
-        async def blocked_forward_kinematics(**_kwargs):
-            forward_kinematics_started.set()
-            await never_finished.wait()
-
-        service = MagicMock()
-        service.forward_kinematics = blocked_forward_kinematics
-        builder = MagicMock()
-        started: list = []
-
-        with self._render_patches(service, builder, started):
-            orch.visualize_failed_trajectory(SAMPLE_JOINT_CONFIGS[:2])
-            await forward_kinematics_started.wait()
-            # A replan or edit clears the segment curves while FK is in flight.
-            orch.invalidate()
-            await asyncio.sleep(0)
-
-        self.assertTrue(started[0].cancelled())
-        builder.create_trajectory.assert_not_called()
-        builder.remove_trajectory.assert_not_called()
 
     # -- set_planned() ---------------------------------------------------------
 
@@ -409,13 +275,148 @@ class TestPlanningOrchestrator(omni.kit.test.AsyncTestCase):
             self.assertTrue(await orch.visualize_trajectory([0.5, 0.5, 0.5]))
 
         builder.create_marker.assert_not_called()
+        # Markers of an earlier collision-free plan must not outlive it.
+        builder.hide_markers.assert_called_once_with("my_skill_trajectory")
         service.forward_kinematics.assert_awaited_once()
+
+    def _blocking_service(self, release: asyncio.Event) -> MagicMock:
+        """Forward kinematics that waits for *release* on its first call only."""
+        calls = []
+
+        async def forward_kinematics(**_kwargs):
+            calls.append(True)
+            if len(calls) == 1:
+                await release.wait()
+            return [[0.0] * 6, [100.0] * 6, [200.0] * 6]
+
+        service = MagicMock()
+        service.forward_kinematics = forward_kinematics
+        return service
+
+    async def test_a_second_visualize_supersedes_the_first_and_builds_once(self):
+        orch = self._restored_orchestrator(None)
+        service = self._blocking_service(asyncio.Event())
+        builder = MagicMock()
+        builder.create_trajectory_async = AsyncMock()
+
+        with self._render_patches(service, builder):
+            first = asyncio.ensure_future(orch.visualize_trajectory([0.5, 0.5, 0.5]))
+            await asyncio.sleep(0)
+            second = asyncio.ensure_future(orch.visualize_trajectory([0.5, 0.5, 0.5]))
+            third = asyncio.ensure_future(orch.visualize_trajectory([0.5, 0.5, 0.5]))
+            results = await asyncio.wait_for(
+                asyncio.gather(first, second, third), timeout=5
+            )
+
+        self.assertEqual([False, False, True], results)
+        builder.create_trajectory_async.assert_awaited_once()
+
+    async def test_a_cancelled_caller_of_visualize_is_cancelled(self):
+        orch = self._restored_orchestrator(None)
+        service = self._blocking_service(asyncio.Event())
+        builder = MagicMock()
+        builder.create_trajectory_async = AsyncMock()
+
+        with self._render_patches(service, builder):
+            caller = asyncio.ensure_future(orch.visualize_trajectory([0.5, 0.5, 0.5]))
+            await asyncio.sleep(0)
+            caller.cancel()
+
+            with self.assertRaises(asyncio.CancelledError):
+                await caller
+        builder.create_trajectory_async.assert_not_awaited()
+
+    async def test_replan_rewrites_the_curve_in_place(self):
+        """The curve is hidden and rewritten, never removed and defined again:
+        that faults PhysX on the GPU while the scene is alive."""
+        orch = self._restored_orchestrator(None)
+        service = MagicMock()
+        service.forward_kinematics = AsyncMock(
+            return_value=[[0.0] * 6, [100.0] * 6, [200.0] * 6]
+        )
+        builder = MagicMock()
+        builder.create_trajectory_async = AsyncMock()
+
+        with self._render_patches(service, builder):
+            self.assertTrue(await orch.visualize_trajectory([0.5, 0.5, 0.5]))
+            orch.invalidate(remove_visualization=True)
+            orch.restore_trajectory(_trajectory(3))
+            self.assertTrue(await orch.visualize_trajectory([0.5, 0.5, 0.5]))
+
+        builder.set_trajectory_visible.assert_called_once_with(
+            "my_skill_trajectory", False
+        )
+        builder.remove_trajectory.assert_not_called()
+        self.assertEqual(builder.create_trajectory_async.await_count, 2)
+
+    async def _drawn(self, builder: MagicMock) -> PlanningOrchestrator:
+        orch = self._restored_orchestrator(None)
+        service = MagicMock()
+        service.forward_kinematics = AsyncMock(
+            return_value=[[0.0] * 6, [100.0] * 6, [200.0] * 6]
+        )
+        builder.create_trajectory_async = AsyncMock()
+        with self._render_patches(service, builder):
+            self.assertTrue(await orch.visualize_trajectory([0.5, 0.5, 0.5]))
+        return orch
+
+    async def test_a_renamed_routine_hides_its_old_curve_and_lets_it_go(self):
+        builder = MagicMock()
+        orch = await self._drawn(builder)
+
+        with self._render_patches(MagicMock(), builder):
+            orch.set_skill_name("Seam")
+            builder.set_trajectory_visible.assert_called_once_with(
+                "my_skill_trajectory", False
+            )
+            # A new routine may take the old name; closing this card leaves it alone.
+            orch.destroy()
+
+        builder.set_trajectory_visible.assert_called_once()
+        builder.remove_trajectory.assert_not_called()
+
+    async def test_closing_the_card_hides_its_curve_but_keeps_the_prim(self):
+        # A card is also closed to be rebuilt, while PhysX may run on the GPU.
+        builder = MagicMock()
+        orch = await self._drawn(builder)
+
+        with self._render_patches(MagicMock(), builder):
+            orch.destroy()
+
+        builder.set_trajectory_visible.assert_called_once_with(
+            "my_skill_trajectory", False
+        )
+        builder.remove_trajectory.assert_not_called()
+
+    async def test_new_parent_prim_removes_the_old_curve_first(self):
+        robot = {"path": "/World/robot_a"}
+        orch = self._create_orchestrator(get_mg_prim_path=lambda: robot["path"])
+        orch.set_skill_name("my skill")
+        orch.restore_trajectory(_trajectory(3))
+        service = MagicMock()
+        service.forward_kinematics = AsyncMock(
+            return_value=[[0.0] * 6, [100.0] * 6, [200.0] * 6]
+        )
+        builder = MagicMock()
+        builder.create_trajectory_async = AsyncMock()
+
+        with self._render_patches(service, builder):
+            self.assertTrue(await orch.visualize_trajectory([0.5, 0.5, 0.5]))
+            robot["path"] = "/World/robot_b"
+            self.assertTrue(await orch.visualize_trajectory([0.5, 0.5, 0.5]))
+
+        builder.remove_trajectory.assert_called_once_with("my_skill_trajectory")
+        parents = [
+            call.args[0].parent_prim_path
+            for call in builder.create_trajectory_async.await_args_list
+        ]
+        self.assertEqual(parents, ["/World/robot_a", "/World/robot_b"])
 
     async def test_marker_failure_keeps_curve_visualized(self):
         orch = self._restored_orchestrator([SAMPLE_JOINT_CONFIGS[1]])
         service = MagicMock()
         service.forward_kinematics = AsyncMock(
-            side_effect=[[[0.0] * 6, [100.0] * 6, [200.0] * 6], RuntimeError("fk down")]
+            side_effect=[[[0.0] * 6, [100.0] * 6, [200.0] * 6], ValueError("fk down")]
         )
         builder = MagicMock()
         builder.create_trajectory_async = AsyncMock()
@@ -431,83 +432,3 @@ class TestPlanningOrchestrator(omni.kit.test.AsyncTestCase):
         orch = self._create_orchestrator()
         orch.set_skill_name("my_skill")
         self.assertEqual(orch._skill_name, "my_skill")
-
-    # -- destroy() -------------------------------------------------------------
-
-    async def test_destroy_cancels_running_task(self):
-        orch = self._create_orchestrator()
-        mock_task = MagicMock()
-        orch._plan_task = mock_task
-
-        orch.destroy()
-
-        mock_task.cancel.assert_called_once()
-        self.assertIsNone(orch._plan_task)
-
-    @patch(
-        "wandelbots.omni.ui.tool.trajectory_planner.planning_orchestrator.run_coroutine"
-    )
-    async def test_plan_cancels_existing_task(self, mock_run_coroutine):
-        orch = self._create_orchestrator()
-        self._add_poses_to_model(3)
-
-        existing_task = MagicMock()
-        existing_task.done.return_value = False
-        orch._plan_task = existing_task
-
-        orch.plan()
-
-        existing_task.cancel.assert_called_once()
-        # Should NOT start a new task — just cancel
-        mock_run_coroutine.assert_not_called()
-
-
-class TestFailedPoseIndex(omni.kit.test.AsyncTestCase):
-    # Two TCP runs over five target poses; poses[0] is the start pose.
-    RUNS = [[0, 1], [2, 3, 4]]
-
-    def _failure(self, segment_index, location) -> PlanFailure:
-        return PlanFailure(
-            error="x",
-            segment_index=segment_index,
-            error_location_on_trajectory=location,
-        )
-
-    async def test_fractional_location_marks_pose_being_approached(self):
-        self.assertEqual(failed_pose_index(self.RUNS, self._failure(1, 1.3)), 4)
-
-    async def test_integer_location_marks_arrival_pose(self):
-        self.assertEqual(failed_pose_index(self.RUNS, self._failure(1, 2.0)), 4)
-
-    async def test_zero_location_marks_first_pose_of_run(self):
-        self.assertEqual(failed_pose_index(self.RUNS, self._failure(1, 0.0)), 3)
-
-    async def test_location_past_run_clamps_to_last_pose(self):
-        self.assertEqual(failed_pose_index(self.RUNS, self._failure(1, 7.0)), 5)
-
-    async def test_missing_location_marks_last_pose_of_run(self):
-        runs = [[0], [1], [2]]
-        self.assertEqual(failed_pose_index(runs, self._failure(1, None)), 2)
-
-    async def test_missing_or_invalid_segment_returns_none(self):
-        self.assertIsNone(failed_pose_index(self.RUNS, self._failure(None, 1.0)))
-        self.assertIsNone(failed_pose_index(self.RUNS, self._failure(5, 1.0)))
-
-
-class TestMarkPlanningFailure(omni.kit.test.AsyncTestCase):
-    def _items(self, count: int) -> list:
-        return [SimpleNamespace(planned=True) for _ in range(count)]
-
-    async def test_marks_failing_pose_and_resets_later_ones(self):
-        items = self._items(4)
-
-        mark_planning_failure(items, 2)
-
-        self.assertEqual([item.planned for item in items], [True, True, False, None])
-
-    async def test_unknown_failure_resets_all(self):
-        items = self._items(3)
-
-        mark_planning_failure(items, None)
-
-        self.assertEqual([item.planned for item in items], [None, None, None])

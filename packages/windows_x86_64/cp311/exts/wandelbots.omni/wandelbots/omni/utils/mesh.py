@@ -1,6 +1,9 @@
 import asyncio
 import contextlib
 import os
+import shutil
+import subprocess
+import sys
 import tempfile
 import time
 from collections.abc import Iterator
@@ -26,6 +29,10 @@ Edge = tuple[Vertex, Vertex]
 Triangle = tuple[Vertex, Vertex, Vertex]
 Face = list[Vertex]
 
+# Off-plane distance, as a fraction of the mesh's bounding-box diagonal, up to
+# which a triangle still joins a flat face when coplanar triangles are merged.
+PLANE_TOLERANCE_FRACTION = 1e-3
+
 # customData key holding the unique token of the build that owns a ghost
 # mesh prim. Written by GhostMeshCache.start_build and read back here before
 # every write: ghost paths are reused, so a build has to tell its own target
@@ -41,6 +48,32 @@ GHOST_MESH_BUILD_TOKEN_KEY = "wandelbots:ghostMeshBuildToken"
 # of a large tool runs for the better part of an hour, and a ghost created
 # meanwhile would have no body at all until it finished.
 _mesh_build_slot = asyncio.Semaphore(1)
+
+
+def low_priority_creation_flags(refinement: bool) -> int:
+    """Process creation flags that lower the worker's priority on Windows.
+
+    The refinement uses many cores for a long time. At normal priority it
+    starves Kit's main and render threads, so the viewport drops to a few
+    frames per second while it runs. It gets idle priority; the quick hull
+    preview only gets below normal, because an idle process can wait a long
+    time on a busy machine. On Linux see low_priority_command.
+    """
+    if sys.platform != "win32":
+        return 0
+    if refinement:
+        return subprocess.IDLE_PRIORITY_CLASS
+    return subprocess.BELOW_NORMAL_PRIORITY_CLASS
+
+
+def low_priority_command(command: list[str]) -> list[str]:
+    """Prefix the command with nice on Linux, so every thread of the worker
+    starts at the lower priority. preexec_fn is not used because it can
+    deadlock in a multithreaded process like Kit."""
+    nice = shutil.which("nice")
+    if sys.platform == "win32" or nice is None:
+        return command
+    return [nice, "-n", "10", *command]
 
 
 async def _build_watertight_in_subprocess(
@@ -63,20 +96,25 @@ async def _build_watertight_in_subprocess(
 
         build_slot = _mesh_build_slot if decompose else contextlib.nullcontext()
         async with build_slot:
+            # -P: do not prepend the script dir to sys.path - this package
+            # has modules shadowing the stdlib (math.py), which would break
+            # numpy inside the worker. The dependency path travels as an
+            # argument AND a dedicated env var (see
+            # _prepare_worker_environment): debugger subprocess injection
+            # (pydevd) rewrites PYTHONPATH and argv, so the worker needs
+            # redundant channels.
+            command = low_priority_command(
+                [
+                    get_kit_python_executable(),
+                    "-P",
+                    str(worker_script),
+                    dependency_path,
+                    input_path,
+                    output_path,
+                ]
+            )
             process = await asyncio.create_subprocess_exec(
-                get_kit_python_executable(),
-                # -P: do not prepend the script dir to sys.path - this package
-                # has modules shadowing the stdlib (math.py), which would break
-                # numpy inside the worker.
-                "-P",
-                str(worker_script),
-                # The dependency path travels as an argument AND a dedicated
-                # env var (see _prepare_worker_environment): debugger
-                # subprocess injection (pydevd) rewrites PYTHONPATH and argv,
-                # so the worker needs redundant channels.
-                dependency_path,
-                input_path,
-                output_path,
+                *command,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 # Kit's process env carries interpreter-affecting variables
@@ -89,6 +127,7 @@ async def _build_watertight_in_subprocess(
                     if key not in ("PYTHONPATH", "PYTHONHOME", "LD_LIBRARY_PATH")
                 }
                 | {"WANDELBOTS_MESH_WORKER_DEPS": dependency_path},
+                creationflags=low_priority_creation_flags(refinement=decompose),
             )
             try:
                 _, stderr = await process.communicate()
@@ -185,6 +224,7 @@ class MeshUtils:
         target_path: str,
         build_token: str,
         mesh_offset_transform: Gf.Matrix4d = Gf.Matrix4d().SetIdentity(),
+        refine: bool = True,
     ) -> asyncio.Task:
         """Fill the mesh prim at target_path in two background passes.
 
@@ -199,6 +239,9 @@ class MeshUtils:
         under GHOST_MESH_BUILD_TOKEN_KEY; the build stops as soon as the prim
         stops carrying it.
 
+        refine=False stops after the preview, for a ghost whose refined mesh
+        comes from a build another ghost already runs.
+
         The returned task resolves to the refined UsdGeom.Mesh, or None when
         the target was lost, the preview fell back to the verbatim merge, or
         the refinement failed (the preview then stays).
@@ -208,7 +251,12 @@ class MeshUtils:
         )
         refinement_task: asyncio.Task = run_coroutine(
             MeshUtils._fill_ghost_mesh(
-                source_prim, target_path, build_token, mesh_offset_transform, submeshes
+                source_prim,
+                target_path,
+                build_token,
+                mesh_offset_transform,
+                submeshes,
+                refine,
             )
         )
         return refinement_task
@@ -220,6 +268,7 @@ class MeshUtils:
         build_token: str,
         mesh_offset_transform: Gf.Matrix4d,
         submeshes: list[SubMesh],
+        refine: bool = True,
     ) -> UsdGeom.Mesh | None:
         stage = source_prim.GetStage()
 
@@ -277,6 +326,9 @@ class MeshUtils:
             f"in {time.monotonic() - started:.1f}s"
         )
 
+        if not refine:
+            return None
+
         # Refinement pass: the full CoACD build replaces the preview.
         started = time.monotonic()
         try:
@@ -315,6 +367,8 @@ class MeshUtils:
         triangles: NDArray,
     ) -> UsdGeom.Mesh:
         target_mesh = UsdGeom.Mesh.Define(stage, target_path)
+        # The default catmullClark smooths the low-poly hull into a blob.
+        target_mesh.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
         target_mesh.CreatePointsAttr().Set(Vt.Vec3fArray.FromNumpy(vertices))
         target_mesh.CreateFaceVertexIndicesAttr().Set(
             Vt.IntArray.FromNumpy(triangles.reshape(-1))
@@ -567,11 +621,26 @@ class MeshUtils:
         return edge_to_triangles
 
     @staticmethod
+    def _is_on_seed_plane(
+        triangle: Triangle,
+        triangle_normal: NDArray[np.floating],
+        seed_point: NDArray[np.floating],
+        seed_normal: NDArray[np.floating],
+        normal_threshold: float,
+        plane_tolerance: float,
+    ) -> bool:
+        if np.dot(seed_normal, triangle_normal) < normal_threshold:
+            return False
+        offsets = np.array(triangle, dtype=np.float64) - seed_point
+        return bool(np.abs(offsets @ seed_normal).max() <= plane_tolerance)
+
+    @staticmethod
     def _group_triangles_by_bfs(
         triangles: list[Triangle],
         triangle_normals: list[NDArray[np.floating]],
         edge_to_triangles: dict[Edge, list[int]],
         normal_threshold: float,
+        plane_tolerance: float,
     ) -> list[list[int]]:
         """Group triangles using BFS based on connectivity and normal similarity."""
         groups: list[list[int]] = []
@@ -581,7 +650,11 @@ class MeshUtils:
             if start_idx in used:
                 continue
 
-            # BFS to find connected coplanar triangles
+            # Every candidate is compared with the seed triangle, not with the
+            # neighbour it was reached from. Comparing neighbours lets small
+            # steps add up, so a curved hull merged into one bent face.
+            seed_normal = triangle_normals[start_idx]
+            seed_point = np.array(triangles[start_idx][0], dtype=np.float64)
             group: list[int] = []
             queue: list[int] = [start_idx]
             used.add(start_idx)
@@ -589,25 +662,33 @@ class MeshUtils:
             while queue:
                 current_idx = queue.pop(0)
                 group.append(current_idx)
-                current_normal = triangle_normals[current_idx]
-                current_tri = triangles[current_idx]
 
-                for edge in MeshUtils._triangle_edges(current_tri):
-                    # Find triangles sharing this edge
+                for edge in MeshUtils._triangle_edges(triangles[current_idx]):
                     for neighbor_idx in edge_to_triangles[edge]:
-                        if neighbor_idx == current_idx or neighbor_idx in used:
+                        if neighbor_idx in used:
                             continue
-
-                        # Check if normals are similar
-                        neighbor_normal = triangle_normals[neighbor_idx]
-                        normal_similarity = np.dot(current_normal, neighbor_normal)
-                        if normal_similarity >= normal_threshold:
+                        if MeshUtils._is_on_seed_plane(
+                            triangles[neighbor_idx],
+                            triangle_normals[neighbor_idx],
+                            seed_point,
+                            seed_normal,
+                            normal_threshold,
+                            plane_tolerance,
+                        ):
                             queue.append(neighbor_idx)
                             used.add(neighbor_idx)
 
             groups.append(group)
 
         return groups
+
+    @staticmethod
+    def _plane_tolerance(triangles: list[Triangle]) -> float:
+        """How far a vertex may sit off a face plane and still count as on it.
+        Relative to the mesh size, since the vertices carry no unit."""
+        points = np.array(triangles, dtype=np.float64).reshape(-1, 3)
+        extent = float(np.linalg.norm(np.ptp(points, axis=0)))
+        return PLANE_TOLERANCE_FRACTION * extent
 
     @staticmethod
     def _group_triangles_by_connectivity(
@@ -633,7 +714,11 @@ class MeshUtils:
         triangle_normals = MeshUtils._calculate_triangle_normals(triangles)
         edge_to_triangles = MeshUtils._build_edge_to_triangles_map(triangles)
         groups = MeshUtils._group_triangles_by_bfs(
-            triangles, triangle_normals, edge_to_triangles, normal_threshold
+            triangles,
+            triangle_normals,
+            edge_to_triangles,
+            normal_threshold,
+            MeshUtils._plane_tolerance(triangles),
         )
 
         return groups, triangles
@@ -676,22 +761,23 @@ class MeshUtils:
         # Start from any vertex and follow the path
         start_vertex = boundary_edges[0][0]
         ordered_vertices: list[Vertex] = [start_vertex]
+        visited: set[Vertex] = {start_vertex}
         current = start_vertex
         previous: Vertex | None = None
 
         while True:
-            # Find next vertex (the one that's not the previous)
-            neighbors = adjacency[current]
-            next_vertex: Vertex | None = None
-            for neighbor in neighbors:
-                if neighbor != previous:
-                    next_vertex = neighbor
-                    break
-
-            if next_vertex is None or next_vertex == start_vertex:
+            next_vertex = next(
+                (neighbor for neighbor in adjacency[current] if neighbor != previous),
+                None,
+            )
+            # A boundary that touches itself has a vertex with more than two
+            # neighbours. The walk can then circle a loop that never returns to
+            # the start, so it stops at any vertex it has already been to.
+            if next_vertex is None or next_vertex in visited:
                 break
 
             ordered_vertices.append(next_vertex)
+            visited.add(next_vertex)
             previous = current
             current = next_vertex
 

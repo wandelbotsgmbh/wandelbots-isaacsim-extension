@@ -92,7 +92,7 @@ class CollisionLoadSetupForm:
         with self.frame:
             with ui.VStack(spacing=SPACING_SM):
                 ui.Spacer(height=FORM_HEADER_GAP)
-                self._instance_picker.build_row()
+                self._instance_picker.build_row(refresh_button=False)
 
                 instance = self._instance_picker.instance
                 if instance is None:

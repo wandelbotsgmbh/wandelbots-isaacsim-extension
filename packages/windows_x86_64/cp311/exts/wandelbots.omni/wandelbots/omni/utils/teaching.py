@@ -1,7 +1,7 @@
 import asyncio
 import weakref
 from dataclasses import dataclass
-from typing import Callable, cast
+from typing import Callable
 
 import carb
 import isaacsim.core.utils.prims as prims_utils
@@ -13,7 +13,7 @@ import omni.usd.commands
 import wandelbots_api_client.v2.models as wb_models
 from omni.kit.property.usd import prim_selection_payload
 from omni.usd.commands import DeletePrimsCommand
-from pxr import Sdf, Usd, UsdGeom, UsdPhysics, UsdShade, Vt
+from pxr import Sdf, Tf, Usd, UsdGeom, UsdPhysics, UsdShade, Vt
 
 import wandelbots.usd as wb_schema
 from wandelbots.omni.datatypes import (
@@ -25,14 +25,13 @@ from wandelbots.omni.datatypes import (
     TCPSource,
     WSPose,
 )
-from wandelbots.omni.manipulators.utils import get_link_0_from_motion_group_prim
 from wandelbots.omni.usd import SchemaUtils, TcpUtils
 from wandelbots.omni.utils.ghost_mesh_cache import (
     GHOST_MESH_PENDING_KEY,
     GhostMeshCache,
 )
 from wandelbots.omni.utils.mesh import GHOST_MESH_BUILD_TOKEN_KEY
-from wandelbots.omni.utils.prims import PrimPoseWatcher, PrimUtils, RelativePoseMode
+from wandelbots.omni.utils.prims import PrimUtils, RelativePoseMode
 
 
 CARB_SETTINGS_PREFIX = "/persistent/exts/wandelbots.omni/ghost_teaching"
@@ -73,7 +72,9 @@ class GhostObjectUtils:
         # A deletion is a hierarchy change too, whichever route it came by.
         GhostMeshCache.cancel_deleted_builds(stage)
         for prim_path in GhostObjectUtils.get_ghost_object_prim_paths():
-            if GhostMeshCache.is_building(prim_path):
+            if GhostMeshCache.is_building(prim_path) or GhostMeshCache.is_following(
+                prim_path
+            ):
                 continue
             prim = stage.GetPrimAtPath(prim_path)
             if not prim or not GhostMeshCache.is_pending(prim):
@@ -111,11 +112,7 @@ class GhostObjectUtils:
             source_path, relative_tcp_transform, source_stamp
         )
         if cached_mesh is not None:
-            points, face_indices, face_counts = cached_mesh
-            mesh = UsdGeom.Mesh(ghost_prim)
-            mesh.CreatePointsAttr().Set(points)
-            mesh.CreateFaceVertexIndicesAttr().Set(face_indices)
-            mesh.CreateFaceVertexCountsAttr().Set(face_counts)
+            GhostObjectUtils._write_cached_mesh(UsdGeom.Mesh(ghost_prim), cached_mesh)
             ghost_prim.ClearCustomDataByKey(GHOST_MESH_PENDING_KEY)
             # A duplicate was cloned with the original's build token; drop it
             # so no build can mistake this prim for its own target.
@@ -138,11 +135,10 @@ class GhostObjectUtils:
                 f"in-flight build for {source_path}."
             )
 
-            def _on_pending_build_done(_task: asyncio.Task) -> None:
-                if ghost_prim:
-                    GhostObjectUtils._repair_ghost_mesh(ghost_prim)
-
-            pending_task.add_done_callback(_on_pending_build_done)
+            GhostMeshCache.follow(target_path, pending_task)
+            pending_task.add_done_callback(
+                lambda _task: GhostObjectUtils._adopt_finished_mesh(ghost_prim)
+            )
             return
 
         carb.log_info(
@@ -157,6 +153,22 @@ class GhostObjectUtils:
             source_stamp,
             relative_tcp_transform,
         )
+
+    @staticmethod
+    def _write_cached_mesh(mesh: UsdGeom.Mesh, cached_mesh: tuple) -> None:
+        points, face_indices, face_counts = cached_mesh
+        # The default catmullClark smooths the low-poly hull into a blob.
+        mesh.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
+        mesh.CreatePointsAttr().Set(points)
+        mesh.CreateFaceVertexIndicesAttr().Set(face_indices)
+        mesh.CreateFaceVertexCountsAttr().Set(face_counts)
+
+    @staticmethod
+    def _adopt_finished_mesh(ghost_prim: Usd.Prim) -> None:
+        """Take the mesh a shared build left in the cache, unless the ghost
+        was repaired already or is gone."""
+        if ghost_prim and GhostMeshCache.is_pending(ghost_prim):
+            GhostObjectUtils._repair_ghost_mesh(ghost_prim)
 
     @staticmethod
     def refresh_all_ghost_objects_material():
@@ -384,6 +396,7 @@ class GhostObjectUtils:
             prim_path=ghost_prim.GetPath().pathString,
             robot_prim_path=robot_prim_path,
             pose=ws_pose,
+            tcp_name=GhostObjectUtils.get_nova_tcp_name(ghost_prim),
             preferred_joint_values=preferred.joint_values,
             preferred_kinematic_configuration=(
                 preferred.kinematic_configuration.to_dict()
@@ -422,14 +435,33 @@ class GhostObjectUtils:
         simulation view PhysX is rebuilding and raise "Simulation view object is
         invalidated".
         """
-        stage = omni.usd.get_context().get_stage()
+        # Checked and traversed as one: a stage event can arrive while the current
+        # stage is gone, and traverse_stage() would then call Traverse on None.
+        stage = stage_utils.get_current_stage()
         if stage is None:
             return []
-        return [
-            prim.GetPath().pathString
-            for prim in stage_utils.traverse_stage()
-            if GhostObjectUtils.is_ghost_object(prim)
-        ]
+        paths: list[str] = []
+        try:
+            for prim in stage.Traverse():
+                path = GhostObjectUtils._live_ghost_path(prim)
+                if path:
+                    paths.append(path)
+        except (Tf.CppException, RuntimeError) as error:
+            # The stage changed under the traversal. That change raises its own
+            # HIERARCHY_CHANGED, which lists the ghosts again.
+            carb.log_warn(f"Ghost objects listed before the stage changed: {error}")
+        return paths
+
+    @staticmethod
+    def _live_ghost_path(prim: Usd.Prim) -> str | None:
+        # A stage event can arrive while the stage is rebuilt under the traversal, and a
+        # prim can expire between bool() and the next call on it.
+        try:
+            if prim and GhostObjectUtils.is_ghost_object(prim):
+                return str(prim.GetPath().pathString)
+        except (Tf.CppException, RuntimeError):
+            pass
+        return None
 
     @staticmethod
     def delete_ghost_objects(prim_paths: list[str]) -> None:
@@ -517,13 +549,11 @@ class GhostObjectUtils:
             source_path, relative_tcp_transform, source_stamp
         )
         mesh_build_task: asyncio.Task | None = None
+        shared_build_task: asyncio.Task | None = None
         if cached_mesh is not None:
             carb.log_info(f"Ghost mesh for {source_path}: reusing cached mesh.")
-            points, face_indices, face_counts = cached_mesh
             ghost_mesh_prim = UsdGeom.Mesh.Define(stage, target_path)
-            ghost_mesh_prim.CreatePointsAttr().Set(points)
-            ghost_mesh_prim.CreateFaceVertexIndicesAttr().Set(face_indices)
-            ghost_mesh_prim.CreateFaceVertexCountsAttr().Set(face_counts)
+            GhostObjectUtils._write_cached_mesh(ghost_mesh_prim, cached_mesh)
         else:
             # Structure first: an empty mesh is a valid Xformable, so the
             # setup and posing below need no geometry. The build started
@@ -531,14 +561,28 @@ class GhostObjectUtils:
             # preview, then the refined mesh) unless wait_for_mesh blocks on
             # it below.
             ghost_mesh_prim = UsdGeom.Mesh.Define(stage, target_path)
-            mesh_build_task = GhostMeshCache.start_build(
-                source_prim,
-                target_path,
-                mesh_offset_transform,
-                source_path,
-                source_stamp,
-                relative_tcp_transform,
+            # One refinement per tool and TCP: a ghost made while it runs
+            # gets its own preview now and the refined mesh when it ends.
+            shared_build_task = GhostMeshCache.find_pending_build(
+                source_path, relative_tcp_transform, source_stamp
             )
+            if shared_build_task is not None:
+                carb.log_info(
+                    f"Ghost mesh for {target_path} follows the running build "
+                    f"for {source_path}."
+                )
+                mesh_build_task = GhostMeshCache.start_preview_only(
+                    source_prim, target_path, mesh_offset_transform
+                )
+            else:
+                mesh_build_task = GhostMeshCache.start_build(
+                    source_prim,
+                    target_path,
+                    mesh_offset_transform,
+                    source_path,
+                    source_stamp,
+                    relative_tcp_transform,
+                )
 
         omni.kit.commands.execute(
             "AddXformOp",
@@ -560,9 +604,24 @@ class GhostObjectUtils:
         tcp_prim = stage.GetPrimAtPath(tcp_prim_path)
         GhostObjectUtils.register_ghost_object(ghost_mesh_prim.GetPrim(), tcp_prim)
 
-        if wait_for_mesh and mesh_build_task is not None:
+        ghost_prim = ghost_mesh_prim.GetPrim()
+        if shared_build_task is not None:
+            GhostMeshCache.follow(target_path, shared_build_task)
+            shared_build_task.add_done_callback(
+                lambda _task: GhostObjectUtils._adopt_finished_mesh(ghost_prim)
+            )
+            if wait_for_mesh and mesh_build_task is not None:
+                await mesh_build_task
+                await asyncio.wait([shared_build_task])
+                GhostObjectUtils._adopt_finished_mesh(ghost_prim)
+                # A failed or cancelled shared build leaves this ghost with
+                # a build of its own, started by the adopt step.
+                own_build_task = GhostMeshCache.find_build(target_path)
+                if own_build_task is not None:
+                    await asyncio.wait([own_build_task])
+        elif wait_for_mesh and mesh_build_task is not None:
             await mesh_build_task
-        return ghost_mesh_prim.GetPrim()
+        return ghost_prim
 
     @staticmethod
     def get_ghost_object_tcp_offset(ghost_prim: Usd.Prim) -> WSPose | None:
@@ -600,44 +659,6 @@ class GhostObjectUtils:
             f"tcp={tcp_prim.GetPath()}, offset={offset.pose if offset else None}"
         )
         return offset
-
-    @staticmethod
-    def create_ghost_object_pose_watcher(
-        ghost_object_prim: Usd.Prim, pose_changed_fn: Callable[[WSPose], None]
-    ) -> PrimPoseWatcher | None:
-        motion_group_prim = (
-            GhostObjectUtils.get_linked_motion_group_to_ghost_object_prim(
-                ghost_object_prim
-            )
-        )
-
-        if not motion_group_prim:
-            carb.log_verbose(
-                f"Could not find motion group prim linked to ghost object at {ghost_object_prim.GetPath()}"
-            )
-            return None
-
-        relative_prim = get_link_0_from_motion_group_prim(motion_group_prim)
-
-        return PrimPoseWatcher(
-            prim=ghost_object_prim,
-            pose_changed_fn=pose_changed_fn,
-            relative_prim=relative_prim,
-        )
-
-    @staticmethod
-    def get_selected_ghost_object_from_scene(
-        ghost_objects: dict[str, GhostObject],
-    ) -> GhostObject | None:
-        selection = cast(omni.usd.Selection, omni.usd.get_context().get_selection())
-        stage: Usd.Stage = omni.usd.get_context().get_stage()
-        selected_prim_paths = selection.get_selected_prim_paths()
-        if len(selected_prim_paths) == 1 and stage:
-            selected_prim = stage.GetPrimAtPath(selected_prim_paths[0])
-            if selected_prim and GhostObjectUtils.is_ghost_object(selected_prim):
-                prim_path = selected_prim.GetPath().pathString
-                return ghost_objects.get(prim_path, None)
-        return None
 
     @staticmethod
     def get_preferred_joint_values(ghost_object_prim: Usd.Prim) -> list[float] | None:
@@ -700,15 +721,20 @@ class GhostObjectUtils:
                     PREFERRED_JOINT_VALUES_ATTR, Sdf.ValueTypeNames.FloatArray
                 )
             attr.Set(Vt.FloatArray(joint_values))
-            GhostObjectUtils._set_preferred_kinematic_configuration(
+            GhostObjectUtils.set_preferred_kinematic_configuration(
                 prim, kinematic_configuration
             )
 
     @staticmethod
-    def _set_preferred_kinematic_configuration(
+    def set_preferred_kinematic_configuration(
         prim: Usd.Prim,
         kinematic_configuration: wb_models.KinematicConfiguration | None,
     ) -> None:
+        """Persist the NOVA kinematic configuration on a prim; None removes it.
+
+        On its own it keeps a dataset pose's configuration where the joint values
+        cannot be computed, such as a pose whose robot is not on the stage.
+        """
         if kinematic_configuration is None:
             GhostObjectUtils._remove_attribute(
                 prim, PREFERRED_KINEMATIC_CONFIGURATION_ATTR
@@ -725,9 +751,15 @@ class GhostObjectUtils:
     def write_preferred_configuration(
         prim: Usd.Prim, preferred: PreferredConfiguration
     ) -> None:
-        """Restore a snapshot from ``read_preferred_configuration``; clears when empty."""
+        """Restore a snapshot from ``read_preferred_configuration``; clears when empty.
+
+        A configuration without joint values is kept on its own.
+        """
         if preferred.joint_values is None:
             GhostObjectUtils.clear_preferred_joint_values(prim)
+            GhostObjectUtils.set_preferred_kinematic_configuration(
+                prim, preferred.kinematic_configuration
+            )
             return
         GhostObjectUtils.set_preferred_joint_values(
             prim, preferred.joint_values, preferred.kinematic_configuration

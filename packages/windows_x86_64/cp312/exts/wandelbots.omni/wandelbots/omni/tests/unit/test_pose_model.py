@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 import omni.kit.test
+import omni.usd
 
 from wandelbots.omni.datatypes import WSPose
-from wandelbots.omni.ui.tool.trajectory_planner.pose_tree_widget import (
+from wandelbots.omni.ui.tool.command_routine_planner.events import (
+    CommandRoutinePlannerEvents,
+)
+from wandelbots.omni.ui.tool.command_routine_planner.pose_list_manager import (
+    PoseListManager,
+)
+from wandelbots.omni.ui.tool.command_routine_planner.pose_tree_widget import (
     PoseItem,
     PoseModel,
 )
+from wandelbots.omni.utils.pose_prim import mark_as_pose_marker
 
 
 class TestPoseItem(omni.kit.test.AsyncTestCase):
@@ -79,12 +87,102 @@ class TestPoseItem(omni.kit.test.AsyncTestCase):
         pose = WSPose(pose=[0, 0, 0, 0, 0, 0])
         item = PoseItem(prim_path="/World/p0", name="P", pose=pose)
 
-        self.assertEqual(len(item._detail_children), 3)
-        self.assertEqual(item._detail_children[0].detail_type, "tcp")
-        self.assertEqual(item._detail_children[1].detail_type, "joint_config")
-        self.assertEqual(item._detail_children[2].detail_type, "overrides")
-        for child in item._detail_children:
+        self.assertEqual(len(item.detail_children), 3)
+        self.assertEqual(item.detail_children[0].detail_type, "tcp")
+        self.assertEqual(item.detail_children[1].detail_type, "joint_config")
+        self.assertEqual(item.detail_children[2].detail_type, "overrides")
+        for child in item.detail_children:
             self.assertEqual(child.parent, item)
+
+
+class TestPoseListManagerRemove(omni.kit.test.AsyncTestCase):
+    async def test_the_cross_removes_only_its_own_row(self):
+        model = PoseModel()
+        removed = []
+        events = CommandRoutinePlannerEvents()
+        events.pose_removed.connect(removed.append)
+        manager = PoseListManager(
+            pose_model=model,
+            get_planning_pose=lambda _path: WSPose(pose=[0.0] * 6),
+            events=events,
+        )
+        pose = model.add_pose("/World/p0", "P0", WSPose(pose=[0.0] * 6))
+        marker = model.add_command("marker")
+        wait = model.add_command("wait_for_time")
+        revisit = model.add_pose("/World/p0", "P0", WSPose(pose=[0.0] * 6))
+
+        manager.remove_pose(marker)
+        manager.remove_pose(revisit)
+
+        self.assertEqual(model.items, [pose, wait])
+        self.assertEqual(removed, [marker, revisit])
+
+
+class TestPoseListManagerInsert(omni.kit.test.AsyncTestCase):
+    """New poses go where the list says: after the selected row."""
+
+    async def setUp(self):
+        await omni.usd.get_context().new_stage_async()
+        self.stage = omni.usd.get_context().get_stage()
+        self.model = PoseModel()
+        self.first = self.model.add_pose("/World/a", "a", WSPose(pose=[0.0] * 6))
+        self.model.add_pose("/World/b", "b", WSPose(pose=[0.0] * 6))
+
+    async def tearDown(self):
+        omni.usd.get_context().get_selection().clear_selected_prim_paths()
+
+    def _manager(self, index) -> PoseListManager:
+        return PoseListManager(
+            pose_model=self.model,
+            get_planning_pose=lambda _path: WSPose(pose=[0.0] * 6),
+            events=CommandRoutinePlannerEvents(),
+            get_insert_index=lambda: index,
+        )
+
+    def _names(self) -> list[str]:
+        return [item.name_model.get_value_as_string() for item in self.model.items]
+
+    async def test_poses_from_the_selection_follow_the_selected_row_in_order(self):
+        for name in ("c", "d"):
+            prim = self.stage.DefinePrim(f"/World/{name}", "Xform")
+            mark_as_pose_marker(prim)
+        omni.usd.get_context().get_selection().set_selected_prim_paths(
+            ["/World/c", "/World/d"], True
+        )
+
+        self._manager(1).add_from_selection()
+
+        self.assertEqual(["a", "c", "d", "b"], self._names())
+
+    async def test_a_pose_whose_pose_cannot_be_read_is_left_out(self):
+        prim = self.stage.DefinePrim("/World/c", "Xform")
+        mark_as_pose_marker(prim)
+        omni.usd.get_context().get_selection().set_selected_prim_paths(
+            ["/World/c"], True
+        )
+
+        def unreadable(_path):
+            raise ValueError("no transform")
+
+        manager = PoseListManager(
+            pose_model=self.model,
+            get_planning_pose=unreadable,
+            events=CommandRoutinePlannerEvents(),
+        )
+        manager.add_from_selection()
+
+        self.assertEqual(["a", "b"], self._names())
+
+    async def test_without_a_selected_row_poses_are_appended(self):
+        prim = self.stage.DefinePrim("/World/c", "Xform")
+        mark_as_pose_marker(prim)
+        omni.usd.get_context().get_selection().set_selected_prim_paths(
+            ["/World/c"], True
+        )
+
+        self._manager(None).add_from_selection()
+
+        self.assertEqual(["a", "b", "c"], self._names())
 
 
 class TestPoseModel(omni.kit.test.AsyncTestCase):
@@ -275,6 +373,7 @@ class TestPoseModel(omni.kit.test.AsyncTestCase):
         self.assertEqual(paths, ["/World/p0", "/World/p1", "/World/p2"])
 
     async def test_get_item_value_model_count(self):
+        # Name, type, joint configuration.
         self.assertEqual(self.model.get_item_value_model_count(), 3)
 
     async def test_get_item_children_for_pose_item(self):

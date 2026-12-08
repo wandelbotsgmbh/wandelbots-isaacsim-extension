@@ -1,9 +1,12 @@
 import asyncio
+import os
+import subprocess
+import sys
 from unittest import mock
 
 import numpy as np
 import omni.kit.test
-from pxr import Gf, Usd, UsdGeom, Vt
+from pxr import Gf, Tf, Usd, UsdGeom, Vt
 
 import wandelbots.usd as wb_schema  # type: ignore
 from wandelbots.omni.tests.stage_utils import use_stage
@@ -170,6 +173,9 @@ class TestGhostMeshRepair(omni.kit.test.AsyncTestCase):
         self.assertIsNone(self.ghost_prim.GetCustomDataByKey(GHOST_MESH_PENDING_KEY))
         self.assertFalse(
             GhostMeshCache.is_building(self.ghost_prim.GetPath().pathString)
+        )
+        self.assertEqual(
+            self.ghost_mesh.GetSubdivisionSchemeAttr().Get(), UsdGeom.Tokens.none
         )
 
     async def test_repair_pass_skips_paths_already_building(self):
@@ -359,6 +365,70 @@ class TestGhostMeshBuild(omni.kit.test.AsyncTestCase):
             .Get()
         )
 
+    async def test_the_built_mesh_is_not_smoothed_by_subdivision(self):
+        task = self._start_build()
+        await self.build_started
+        self.release_build.set_result(None)
+        await task
+
+        mesh = UsdGeom.Mesh(self.stage.GetPrimAtPath(self.target_path))
+        self.assertEqual(mesh.GetSubdivisionSchemeAttr().Get(), UsdGeom.Tokens.none)
+
+    async def _priority_seen_by_the_worker(self, refinement: bool) -> int:
+        """Run a child through the same command and flags as the worker and
+        read back its niceness (Linux) or priority class (Windows)."""
+        if sys.platform == "win32":
+            # The handle types matter: as a plain int the pseudo handle gets
+            # cut to 32 bits and GetPriorityClass fails with 0.
+            probe = (
+                "import ctypes; from ctypes import wintypes; "
+                "k = ctypes.windll.kernel32; "
+                "k.GetCurrentProcess.restype = wintypes.HANDLE; "
+                "k.GetPriorityClass.argtypes = [wintypes.HANDLE]; "
+                "print(k.GetPriorityClass(k.GetCurrentProcess()))"
+            )
+        else:
+            probe = "import os; print(os.nice(0))"
+        # Kit's own python, like the worker: sys.executable is Kit itself here.
+        command = mesh_module.low_priority_command(
+            [mesh_module.get_kit_python_executable(), "-c", probe]
+        )
+        process = await asyncio.create_subprocess_exec(
+            *command,
+            stdout=asyncio.subprocess.PIPE,
+            creationflags=mesh_module.low_priority_creation_flags(refinement),
+        )
+        stdout, _ = await process.communicate()
+        return int(stdout.decode().strip().splitlines()[-1])
+
+    async def test_the_refinement_runs_below_the_priority_of_kit(self):
+        priority = await self._priority_seen_by_the_worker(refinement=True)
+        if sys.platform == "win32":
+            self.assertEqual(priority, subprocess.IDLE_PRIORITY_CLASS)
+        else:
+            # The kernel caps niceness at 19.
+            self.assertEqual(priority, min(os.nice(0) + 10, 19))
+
+    async def test_the_hull_preview_stays_above_idle_priority_on_windows(self):
+        if sys.platform != "win32":
+            self.skipTest("Windows process priority classes")
+        priority = await self._priority_seen_by_the_worker(refinement=False)
+        self.assertEqual(priority, subprocess.BELOW_NORMAL_PRIORITY_CLASS)
+
+    async def test_a_preview_only_build_leaves_the_ghost_pending(self):
+        task = GhostMeshCache.start_preview_only(
+            self.source_prim, self.target_path, Gf.Matrix4d().SetIdentity()
+        )
+        await self.build_started
+        self.release_build.set_result(None)
+        self.assertIsNone(await task)
+
+        self.assertEqual(self.build_calls, [False])
+        self.assertEqual(len(self._written_points()), len(TRIANGLE_VERTICES))
+        target_prim = self.stage.GetPrimAtPath(self.target_path)
+        self.assertTrue(GhostMeshCache.is_pending(target_prim))
+        self.assertFalse(GhostMeshCache.is_building(self.target_path))
+
     async def test_aborts_without_writing_when_target_is_gone(self):
         task = self._start_build()
         await self.build_started
@@ -403,6 +473,139 @@ class TestGhostMeshBuild(omni.kit.test.AsyncTestCase):
         self.assertIsNotNone(refined_mesh)
         self.assertEqual(self.build_calls, [False, True])
         self.assertEqual(len(self._written_points()), len(TRIANGLE_VERTICES))
+
+
+class TestGhostsSharingOneBuild(omni.kit.test.AsyncTestCase):
+    """A second ghost of the same tool and TCP, made while the first ghost's
+    refinement runs, takes the hull preview now and the refined mesh when
+    that refinement ends, instead of refining again."""
+
+    SECOND_GHOST = "/World/GhostTwo"
+
+    async def setUp(self):
+        GhostMeshCache.clear()
+        self.stage: Usd.Stage = Usd.Stage.CreateInMemory("TestGhostsSharingOneBuild")
+        self.tool = self.stage.DefinePrim("/World/Tool", "Xform")
+        self.tool.ApplyAPI(wb_schema.ToolAPI)
+        UsdGeom.Xform.Define(self.stage, "/World/Tool/TCP")
+        source_mesh = UsdGeom.Mesh.Define(self.stage, "/World/Tool/Geometry")
+        source_mesh.CreatePointsAttr().Set(
+            Vt.Vec3fArray([(0, 0, 0), (1, 0, 0), (0, 1, 0)])
+        )
+        source_mesh.CreateFaceVertexIndicesAttr().Set(Vt.IntArray([0, 1, 2]))
+        source_mesh.CreateFaceVertexCountsAttr().Set(Vt.IntArray([3]))
+
+        # Each refinement waits on its own gate, and its result is whatever
+        # the test sets the gate to: the vertices and indices, or None for a
+        # failed build. Previews return at once.
+        self.refinement_gates: list[asyncio.Future] = []
+        self._original_build = mesh_module._build_watertight_in_subprocess
+        mesh_module._build_watertight_in_subprocess = self._fake_build
+        # The test app does not register AddXformOp, and its error log would
+        # fail the run; the xform ops play no part in the shared build.
+        for patch in (
+            mock.patch.object(GhostObjectUtils, "add_material_to_prim"),
+            mock.patch("omni.kit.commands.execute"),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    async def tearDown(self):
+        mesh_module._build_watertight_in_subprocess = self._original_build
+        GhostMeshCache.clear()
+
+    async def _fake_build(self, submeshes, decompose: bool = True):
+        if not decompose:
+            return TRIANGLE_VERTICES, TRIANGLE_INDICES
+        gate = asyncio.get_event_loop().create_future()
+        self.refinement_gates.append(gate)
+        return await gate
+
+    async def _until(self, condition) -> None:
+        for _ in range(200):
+            if condition():
+                return
+            await asyncio.sleep(0)
+        self.fail("the condition never became true")
+
+    async def _add_ghost(self, target_path: str, wait_for_mesh: bool = False):
+        return await GhostObjectUtils._convert_prim_to_ghost_prim(
+            self.tool, "/World/Tool/TCP", target_path, wait_for_mesh
+        )
+
+    async def _start_first_ghost(self) -> Usd.Prim:
+        first = await self._add_ghost("/World/GhostOne")
+        await self._until(lambda: len(self.refinement_gates) == 1)
+        return first
+
+    def _is_pending(self, target_path: str) -> bool:
+        return GhostMeshCache.is_pending(self.stage.GetPrimAtPath(target_path))
+
+    async def test_the_second_ghost_follows_the_running_refinement(self):
+        await self._start_first_ghost()
+
+        await self._add_ghost(self.SECOND_GHOST)
+        await self._until(lambda: not GhostMeshCache.is_building(self.SECOND_GHOST))
+
+        self.assertEqual(len(self.refinement_gates), 1)
+        self.assertTrue(self._is_pending(self.SECOND_GHOST))
+        self.assertTrue(GhostMeshCache.is_following(self.SECOND_GHOST))
+
+    async def test_the_follower_gets_the_refined_mesh_when_the_build_ends(self):
+        await self._start_first_ghost()
+        await self._add_ghost(self.SECOND_GHOST)
+
+        self.refinement_gates[0].set_result((TRIANGLE_VERTICES, TRIANGLE_INDICES))
+        await self._until(lambda: not self._is_pending(self.SECOND_GHOST))
+
+        second = UsdGeom.Mesh(self.stage.GetPrimAtPath(self.SECOND_GHOST))
+        self.assertEqual(len(second.GetPointsAttr().Get()), len(TRIANGLE_VERTICES))
+        self.assertEqual(second.GetSubdivisionSchemeAttr().Get(), UsdGeom.Tokens.none)
+        self.assertFalse(GhostMeshCache.is_following(self.SECOND_GHOST))
+        self.assertEqual(len(self.refinement_gates), 1)
+
+    async def test_the_repair_pass_leaves_a_follower_alone(self):
+        await self._start_first_ghost()
+        await self._add_ghost(self.SECOND_GHOST)
+
+        with (
+            use_stage(self.stage),
+            mock.patch.object(
+                GhostMeshCache,
+                "compute_source_stamp",
+                wraps=GhostMeshCache.compute_source_stamp,
+            ) as compute_stamp,
+        ):
+            GhostObjectUtils.repair_pending_ghost_meshes()
+
+        compute_stamp.assert_not_called()
+
+    async def test_the_follower_builds_for_itself_when_the_shared_build_fails(self):
+        await self._start_first_ghost()
+        await self._add_ghost(self.SECOND_GHOST)
+
+        self.refinement_gates[0].set_result(None)
+        await self._until(lambda: len(self.refinement_gates) == 2)
+
+        self.assertTrue(GhostMeshCache.is_building(self.SECOND_GHOST))
+        self.assertTrue(self._is_pending(self.SECOND_GHOST))
+
+    async def test_waiting_for_a_follower_waits_for_its_own_build_after_a_failure(
+        self,
+    ):
+        await self._start_first_ghost()
+        waiting = asyncio.ensure_future(
+            self._add_ghost(self.SECOND_GHOST, wait_for_mesh=True)
+        )
+        await self._until(lambda: GhostMeshCache.is_following(self.SECOND_GHOST))
+
+        self.refinement_gates[0].set_result(None)
+        await self._until(lambda: len(self.refinement_gates) == 2)
+        self.assertFalse(waiting.done())
+
+        self.refinement_gates[1].set_result((TRIANGLE_VERTICES, TRIANGLE_INDICES))
+        await waiting
+        self.assertFalse(self._is_pending(self.SECOND_GHOST))
 
 
 class TestGhostMeshBuildOwnership(omni.kit.test.AsyncTestCase):
@@ -607,3 +810,64 @@ class TestGhostMeshBuildQueue(omni.kit.test.AsyncTestCase):
 
         self.assertEqual(len(self.workers), 1)
         self.assertEqual(len(vertices), len(TRIANGLE_VERTICES))
+
+
+class TestGhostListWithoutACurrentStage(omni.kit.test.AsyncTestCase):
+    """A stage event can arrive while there is no current stage; the ghost list
+    and the repair it feeds then find nothing instead of raising."""
+
+    async def test_no_current_stage_lists_no_ghosts(self):
+        with mock.patch(
+            "isaacsim.core.utils.stage.get_current_stage", return_value=None
+        ):
+            self.assertEqual([], GhostObjectUtils.get_ghost_object_prim_paths())
+
+    async def test_no_current_stage_repairs_nothing(self):
+        with mock.patch(
+            "isaacsim.core.utils.stage.get_current_stage", return_value=None
+        ):
+            GhostObjectUtils.repair_pending_ghost_meshes()
+
+
+class TestGhostListSkipsExpiredPrims(omni.kit.test.AsyncTestCase):
+    """A prim that expires under the traversal is left out; the ghosts after it are
+    still listed."""
+
+    async def test_an_expired_prim_is_skipped(self):
+        stage = Usd.Stage.CreateInMemory("TestGhostListSkipsExpiredPrims")
+        for path in ("/World/expiring", "/World/ghost"):
+            wb_schema.GhostObjectAPI.Apply(stage.DefinePrim(path, "Xform"))
+        real_check = GhostObjectUtils.is_ghost_object
+
+        def expire(prim):
+            if prim.GetName() == "expiring":
+                raise Tf.CppException("Used expired 'Xform' prim </World/expiring>")
+            return real_check(prim)
+
+        with (
+            mock.patch(
+                "isaacsim.core.utils.stage.get_current_stage", return_value=stage
+            ),
+            mock.patch.object(GhostObjectUtils, "is_ghost_object", side_effect=expire),
+        ):
+            paths = GhostObjectUtils.get_ghost_object_prim_paths()
+
+        self.assertEqual(["/World/ghost"], paths)
+
+    async def test_a_traversal_that_expires_keeps_the_ghosts_before(self):
+        stage = Usd.Stage.CreateInMemory("TestGhostListTraversalExpires")
+        ghost = stage.DefinePrim("/World/ghost", "Xform")
+        wb_schema.GhostObjectAPI.Apply(ghost)
+
+        def traverse():
+            yield ghost
+            raise RuntimeError("Iterator points to expired 'Xform' prim </World/gone>")
+
+        fake_stage = mock.Mock()
+        fake_stage.Traverse.side_effect = traverse
+        with mock.patch(
+            "isaacsim.core.utils.stage.get_current_stage", return_value=fake_stage
+        ):
+            paths = GhostObjectUtils.get_ghost_object_prim_paths()
+
+        self.assertEqual(["/World/ghost"], paths)

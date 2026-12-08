@@ -9,7 +9,7 @@ from wandelbots.omni.instances.models import (
     NOVAMotionGroupData,
 )
 from wandelbots.omni.manipulators import MotionGroupConfiguration
-from wandelbots.omni.utils.hosts import normalize_host
+from wandelbots.omni.nova_sdk.hosts import normalize_host
 import isaacsim.core.utils.stage as stage_utils
 from pxr import Sdf, Usd
 
@@ -43,6 +43,8 @@ def filter_unknown_host_instances(
             name=host,
             is_secure_connection=is_secure,
             is_reachable=False,
+            # Not among the known instances, so known not to answer.
+            is_probed=True,
         )
         for host, is_secure in orphan_hosts.items()
     ]

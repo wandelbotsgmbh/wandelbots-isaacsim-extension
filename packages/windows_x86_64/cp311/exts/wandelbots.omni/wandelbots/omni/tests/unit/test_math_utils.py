@@ -12,6 +12,7 @@ from wandelbots.omni.utils.math import (
     compose_rotvecs,
     rotvec_angle_between,
     nova_pose_to_scene_matrix,
+    poses_within_tolerance,
 )
 import omni.ui.scene as sc
 
@@ -285,6 +286,33 @@ class TestMathUtils(omni.kit.test.AsyncTestCase):
         expected_matrix = R1 @ R2
         result_matrix = rotvec_to_matrix(*result)
         np.testing.assert_array_almost_equal(result_matrix, expected_matrix, decimal=6)
+
+    # ==================== poses_within_tolerance tests ====================
+
+    async def test_poses_within_tolerance_identical(self):
+        pose = [100.0, -50.0, 800.0, 0.1, -0.2, 0.3]
+        self.assertTrue(poses_within_tolerance(pose, list(pose), 0.01, 1e-5))
+
+    async def test_poses_within_tolerance_translation_exceeds(self):
+        pose_a = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        pose_b = [0.0, 0.02, 0.0, 0.0, 0.0, 0.0]
+        self.assertFalse(poses_within_tolerance(pose_a, pose_b, 0.01, 1e-5))
+
+    async def test_poses_within_tolerance_rotation_exceeds(self):
+        pose_a = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        pose_b = [0.0, 0.0, 0.0, 0.0, 0.0, 1e-4]
+        self.assertFalse(poses_within_tolerance(pose_a, pose_b, 0.01, 1e-5))
+
+    async def test_poses_within_tolerance_half_turn_sign_flip(self):
+        """A half turn is the same orientation whichever way the vector points."""
+        pose_a = [0.0, 0.0, 0.0, math.pi, 0.0, 0.0]
+        pose_b = [0.0, 0.0, 0.0, -math.pi, 0.0, 0.0]
+        self.assertTrue(poses_within_tolerance(pose_a, pose_b, 0.01, 1e-5))
+
+    async def test_poses_within_tolerance_float32_noise(self):
+        pose_a = [1234.5678, -987.6543, 456.789, 0.5, -1.2, 2.0]
+        pose_b = [float(np.float32(value)) for value in pose_a]
+        self.assertTrue(poses_within_tolerance(pose_a, pose_b, 0.01, 1e-5))
 
     # ==================== nova_pose_to_scene_matrix tests ====================
 

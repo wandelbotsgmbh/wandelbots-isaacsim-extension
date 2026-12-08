@@ -2,14 +2,8 @@ import pathlib
 from enum import Enum
 from typing import Literal, Union
 from pydantic import BaseModel, Field
+from wandelbots.omni.nova_sdk import DEFAULT_PROVIDER_ID
 import wandelbots_api_client.v2.models as nova_models
-
-DEFAULT_AUTH0_IDENTIFIER = "default"
-
-
-class AuthProvider(str, Enum):
-    AUTH0 = "auth0"
-    ENTRA = "entra"
 
 
 class UsdStageModel(BaseModel):
@@ -36,6 +30,19 @@ class WSPose(BaseModel):
             orientation=self.pose[3:],
         )
 
+    @classmethod
+    def from_nova_pose(cls, pose: nova_models.Pose) -> "WSPose":
+        """Exact inverse of :meth:`to_nova_pose`.
+
+        Both representations are millimetres plus a rotation vector in radians, so no
+        scaling happens in either direction. ``position`` and ``orientation`` are
+        optional on the NOVA model, so an absent component becomes zero.
+        """
+        return cls(
+            pose=list(pose.position or [0.0, 0.0, 0.0])
+            + list(pose.orientation or [0.0, 0.0, 0.0])
+        )
+
     def __str__(self):
         return "(" + ", ".join([f"{round(x, 3)}" for x in self.pose]) + ")"
 
@@ -54,7 +61,7 @@ class QuatPose(BaseModel):
 
 class Auth0Credentials(BaseModel):
     id: str = Field(
-        DEFAULT_AUTH0_IDENTIFIER,
+        DEFAULT_PROVIDER_ID,
         description="Provide the id to find the matching Auth0 auth configuration.",
     )
     access_token: str = Field(
@@ -96,14 +103,31 @@ class TCPSource(BaseModel):
     value: WSPose
 
 
-class GhostObject(BaseModel):
+class PosePrimKind(str, Enum):
+    GHOST_OBJECT = "ghost_object"
+    MARKER = "marker"
+
+
+class PosePrim(BaseModel):
+    """A prim the robot can be taught to reach: a ghost object or a pose marker.
+
+    ``pose`` is relative to the robot the prim belongs to unless the reader asked
+    for another reference prim, and is the world pose when no robot is linked.
+    """
+
     name: str
     prim_path: str
+    kind: PosePrimKind
     robot_prim_path: str | None
     pose: WSPose
+    tcp_name: str | None = None
     preferred_joint_values: list[float] | None = None
     # Serialized NOVA KinematicConfiguration (branch and axis turn windows).
     preferred_kinematic_configuration: dict | None = None
+
+
+class GhostObject(PosePrim):
+    kind: PosePrimKind = PosePrimKind.GHOST_OBJECT
 
 
 Pose = Union[WSPose, QuatPose]
@@ -122,6 +146,14 @@ SYNTHETIC_DATA_CAPTURE_TYPES = Literal[
 
 COORDINATE_SYSTEM = Literal["world", "local"]
 ROTATION_TYPES = Literal["cartesian", "quaternions"]
+
+#: Axes a camera's pose is expressed in. isaac: +X forward, +Z up, the way
+#: Isaac Sim's Camera reports it. usd: -Z forward, +Y up, the camera prim's own
+#: transform. opencv: +Z forward, +Y down, +X right.
+CAMERA_AXES = Literal["isaac", "usd", "opencv"]
+
+#: Isaac Sim's Camera names the same axes world, usd and ros.
+ISAAC_CAMERA_AXES: dict[str, str] = {"isaac": "world", "usd": "usd", "opencv": "ros"}
 
 PROJECT_MDL_DIR = pathlib.Path(".wandelbots", "mdl")
 

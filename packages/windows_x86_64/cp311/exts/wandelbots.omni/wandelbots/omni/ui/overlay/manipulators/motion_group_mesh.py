@@ -1,3 +1,5 @@
+import contextlib
+
 import carb
 import omni.ui.scene as sc
 import omni.usd
@@ -117,8 +119,12 @@ class MotionGroupMesh:
         return collision_model
 
     async def load_meshes(
-        self, extra_link_colliders: list[dict[str, wb_models.Collider]] | None = None
+        self,
+        extra_link_colliders: list[dict[str, wb_models.Collider]] | None = None,
+        container: sc.AbstractContainer | None = None,
     ) -> None:
+        """Fetch the robot from NOVA and build its meshes, into *container* when
+        given, else into the scene item open at the time of the build."""
         motion_group_description = await self._fetch_motion_group_description()
         # The robot's own geometry always comes from the canonical NOVA
         # collision model; stored setups only carry additional link-mounted
@@ -146,6 +152,16 @@ class MotionGroupMesh:
             f"{len(link_chain_colliders)} links"
         )
 
+        # Entered only now, after the awaits: another ghost loading meanwhile would
+        # otherwise build into this container, or this one into its.
+        with container if container is not None else contextlib.nullcontext():
+            self._build_link_meshes(link_chain_colliders, dh_parameters)
+
+    def _build_link_meshes(
+        self,
+        link_chain_colliders: list[dict[str, wb_models.Collider]],
+        dh_parameters: list,
+    ) -> None:
         for link_idx, link in enumerate(link_chain_colliders):
             for collider_id, collider in link.items():
                 if link_idx > len(dh_parameters):

@@ -5,33 +5,14 @@ from pydantic import BaseModel, field_validator, Field
 from wandelbots_api_client.v2.models.controller_description import ControllerDescription
 import wandelbots_api_client.v2 as wb_v2
 from wandelbots.omni.utils.api import get_api_client
-from wandelbots.omni.utils.hosts import normalize_host
+from wandelbots.omni.nova_sdk.compat import is_supported_nova_version
+from wandelbots.omni.nova_sdk.hosts import normalize_host
 from wandelbots.omni.ui.colors import NOVAColor
 from packaging.version import Version
-from wandelbots_api_client.v2 import __version__ as _api_client_version
 
 if TYPE_CHECKING:
     # manipulators imports this module, so the real import would be circular.
     from wandelbots.omni.manipulators import MotionGroupConfiguration
-
-MIN_VERSION = Version(_api_client_version)
-# Compare/show only the release segment: a pre-release or local build suffix
-# on either version (e.g. "26.6.0rc1", "26.6.0+a25f3c1") would otherwise be
-# treated as part of the actual requirement.
-MIN_VERSION_RELEASE = MIN_VERSION.release
-MIN_VERSION_DISPLAY = ".".join(str(part) for part in MIN_VERSION_RELEASE)
-
-# Cloud (NOVA portal) instances are reachable under this domain. Stage-discovered
-# instances carry only a host, so this suffix is used to tell a cloud instance
-# the user simply isn't signed into apart from a genuinely custom (on-prem) host.
-CLOUD_HOST_SUFFIX = ".wandelbots.io"
-
-
-def is_cloud_host(host: str) -> bool:
-    """Return True if *host* points at a NOVA cloud instance."""
-    if not host:
-        return False
-    return host.strip().rstrip("/").lower().endswith(CLOUD_HOST_SUFFIX)
 
 
 class NOVAInstance(BaseModel):
@@ -41,7 +22,11 @@ class NOVAInstance(BaseModel):
 
     host: str
     is_secure_connection: bool = False
-    is_reachable: bool = True
+    # False until the version probe answered.
+    is_reachable: bool = False
+    # False until the version probe answered or gave up; until then
+    # is_reachable says nothing.
+    is_probed: bool = False
     cells: Optional[list["NOVACellData"]] = None
     version: Optional[Version] = None
 
@@ -80,18 +65,22 @@ class NOVAInstance(BaseModel):
     def is_compatible(self) -> bool:
         if self.version is None:
             return False
-        try:
-            is_at_least_minimum: bool = self.version.release >= MIN_VERSION_RELEASE
-        except Exception:
-            return False
-        return is_at_least_minimum
+        return is_supported_nova_version(self.version)
 
     @property
     def is_running(self) -> bool:
         return self.status.lower() == "running"
 
     @property
+    def is_stopped(self) -> bool:
+        """Whether the instance is known not to run, so it is never probed.
+        Only a cloud instance knows that, from its portal."""
+        return False
+
+    @property
     def status_color(self):
+        if self.is_stopped or not self.is_probed:
+            return NOVAColor.WARNING_MAIN.color
         if not self.is_reachable:
             return NOVAColor.ERROR_MAIN.color
         elif not self.is_compatible:
@@ -145,9 +134,10 @@ class NOVAInstance(BaseModel):
 class NOVACloudInstance(NOVAInstance):
     model_config = {"populate_by_name": True}
     auth_config_id: str
-    expires_at: int
+    # The portal may leave these out; such an instance is still listed.
+    expires_at: Optional[int] = None
     id: str = Field(alias="instance_id")
-    obsolete_at: int
+    obsolete_at: Optional[int] = None
     sandbox_name: str
     status_field: str = Field(alias="status")
     is_secure_connection: bool = True
@@ -164,9 +154,15 @@ class NOVACloudInstance(NOVAInstance):
     def status(self) -> str:
         return self.status_field
 
+    @property
+    def is_stopped(self) -> bool:
+        return not self.is_running
+
     @field_validator("expires_at", "id", "obsolete_at", "sandbox_name", "status_field")
     @classmethod
     def fields_must_not_be_empty(cls, v, info):
+        if v is None and info.field_name in ("expires_at", "obsolete_at"):
+            return v
         if not v or not str(v).strip():
             raise ValueError(f"{info.field_name} must not be empty")
         return v
@@ -215,6 +211,8 @@ class NOVACustomInstance(NOVAInstance):
 class NOVAMotionGroupData(BaseModel):
     name: str
     motion_group_model_name: str
+    # Read with the cell, so a row knows whether to offer its safety zones.
+    safety_zone_count: int = 0
 
 
 class NOVAControllerData(BaseModel):

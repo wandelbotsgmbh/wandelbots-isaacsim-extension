@@ -1,10 +1,16 @@
+import asyncio
 import functools
+import hashlib
 from dataclasses import dataclass
 from typing import Literal, cast
 from carb.tokens import get_tokens_interface
+import aiohttp
 import wandelbots_api_client.v2 as wb_v2
-from wandelbots_api_client.v2.exceptions import ApiException
+from wandelbots_api_client.v2.exceptions import ApiException, OpenApiException
 from wandelbots.omni.utils.base import get_current_version
+
+# Everything the NOVA client raises for a failed call.
+API_ERRORS = (OpenApiException, aiohttp.ClientError, asyncio.TimeoutError)
 
 
 @dataclass
@@ -25,13 +31,24 @@ class ApiConfiguration:
         return f"{protocol}://{self.host}/api/{self.version}"
 
     def _to_string(self) -> str:
-        return f"host={self.host} secure={self.secure_connection} version={self.version} token={self.access_token}"
+        # The string keys the IO services and goes into the log, so it tells
+        # tokens apart by a short hash and never shows the token itself.
+        return (
+            f"host={self.host} secure={self.secure_connection} "
+            f"version={self.version} token={_token_fingerprint(self.access_token)}"
+        )
 
     def __str__(self):
         return self._to_string()
 
     def __repr__(self):
         return self._to_string()
+
+
+def _token_fingerprint(access_token: str | None) -> str:
+    if not access_token:
+        return "none"
+    return hashlib.sha256(access_token.encode()).hexdigest()[:12]
 
 
 def get_api_client(

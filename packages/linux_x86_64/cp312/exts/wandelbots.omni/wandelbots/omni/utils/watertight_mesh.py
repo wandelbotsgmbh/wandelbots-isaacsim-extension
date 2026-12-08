@@ -261,9 +261,9 @@ def _decompose_concave_shells(concave_shells: list[SubMesh], threshold: float) -
         return pieces
 
     # run_coacd is a ctypes call and releases the GIL, so the independent
-    # shells parallelize across threads; each call is single-threaded, so
-    # use nearly all cores (this runs in the worker process, not in Kit).
-    workers = min(len(concave_shells), max(1, (os.cpu_count() or 4) - 1))
+    # shells parallelize across threads; each call is single-threaded. Half
+    # the cores leave Kit room to render while the worker runs.
+    workers = min(len(concave_shells), max(1, (os.cpu_count() or 4) // 2))
     hulls = []
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for pieces in pool.map(decompose, concave_shells):

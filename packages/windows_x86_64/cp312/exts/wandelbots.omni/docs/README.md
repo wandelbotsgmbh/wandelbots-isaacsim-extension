@@ -14,6 +14,10 @@ The Robotics Connector is designed to simplify the connection between robots run
 - In the downloads section, you’ll find USD assets provided by Wandelbots to build your robotic cell environment (https://portal.wandelbots.io/en/download)
 
 
+### Quick access (Tab)
+`Tab` opens Kit's Quick Search window, which also searches the main menu bar and the Create and Add entries of the Stage, viewport and Property context menus. Type to filter, `Up`/`Down` to move, `Enter` runs the entry, `Tab` completes its name, `Escape` closes. The key belongs to Kit's Quick Search and can be changed in the Hotkeys window.
+
+
 ### Running the app with a secure connection (HTTPS)
 To run the extension with secure connection, enable HTTPS setting by changing https enabled flag in ```config/extension.toml``` file
 

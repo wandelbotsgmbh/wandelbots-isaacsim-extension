@@ -6,15 +6,13 @@ import weakref
 from dataclasses import dataclass
 from typing import Callable
 
-import omni.kit.actions.core
 import omni.kit.menu.utils
 
-from wandelbots.omni.constants import EXTENSION_ID, EXTENSION_WINDOW_MENU_ROOT
+from wandelbots.omni.ui.menu_layout import MENU_ROOT
 from wandelbots.omni.ui.tool.mounting_assistant.mounting_assistant_window import (
     MountingAssistantWindow,
 )
-
-_WINDOW_MENU_ROOT = "Tools"
+from wandelbots.omni.ui.tool.tabbed_tool_window import add_toggle_menu_item
 
 
 @dataclass
@@ -27,9 +25,7 @@ class MountingAssistantWindowSubscription:
             self.mounting_assistant_window.destroy()
             self.mounting_assistant_window = None
         if self.menu_subscriptions:
-            omni.kit.menu.utils.remove_menu_items(
-                self.menu_subscriptions, _WINDOW_MENU_ROOT
-            )
+            omni.kit.menu.utils.remove_menu_items(self.menu_subscriptions, MENU_ROOT)
 
 
 def register_mounting_assistant_window() -> MountingAssistantWindowSubscription:
@@ -44,34 +40,10 @@ def register_mounting_assistant_window() -> MountingAssistantWindowSubscription:
         current_window = window_ref()
         return current_window.window.visible if current_window else False
 
-    name = "Mounting Assistant"
-    action_unique = f"{EXTENSION_ID}_Mounting Assistant_toggle"
-    action_registry = omni.kit.actions.core.get_action_registry()
-    action_registry.deregister_action(EXTENSION_ID, action_unique)
-    action_registry.register_action(
-        EXTENSION_ID,
-        action_unique,
-        toggle_visibility,
-        display_name=name,
-        tag="MenuItem",
-    )
-
     return MountingAssistantWindowSubscription(
         window,
-        omni.kit.menu.utils.add_menu_items(
-            [
-                omni.kit.menu.utils.MenuItemDescription(
-                    name=EXTENSION_WINDOW_MENU_ROOT,
-                    sub_menu=[
-                        omni.kit.menu.utils.MenuItemDescription(
-                            name=name,
-                            onclick_action=(EXTENSION_ID, action_unique),
-                            ticked_fn=_is_visible,
-                        )
-                    ],
-                )
-            ],
-            _WINDOW_MENU_ROOT,
+        add_toggle_menu_item(
+            "Mounting Assistant", "toggle", toggle_visibility, _is_visible
         ),
     )
 

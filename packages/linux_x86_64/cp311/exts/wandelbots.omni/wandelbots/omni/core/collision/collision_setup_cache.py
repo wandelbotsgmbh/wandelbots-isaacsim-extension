@@ -79,7 +79,7 @@ class PrimCollisionSetupCache:
         stream_config = motion_group.motion_stream_configuration
         return await self.get_by_cell(
             stream_config.cell,
-            stream_config.get_api_configuration(),
+            await stream_config.get_api_configuration_async(),
             collision_setup_name,
             force_refresh,
         )

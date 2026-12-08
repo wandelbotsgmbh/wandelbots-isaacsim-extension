@@ -1,7 +1,6 @@
 """Store the scene's ghost objects to NOVA object storage.
 
-Mirrors the trajectory planner export (``planning_orchestrator._store_to_nova``):
-the flattened ghost-object structure is stored under the object-storage key
+The flattened ghost-object structure is stored under the object-storage key
 ``ghost-objects`` as a JSON string.
 """
 
